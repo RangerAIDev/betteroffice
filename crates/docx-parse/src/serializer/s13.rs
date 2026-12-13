@@ -2052,8 +2052,13 @@ pub fn link_numbering_part(
     let mut index = RelationshipsIndex::parse(normalize_relationships_root(
         relationships.unwrap_or(EMPTY_RELS_XML),
     ));
-    let linked = index.xml_contains(&format!("Target=\"{target}\""))
-        || index.xml_contains(&format!("Target=\"/{part}\""));
+    let absolute = format!("/{part}");
+    let linked = (0..index.entries.len()).any(|position| {
+        let entry = *index.entry(position);
+        index.attr(&entry.relationship_type) == Some(relationship_types::NUMBERING)
+            && index.attr(&entry.target_mode) != Some("External")
+            && matches!(index.target(&entry), Some(found) if found == target || found == absolute)
+    });
     let relationships = (!linked).then(|| {
         let id = index.next_id();
         index.push_new(id, relationship_types::NUMBERING, target.to_owned(), None);

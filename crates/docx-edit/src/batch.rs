@@ -1266,7 +1266,7 @@ fn inserted_units(step: &BatchStep<'_>) -> (usize, usize) {
                     .flatten()
                     .map(|cell| units(&cell.text, &cell.runs))
                     .sum(),
-                rows.len() * columns + 1,
+                rows.len().saturating_mul(columns),
             )
         }
         _ => (0, 0),
@@ -2251,7 +2251,17 @@ fn plan_insert_table<T: ReadTxn>(
             &requested,
         ));
     }
-    if rows.len() * columns > MAX_TABLE_CELLS {
+    if columns > crate::ops::table::MAX_FRAGMENT_COLUMNS {
+        return Err(failure(
+            EditFailureCode::LimitExceeded,
+            format!(
+                "a table holds at most {} columns",
+                crate::ops::table::MAX_FRAGMENT_COLUMNS
+            ),
+            Some(requested),
+        ));
+    }
+    if rows.len().saturating_mul(columns) > MAX_TABLE_CELLS {
         return Err(failure(
             EditFailureCode::LimitExceeded,
             format!("a table holds at most {MAX_TABLE_CELLS} cells"),

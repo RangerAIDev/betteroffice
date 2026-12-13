@@ -149,3 +149,25 @@ it('deletes the tables inside a deleted span and the table beside a paragraph', 
   expect(xml).toContain('Heading');
   expect(xml).toContain('Next');
 });
+
+it('adds list definitions to a numbering part outside the body folder', async () => {
+  const parts: PartsMap = new Map(Object.entries(unzipContainer(fixture(paragraph('00000001', 'Lists'), NUMBERING))) as [string, Uint8Array][]);
+  const text = (name: string) => new TextDecoder().decode(parts.get(name));
+  parts.set('lists/numbering.xml', parts.get('word/numbering.xml')!);
+  parts.delete('word/numbering.xml');
+  parts.set('word/_rels/document.xml.rels', toBytes(text('word/_rels/document.xml.rels').replace('Target="numbering.xml"', 'Target="../lists/numbering.xml"')));
+  parts.set('[Content_Types].xml', toBytes(text('[Content_Types].xml').replace('/word/numbering.xml', '/lists/numbering.xml')));
+  const session = await open(new Uint8Array(rezipPartsToArrayBuffer(parts)));
+  apply(session, [{
+    op: 'insertParagraphs',
+    target: { story: 'body', paraId: '00000001' },
+    at: 'end',
+    paragraphs: [{ text: 'New', list: { kind: 'bullet' } }],
+  }]);
+  const read = session.readParagraphs({ view: 'accepted' });
+  const numId = read.ok ? read.paragraphs[1]!.list!.numId : '';
+  const files = await saved(session);
+  expect(Object.keys(files).filter(name => name.endsWith('numbering.xml'))).toEqual(['lists/numbering.xml']);
+  expect(files['lists/numbering.xml']).toContain('<w:num w:numId="1">');
+  expect(files['lists/numbering.xml']).toContain(`<w:num w:numId="${numId}">`);
+});

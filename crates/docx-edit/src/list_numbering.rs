@@ -221,6 +221,10 @@ impl EditingDoc {
         let prefix = root_prefix(source).ok_or("the numbering part has no w:numbering root")?;
         let (abstracts, instances) = definitions(&missing, first_abstract, &prefix);
         let close = format!("</{prefix}numbering>");
+        let expanded = (!source.contains(&close))
+            .then(|| expand_empty_root(source, &prefix))
+            .flatten();
+        let source = expanded.as_deref().unwrap_or(source);
         let first_num = find_element(source, &format!("{prefix}num"));
         let cleanup = source.find(&format!("<{prefix}numIdMacAtCleanup"));
         let end = source
@@ -308,6 +312,19 @@ fn root_prefix(xml: &str) -> Option<String> {
         };
     }
     None
+}
+
+/// `xml` with its self-closing `numbering` root written as a start and an end tag.
+fn expand_empty_root(xml: &str, prefix: &str) -> Option<String> {
+    let start = find_element(xml, &format!("{prefix}numbering"))?;
+    let end = start + xml[start..].find('>')?;
+    xml[..end].ends_with('/').then(|| {
+        format!(
+            "{}></{prefix}numbering>{}",
+            xml[..end - 1].trim_end(),
+            &xml[end + 1..]
+        )
+    })
 }
 
 /// The byte offset of the first start tag named exactly `name`.

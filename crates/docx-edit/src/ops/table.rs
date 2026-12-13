@@ -469,7 +469,7 @@ fn set_spans(cell: &mut CellData, rowspan: usize, colspan: usize) {
 }
 
 const MAX_FRAGMENT_ROWS: usize = 1000;
-const MAX_FRAGMENT_COLUMNS: usize = 1000;
+pub(crate) const MAX_FRAGMENT_COLUMNS: usize = 1000;
 const MAX_FRAGMENT_CELLS: usize = 10_000;
 const MAX_FRAGMENT_DEPTH: usize = 8;
 

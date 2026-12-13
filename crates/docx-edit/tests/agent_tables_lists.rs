@@ -1,8 +1,8 @@
 use docx_edit::{
-    EditApplication, EditFailureCode, EditHistory, EditOperation, EditRefusal, EditRequest,
-    EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind, ParagraphInput,
-    ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableCellInput, TargetEdge, TextRun,
-    UndoSession, seed_from_docx,
+    CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
+    EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
+    ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableCellInput,
+    TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
 
 const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
@@ -654,4 +654,118 @@ fn delete_table_refuses_a_bookmark_leaving_it_or_a_control_in_it() {
         );
         assert_eq!(tables(&doc), 1);
     }
+}
+
+fn listed(doc: &EditingDoc) {
+    apply(
+        doc,
+        vec![EditOperation::InsertParagraphs {
+            target: body("00000001"),
+            at: TargetEdge::End,
+            paragraphs: vec![item("a", Some(ListKind::Bullet), 0)],
+        }],
+    );
+}
+
+#[test]
+fn delete_table_refuses_a_table_with_one_pending_row() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("kept")], vec![cell("gone")]],
+        )],
+    );
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    for step in [
+        EditOperation::DeleteTable {
+            target: body("00000002"),
+            at: TargetEdge::Start,
+        },
+        EditOperation::DeleteParagraphs {
+            story: "body".to_owned(),
+            first_para_id: "00000001".to_owned(),
+            last_para_id: "00000002".to_owned(),
+        },
+    ] {
+        refuse(&doc, vec![step]);
+    }
+    assert_eq!(tables(&doc), 1);
+}
+
+#[test]
+fn insert_table_refuses_more_columns_than_a_table_reads() {
+    let doc = open(&p("00000001", "Heading"));
+    let refusal = refuse(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![(0..1001).map(|_| cell("x")).collect()],
+        )],
+    );
+    assert_eq!(refusal.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_full_table_fits_before_an_existing_paragraph() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    let rows = (0..32)
+        .map(|_| (0..32).map(|_| cell("x")).collect())
+        .collect();
+    apply(
+        &doc,
+        vec![insert_table("00000002", TargetEdge::Start, rows)],
+    );
+    assert_eq!(tables(&doc), 1);
+}
+
+#[test]
+fn a_self_closing_numbering_part_takes_new_lists() {
+    let doc = open(&p("00000001", "Lists"));
+    listed(&doc);
+    let patch = doc
+        .patch_numbering_parts(
+            "word/numbering.xml",
+            Some(r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" />"#),
+            CONTENT_TYPES,
+            Some(DOCUMENT_RELS),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(patch.numbering.starts_with(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum "#
+    ));
+    assert!(patch.numbering.ends_with(r#"</w:num></w:numbering>"#));
+}
+
+#[test]
+fn a_hyperlink_named_like_the_numbering_part_does_not_link_it() {
+    let doc = open(&p("00000001", "Lists"));
+    listed(&doc);
+    let rels = DOCUMENT_RELS.replace(
+        "</Relationships>",
+        r#"<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="numbering.xml" TargetMode="External"/></Relationships>"#,
+    );
+    let patch = doc
+        .patch_numbering_parts("word/numbering.xml", None, CONTENT_TYPES, Some(&rels))
+        .unwrap()
+        .unwrap();
+    assert!(patch.relationships.unwrap().contains(
+        r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#
+    ));
 }
