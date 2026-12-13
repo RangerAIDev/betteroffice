@@ -1772,11 +1772,16 @@ impl EditingDoc {
             identity::promote_story(self, &mut txn, story_id);
         }
         let mut allocator = IdAllocator::new(self, &txn);
-        let first_num_id = records
-            .iter()
-            .filter_map(|record| record.list.map(|(_, _, _, floor)| floor))
-            .max()
-            .map(|floor| floor.max(self.used_num_floor(&txn)));
+        let mut kinds = Vec::new();
+        let mut floor = 1;
+        for (kind, _, instance, lowest) in records.iter().filter_map(|record| record.list) {
+            if kinds.len() <= instance as usize {
+                kinds.resize(instance as usize + 1, kind);
+            }
+            floor = floor.max(lowest);
+        }
+        let first_num_id =
+            (!kinds.is_empty()).then(|| self.allocate_lists(&mut txn, &kinds, floor));
         let mut index = at;
         let mut ids = Vec::with_capacity(records.len());
         for record in records {

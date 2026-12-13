@@ -92,16 +92,21 @@ it('saves list items with numbering definitions in a document that had none', as
     ],
   }]);
   const read = session.readParagraphs({ view: 'accepted' });
-  expect(read.ok && read.paragraphs.slice(1).map(entry => [entry.list?.numId, entry.list?.level])).toEqual([['1', 0], ['1', 1], ['2', 0]]);
+  if (!read.ok) throw new Error('read failed');
+  const [number, nested, bullet] = read.paragraphs.slice(1).map(entry => entry.list!);
+  expect([number!.level, nested!.level, bullet!.level]).toEqual([0, 1, 0]);
+  expect(nested!.numId).toBe(number!.numId);
+  expect(bullet!.numId).toBe(String(Number(number!.numId) + 1));
 
   const parts = await saved(session);
   const xml = parts['word/document.xml']!;
   expect(xml.match(/<w:numPr>/g)).toHaveLength(3);
-  expect(xml).toContain('<w:numId w:val="2"/>');
+  expect(xml).toContain(`<w:numId w:val="${bullet!.numId}"/>`);
   const numbering = parts['word/numbering.xml']!;
-  expect(numbering).toContain('<w:num w:numId="1">');
-  expect(numbering).toContain('<w:num w:numId="2">');
+  expect(numbering).toContain(`<w:num w:numId="${number!.numId}">`);
+  expect(numbering).toContain(`<w:num w:numId="${bullet!.numId}">`);
   expect(numbering).toContain('<w:numFmt w:val="bullet"/>');
+  expect(numbering).toMatch(/<w:lvl w:ilvl="1">.*?<w:ind w:left="1440" w:hanging="360"\/>/);
   expect(parts['[Content_Types].xml']).toContain('PartName="/word/numbering.xml"');
   expect(parts['word/_rels/document.xml.rels']).toContain('Target="numbering.xml"');
 
@@ -118,11 +123,14 @@ it('appends list definitions to an existing numbering part', async () => {
     at: 'end',
     paragraphs: [{ text: 'New', list: { kind: 'number' } }],
   }]);
+  const read = session.readParagraphs({ view: 'accepted' });
+  const numId = read.ok ? read.paragraphs[1]!.list!.numId : '';
+  expect(Number(numId)).toBeGreaterThan(1);
   const parts = await saved(session);
-  expect(parts['word/document.xml']).toContain('<w:numId w:val="2"/>');
+  expect(parts['word/document.xml']).toContain(`<w:numId w:val="${numId}"/>`);
   const numbering = parts['word/numbering.xml']!;
   expect(numbering).toContain('<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>');
-  expect(numbering).toContain('<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>');
+  expect(numbering).toContain(`<w:num w:numId="${numId}"><w:abstractNumId w:val="1"/></w:num>`);
   expect(numbering.indexOf('w:abstractNumId="1"')).toBeLessThan(numbering.indexOf('<w:num '));
 });
 

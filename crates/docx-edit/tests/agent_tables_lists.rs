@@ -269,14 +269,14 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
         .map(|paragraph| paragraph.list)
         .collect();
     let list = |index: usize| lists[index].as_ref().unwrap();
-    assert_eq!(list(0).num_id, "5");
-    assert_eq!(list(1).num_id, "5");
+    assert_eq!(list(0).num_id, "7");
+    assert_eq!(list(1).num_id, "7");
     assert_eq!(list(1).level, 1);
-    assert_eq!(list(2).num_id, "5");
-    assert_eq!(list(3).num_id, "6");
+    assert_eq!(list(2).num_id, "7");
+    assert_eq!(list(3).num_id, "8");
     assert_eq!(list(3).format, "bullet");
     assert!(lists[4].is_none());
-    assert_eq!(list(5).num_id, "7");
+    assert_eq!(list(5).num_id, "9");
     assert_eq!(list(0).marker.as_deref(), Some("1."));
     assert_eq!(list(2).marker.as_deref(), Some("2."));
     assert_eq!(list(3).marker.as_deref(), Some("\u{2022}"));
@@ -293,7 +293,7 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
         .unwrap();
     assert!(patch.content_types.is_none() && patch.relationships.is_none());
     let xml = &patch.numbering;
-    for num in 4..=7 {
+    for num in [4, 7, 8, 9] {
         assert!(xml.contains(&format!("<w:num w:numId=\"{num}\">")), "{xml}");
     }
     assert!(xml.find("w:abstractNumId=\"6\"").unwrap() < xml.find("<w:num ").unwrap());
@@ -307,7 +307,7 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
     assert_eq!(reparsed.definitions.nums.len(), 4);
     assert!(
         reparsed
-            .get_level(6.0, 0.0)
+            .get_level(8.0, 0.0)
             .is_some_and(|level| level.num_fmt == "bullet")
     );
     assert!(
@@ -333,7 +333,7 @@ fn a_document_without_numbering_gets_a_numbering_part() {
             paragraphs: vec![item("a", Some(ListKind::Bullet), 0)],
         }],
     );
-    assert_eq!(read(&doc, "body")[1].list.as_ref().unwrap().num_id, "1");
+    assert_eq!(read(&doc, "body")[1].list.as_ref().unwrap().num_id, "2");
     assert!(doc.lists_need_numbering());
     let patch = doc
         .patch_numbering_parts(
@@ -347,7 +347,7 @@ fn a_document_without_numbering_gets_a_numbering_part() {
     assert!(
         patch
             .numbering
-            .contains(r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#)
+            .contains(r#"<w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num>"#)
     );
     assert!(
         patch
@@ -493,4 +493,165 @@ fn delete_paragraphs_still_refuses_a_block_control_in_the_span() {
         }],
     );
     assert_eq!(refused.failure.code, EditFailureCode::Unsupported);
+}
+
+#[test]
+fn saving_defines_only_the_lists_batches_create() {
+    let dangling = r#"<w:p w14:paraId="00000001"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Dangling</w:t></w:r></w:p>"#;
+    let doc = EditingDoc::new(9000);
+    seed_from_docx(&doc, &package(dangling, Some(NUMBERING))).unwrap();
+    assert!(!doc.lists_need_numbering());
+    let patch = |doc: &EditingDoc| {
+        doc.patch_numbering_parts(
+            "word/numbering.xml",
+            Some(NUMBERING),
+            CONTENT_TYPES,
+            Some(DOCUMENT_RELS),
+        )
+        .unwrap()
+    };
+    assert!(patch(&doc).is_none());
+    apply(
+        &doc,
+        vec![EditOperation::InsertParagraphs {
+            target: body("00000001"),
+            at: TargetEdge::End,
+            paragraphs: vec![item("new", Some(ListKind::Bullet), 0)],
+        }],
+    );
+    assert_eq!(read(&doc, "body")[1].list.as_ref().unwrap().num_id, "8");
+    assert!(doc.lists_need_numbering());
+    let xml = patch(&doc).unwrap().numbering;
+    assert!(xml.contains(r#"<w:num w:numId="8">"#), "{xml}");
+    assert!(!xml.contains(r#"<w:num w:numId="7">"#), "{xml}");
+}
+
+#[test]
+fn concurrent_replicas_allocate_different_list_ids() {
+    let ids: Vec<String> = [9001, 9002]
+        .into_iter()
+        .map(|client| {
+            let doc = EditingDoc::new(client);
+            seed_from_docx(&doc, &package(&p("00000001", "Lists"), None)).unwrap();
+            apply(
+                &doc,
+                vec![EditOperation::InsertParagraphs {
+                    target: body("00000001"),
+                    at: TargetEdge::End,
+                    paragraphs: vec![item("a", Some(ListKind::Number), 0)],
+                }],
+            );
+            read(&doc, "body")[1].list.as_ref().unwrap().num_id.clone()
+        })
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn list_items_carry_their_level_indent() {
+    let doc = open(&p("00000001", "Lists"));
+    let applied = apply(
+        &doc,
+        vec![EditOperation::InsertParagraphs {
+            target: body("00000001"),
+            at: TargetEdge::End,
+            paragraphs: vec![item("nested", Some(ListKind::Bullet), 1)],
+        }],
+    );
+    let id = &applied.receipts[0].new_paragraphs[0].para_id;
+    let properties = doc
+        .paragraphs("body")
+        .unwrap()
+        .into_iter()
+        .find(|paragraph| &paragraph.para_id == id)
+        .unwrap()
+        .properties;
+    assert_eq!(
+        properties.get("indentLeft"),
+        Some(&yrs::Any::Number(1440.0))
+    );
+    assert_eq!(
+        properties.get("indentFirstLine"),
+        Some(&yrs::Any::Number(-360.0))
+    );
+    assert_eq!(properties.get("hangingIndent"), Some(&yrs::Any::Bool(true)));
+}
+
+#[test]
+fn steps_inside_a_removed_table_conflict_with_its_removal() {
+    let doc = open(&format!(
+        "{}{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Body"),
+        p("00000003", "Tail")
+    ));
+    let applied = apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("x")]],
+        )],
+    );
+    let inside = applied.receipts[0].table.as_ref().unwrap().cells[0][0].clone();
+    let edit_inside = EditOperation::InsertText {
+        runs: None,
+        target: docx_edit::TextTarget::Paragraph(inside),
+        at: TargetEdge::End,
+        text: "y".to_owned(),
+    };
+    let refused = refuse(
+        &doc,
+        vec![
+            EditOperation::DeleteTable {
+                target: body("00000002"),
+                at: TargetEdge::Start,
+            },
+            edit_inside.clone(),
+        ],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::OverlappingSteps);
+    let refused = refuse(
+        &doc,
+        vec![
+            edit_inside,
+            EditOperation::DeleteParagraphs {
+                story: "body".to_owned(),
+                first_para_id: "00000001".to_owned(),
+                last_para_id: "00000002".to_owned(),
+            },
+        ],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::OverlappingSteps);
+    assert_eq!(tables(&doc), 1);
+}
+
+#[test]
+fn delete_table_refuses_a_bookmark_leaving_it_or_a_control_in_it() {
+    let crossing = format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:bookmarkStart w:id="5" w:name="mark"/><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p w14:paraId="00000002"><w:r><w:t>Next</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p>"#,
+        p("00000001", "Heading"),
+    );
+    let control = format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:sdt><w:sdtPr><w:tag w:val="block"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:sdtContent></w:sdt><w:p/></w:tc></w:tr></w:tbl>{}"#,
+        p("00000001", "Heading"),
+        p("00000002", "Next"),
+    );
+    for body_xml in [crossing, control] {
+        let doc = open(&body_xml);
+        assert_eq!(tables(&doc), 1);
+        let refused = refuse(
+            &doc,
+            vec![EditOperation::DeleteTable {
+                target: body("00000001"),
+                at: TargetEdge::End,
+            }],
+        );
+        assert_eq!(
+            refused.failure.code,
+            EditFailureCode::Unsupported,
+            "{body_xml}"
+        );
+        assert_eq!(tables(&doc), 1);
+    }
 }

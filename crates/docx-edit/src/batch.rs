@@ -1010,10 +1010,21 @@ struct Planned {
     /// Fills the copy of the step's control that another story reading its part holds; it
     /// has no preview or receipt of its own.
     companion: bool,
+    /// The table cell stories the step removes.
+    dropped: Vec<String>,
 }
 
 impl Planned {
     fn conflicts(&self, other: &Self) -> bool {
+        let drops = |owner: &Self, other: &Self| {
+            owner
+                .dropped
+                .iter()
+                .any(|story| *story == other.story || other.also_changes.as_ref() == Some(story))
+        };
+        if drops(self, other) || drops(other, self) {
+            return true;
+        }
         if self.story != other.story {
             return false;
         }
@@ -1056,6 +1067,7 @@ fn direct_admissible<T: ReadTxn>(doc: &EditingDoc, txn: &T, steps: &[Planned]) -
             crate::document_properties::DOCUMENT_PROPERTIES,
             crate::style_languages::STYLE_LANGUAGES,
             crate::section_margins::SECTION_MARGINS,
+            crate::list_numbering::BATCH_LISTS,
             crate::identity::PARAGRAPH_IDS,
             crate::identity::SOURCE_PARAGRAPH_IDS,
             crate::identity::SESSION,
@@ -1677,6 +1689,7 @@ fn plan_selection<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -1808,6 +1821,7 @@ fn plan_insert_paragraphs<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -2057,7 +2071,7 @@ fn plan_delete_paragraphs<T: ReadTxn>(
     {
         return Err(unsupported("a comment is anchored in the span", &requested));
     }
-    check_table_cells(views, &cells, &requested)?;
+    let dropped = check_table_cells(views, source, &cells, &requested)?;
     Ok(Planned {
         index,
         story: story_id.to_owned(),
@@ -2077,6 +2091,7 @@ fn plan_delete_paragraphs<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped,
     })
 }
 
@@ -2109,14 +2124,16 @@ fn leading_tables<T: ReadTxn>(
         .collect()
 }
 
-/// Refuses removing table cells that hold a comment, a lock or a tracked change.
+/// Refuses removing table cells that hold what a span deletion refuses, a lock or a tracked
+/// change, and returns every story the removal drops, nested cells included.
 fn check_table_cells<T: ReadTxn>(
     views: &mut Views<'_, T>,
+    source: &SourceMetadata,
     cells: &[String],
     target: &EditTarget,
-) -> Result<(), EditFailure> {
+) -> Result<Vec<String>, EditFailure> {
     let Some(stories) = views.txn().get_map(crate::STORIES) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let nested: Vec<String> = crate::live_stories(&stories, views.txn())
         .map(|(id, _)| id.to_owned())
@@ -2126,6 +2143,7 @@ fn check_table_cells<T: ReadTxn>(
                 .any(|cell| id == cell || id.starts_with(&format!("{cell}:")))
         })
         .collect();
+    let mut read = Vec::with_capacity(nested.len());
     for story in &nested {
         if crate::empty_cells::is_empty_cell(views.txn(), story) {
             continue;
@@ -2134,18 +2152,53 @@ fn check_table_cells<T: ReadTxn>(
             return Err(unsupported("a comment is anchored in a table cell", target));
         }
         views.check_story_writable(story, target)?;
-        if let Some(view) = views.story(story, EditTextView::Accepted)
-            && (0..view.paragraphs.len()).any(|index| {
-                view.structurally_revised(index) || view.paragraphs[index].has_revisions()
-            })
+        let Some(view) = views.story(story, EditTextView::Accepted) else {
+            continue;
+        };
+        if (0..view.paragraphs.len())
+            .any(|index| view.structurally_revised(index) || view.paragraphs[index].has_revisions())
         {
             return Err(revision_conflict(
                 "a table cell carries a tracked change",
                 target,
             ));
         }
+        for paragraph in &view.paragraphs {
+            if paragraph.node_start > paragraph.start
+                && leading_tables(views.txn(), story, paragraph.start, paragraph.node_start)
+                    .is_none()
+            {
+                return Err(unsupported(
+                    "a table cell holds a content control or break block",
+                    target,
+                ));
+            }
+            if let Some((kind, _)) = paragraph
+                .embeds
+                .iter()
+                .find(|(kind, _)| !matches!(kind.as_str(), "break" | "image"))
+            {
+                return Err(unsupported(
+                    format!("deleting the table would destroy a {kind:?} embed"),
+                    target,
+                ));
+            }
+        }
+        if !opaque_anchors(source, &view, &[], target)?.is_empty() {
+            return Err(unsupported("a table cell holds an opaque block", target));
+        }
+        if !field_result_blocks(&view, views.txn()).is_empty() {
+            return Err(unsupported(
+                "a table cell holds a field's cached result",
+                target,
+            ));
+        }
+        read.push(view);
     }
-    Ok(())
+    if !bookmarks_balanced(read.iter().flat_map(|view| view.paragraphs.iter())) {
+        return Err(unsupported("a bookmark crosses the table boundary", target));
+    }
+    Ok(nested)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2277,6 +2330,7 @@ fn plan_insert_table<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -2344,8 +2398,7 @@ fn plan_delete_table<T: ReadTxn>(
                 missing()
             }
         })?;
-    let cells = &found[0].1;
-    check_table_cells(views, cells, &requested)?;
+    let dropped = check_table_cells(views, source, &found[0].1, &requested)?;
     Ok(Planned {
         index,
         story: target.story.clone(),
@@ -2368,6 +2421,7 @@ fn plan_delete_table<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped,
     })
 }
 
@@ -2453,6 +2507,7 @@ fn plan_style<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -2909,6 +2964,7 @@ fn plan_inline_fill<T: ReadTxn>(
         control,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -3090,6 +3146,7 @@ fn plan_block_fill<T: ReadTxn>(
         control,
         also_changes: Some(parent),
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -3171,6 +3228,7 @@ fn plan_section<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -3385,6 +3443,7 @@ fn plan_format<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
+        dropped: Vec::new(),
     })
 }
 
@@ -4908,6 +4967,7 @@ mod direct_tests {
                 control: None,
                 also_changes: None,
                 companion: false,
+                dropped: Vec::new(),
             }],
         }
     }
