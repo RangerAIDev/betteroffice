@@ -1768,13 +1768,41 @@ fn delete_table_in_txn(
     data: &TableData,
 ) -> OpResult<TableReceipt> {
     let mut deleted = Vec::new();
-    for row in &data.rows {
-        for cell in &row.cells {
-            remove_story_tree(txn, &cell.story, &mut deleted);
-        }
-    }
+    remove_table_cells(txn, data, &mut deleted);
     parent_story.remove_range(txn, table_index, 1);
     receipt(locator.clone(), None, Vec::new(), deleted, Vec::new())
+}
+
+fn remove_table_cells(txn: &mut TransactionMut<'_>, data: &TableData, deleted: &mut Vec<String>) {
+    for cell in data.rows.iter().flat_map(|row| &row.cells) {
+        remove_story_tree(txn, &cell.story, deleted);
+    }
+}
+
+/// The ordinal of a table inserted at story index `at`.
+fn table_ordinal<T: ReadTxn>(story: &TextRef, txn: &T, at: u32) -> u32 {
+    let mut ordinal = 0u32;
+    let mut offset = 0u32;
+    for diff in story.diff(txn, YChange::identity) {
+        if offset >= at {
+            break;
+        }
+        if let Out::YMap(map) = &diff.insert
+            && map_string(map, txn, KIND_KEY).as_deref() == Some("table")
+        {
+            ordinal += 1;
+        }
+        offset += out_len(&diff.insert);
+    }
+    ordinal
+}
+
+/// A table [`EditingDoc::insert_blank_table`] inserted.
+struct BlankTable {
+    locator: TableLocator,
+    data: TableData,
+    /// Each cell's story and paragraph key, row by row.
+    cells: Vec<Vec<(String, String)>>,
 }
 
 impl EditingDoc {
@@ -1925,74 +1953,29 @@ impl EditingDoc {
             None
         };
 
-        let mut ordinal = 0u32;
-        let mut offset = 0u32;
-        for diff in story.diff(&txn, YChange::identity) {
-            if offset >= at.index {
-                break;
-            }
-            if let Out::YMap(map) = &diff.insert
-                && map_string(map, &txn, KIND_KEY).as_deref() == Some("table")
-            {
-                ordinal += 1;
-            }
-            offset += out_len(&diff.insert);
-        }
-        let locator = TableLocator::new(at.story.clone(), ordinal);
-        let mut used = story_ids(&txn);
-        let mut ids = IdAllocator::new(self, &txn);
-        let table_slot = fresh_table_slot(&used, &at.story, ordinal as usize);
-        let base = format!("{}:t{table_slot}", at.story);
-        let mut created_story_ids = Vec::with_capacity((rows * columns) as usize);
-        let mut new_para_ids = Vec::with_capacity((rows * columns) as usize + 1);
-        new_para_ids.extend(split_para_id);
         let revision = revision_id
             .as_ref()
             .map(|id| revision_value(id, &ctx.revision_author()));
-        let borders = default_cell_borders();
-        let mut table_rows = Vec::with_capacity(rows as usize);
-        for row in 0..rows as usize {
-            let mut cells = Vec::with_capacity(columns as usize);
-            for column in 0..columns as usize {
-                let story_id = fresh_cell_story(&mut used, &base, row, column, self.client_id());
-                let para_id = create_cell_story(self, &mut txn, &mut ids, &story_id)?;
-                cells.push(CellData {
-                    tc_pr: HashMap::from([
-                        ("rowspan".to_owned(), Any::Number(1.0)),
-                        ("colspan".to_owned(), Any::Number(1.0)),
-                        ("borders".to_owned(), borders.clone()),
-                    ]),
-                    story: story_id.clone(),
-                });
-                created_story_ids.push(story_id);
-                new_para_ids.push(para_id);
-            }
-            let mut tr_pr = HashMap::new();
-            if let Some(revision) = revision.as_ref() {
-                tr_pr.insert(TR_INS.to_owned(), revision.clone());
-            }
-            table_rows.push(RowData { tr_pr, cells });
-        }
-        let width = (9360.0 / columns as f64).floor().max(1.0);
-        let data = TableData {
-            tbl_pr: HashMap::from([
-                ("width".to_owned(), Any::Number(9360.0)),
-                ("widthType".to_owned(), Any::from("dxa")),
-            ]),
-            grid: vec![Any::Number(width); columns as usize],
-            rows: table_rows,
-        };
-        let table = story.insert_embed_with_attributes(
+        let table = self.insert_blank_table(
             &mut txn,
+            &story,
+            &at.story,
             at.index,
-            MapPrelim::default(),
-            insertion_attrs(None, None),
-        );
-        table.insert(&mut txn, KIND_KEY, "table");
-        write_table(&mut txn, &table, &data);
+            rows as usize,
+            columns as usize,
+            |_| {
+                revision
+                    .iter()
+                    .map(|revision| (TR_INS.to_owned(), revision.clone()))
+                    .collect()
+            },
+        )?;
+        let (created_story_ids, cell_para_ids): (Vec<_>, Vec<_>) =
+            table.cells.into_iter().flatten().unzip();
+        let new_para_ids = split_para_id.into_iter().chain(cell_para_ids).collect();
         let mut receipt = receipt(
-            locator,
-            Some(&data),
+            table.locator,
+            Some(&table.data),
             created_story_ids,
             Vec::new(),
             new_para_ids,
@@ -2020,49 +2003,70 @@ impl EditingDoc {
         let mut txn = self.transact_for(&EditCtx::local(String::new(), String::new()));
         let story = story_ref(&txn, story_id)?;
         check_position(&story, &txn, at)?;
-        let mut ordinal = 0usize;
-        let mut offset = 0u32;
-        for diff in story.diff(&txn, YChange::identity) {
-            if offset >= at {
-                break;
+        let table = self.insert_blank_table(
+            &mut txn,
+            &story,
+            story_id,
+            at,
+            cells.len(),
+            columns,
+            |row| {
+                if header && row == 0 {
+                    HashMap::from([("isHeader".to_owned(), Any::Bool(true))])
+                } else {
+                    HashMap::new()
+                }
+            },
+        )?;
+        for (runs, (cell_id, _)) in cells.iter().flatten().zip(table.cells.iter().flatten()) {
+            let cell = story_ref(&txn, cell_id)?;
+            if let Some((_, mark)) = crate::pilcrows(&cell, &txn).into_iter().next() {
+                for (key, value) in properties.iter().filter(|(key, _)| !is_identity_key(key)) {
+                    mark.insert(&mut txn, key.clone(), value.clone());
+                }
             }
-            if let Out::YMap(map) = &diff.insert
-                && map_string(map, &txn, KIND_KEY).as_deref() == Some("table")
-            {
-                ordinal += 1;
+            let mut index = 0;
+            for part in runs.iter().filter(|part| !part.text.is_empty()) {
+                let mut attrs: Attrs = crate::ops::text::overlaid(run, &part.overlay)
+                    .into_iter()
+                    .filter(|(key, _)| !crate::format::PROTECTED_ATTRS.contains(&key.as_str()))
+                    .map(|(key, value)| (Arc::from(key.as_str()), value))
+                    .collect();
+                attrs.extend(insertion_attrs(None, None));
+                cell.insert_with_attributes(&mut txn, index, part.text.as_str(), attrs);
+                index += crate::ops::utf16_len(&part.text);
             }
-            offset += out_len(&diff.insert);
         }
-        let mut used = story_ids(&txn);
-        let mut ids = IdAllocator::new(self, &txn);
-        let base = format!("{story_id}:t{}", fresh_table_slot(&used, story_id, ordinal));
+        Ok(table.cells)
+    }
+
+    /// Inserts a bordered `rows` by `columns` table of empty one-paragraph cells at story index
+    /// `at`, with `row_properties` as each row's `trPr`.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_blank_table(
+        &self,
+        txn: &mut TransactionMut<'_>,
+        story: &TextRef,
+        story_id: &str,
+        at: u32,
+        rows: usize,
+        columns: usize,
+        row_properties: impl Fn(usize) -> HashMap<String, Any>,
+    ) -> OpResult<BlankTable> {
+        let ordinal = table_ordinal(story, txn, at);
+        let mut used = story_ids(txn);
+        let mut ids = IdAllocator::new(self, txn);
+        let table_slot = fresh_table_slot(&used, story_id, ordinal as usize);
+        let base = format!("{story_id}:t{table_slot}");
         let borders = default_cell_borders();
-        let mut targets = Vec::with_capacity(cells.len());
-        let mut rows = Vec::with_capacity(cells.len());
-        for (row_index, row) in cells.iter().enumerate() {
+        let mut cells = Vec::with_capacity(rows);
+        let mut table_rows = Vec::with_capacity(rows);
+        for row in 0..rows {
             let mut row_targets = Vec::with_capacity(columns);
             let mut row_cells = Vec::with_capacity(columns);
-            for (column, runs) in row.iter().enumerate() {
-                let cell_id =
-                    fresh_cell_story(&mut used, &base, row_index, column, self.client_id());
-                let para_id = create_cell_story(self, &mut txn, &mut ids, &cell_id)?;
-                let cell = story_ref(&txn, &cell_id)?;
-                if let Some((_, mark)) = crate::pilcrows(&cell, &txn).into_iter().next() {
-                    for (key, value) in properties.iter().filter(|(key, _)| !is_identity_key(key)) {
-                        mark.insert(&mut txn, key.clone(), value.clone());
-                    }
-                }
-                let mut index = 0;
-                for part in runs.iter().filter(|part| !part.text.is_empty()) {
-                    let mut attrs: Attrs = crate::ops::text::overlaid(run, &part.overlay)
-                        .into_iter()
-                        .filter(|(key, _)| !crate::format::PROTECTED_ATTRS.contains(&key.as_str()))
-                        .map(|(key, value)| (Arc::from(key.as_str()), value))
-                        .collect();
-                    attrs.extend(insertion_attrs(None, None));
-                    cell.insert_with_attributes(&mut txn, index, part.text.as_str(), attrs);
-                    index += crate::ops::utf16_len(&part.text);
-                }
+            for column in 0..columns {
+                let cell_id = fresh_cell_story(&mut used, &base, row, column, self.client_id());
+                let para_id = create_cell_story(self, txn, &mut ids, &cell_id)?;
                 row_cells.push(CellData {
                     tc_pr: HashMap::from([
                         ("rowspan".to_owned(), Any::Number(1.0)),
@@ -2073,15 +2077,11 @@ impl EditingDoc {
                 });
                 row_targets.push((cell_id, para_id));
             }
-            let mut tr_pr = HashMap::new();
-            if header && row_index == 0 {
-                tr_pr.insert("isHeader".to_owned(), Any::Bool(true));
-            }
-            rows.push(RowData {
-                tr_pr,
+            table_rows.push(RowData {
+                tr_pr: row_properties(row),
                 cells: row_cells,
             });
-            targets.push(row_targets);
+            cells.push(row_targets);
         }
         let width = (9360.0 / columns as f64).floor().max(1.0);
         let data = TableData {
@@ -2090,17 +2090,21 @@ impl EditingDoc {
                 ("widthType".to_owned(), Any::from("dxa")),
             ]),
             grid: vec![Any::Number(width); columns],
-            rows,
+            rows: table_rows,
         };
         let table = story.insert_embed_with_attributes(
-            &mut txn,
+            txn,
             at,
             MapPrelim::default(),
             insertion_attrs(None, None),
         );
-        table.insert(&mut txn, KIND_KEY, "table");
-        write_table(&mut txn, &table, &data);
-        Ok(targets)
+        table.insert(txn, KIND_KEY, "table");
+        write_table(txn, &table, &data);
+        Ok(BlankTable {
+            locator: TableLocator::new(story_id, ordinal),
+            data,
+            cells,
+        })
     }
 
     /// Removes the cell stories, nested ones included, of the tables at story indices `tables`,
@@ -2128,9 +2132,8 @@ impl EditingDoc {
         }
         let mut deleted = Vec::new();
         for (index, map) in maps.into_iter().rev() {
-            for cell in table_cell_stories(&map, &txn).ok_or(OpError::TableUnavailable)? {
-                remove_story_tree(&mut txn, &cell, &mut deleted);
-            }
+            let data = read_table(&map, &txn).map_err(|_| OpError::TableUnavailable)?;
+            remove_table_cells(&mut txn, &data, &mut deleted);
             if embeds {
                 story.remove_range(&mut txn, index, 1);
             }

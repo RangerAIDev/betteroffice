@@ -20,11 +20,6 @@ pub enum ListKind {
 
 const BULLETS: [&str; 3] = ["\u{2022}", "\u{25E6}", "\u{25AA}"];
 
-const NUMBERING_CONTENT_TYPE: &str =
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
-const NUMBERING_RELATIONSHIP: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
-
 /// The root map of the numbering instances batches created, by id, to their kind.
 pub(crate) const BATCH_LISTS: &str = "batchLists";
 
@@ -38,10 +33,7 @@ pub(crate) fn list_properties(kind: ListKind, level: u8, num_id: u32) -> Vec<(St
         ("numId".to_owned(), Any::Number(f64::from(num_id))),
         ("ilvl".to_owned(), Any::Number(f64::from(level))),
     ])));
-    let (format, marker) = match kind {
-        ListKind::Bullet => ("bullet", BULLETS[level as usize % 3].to_owned()),
-        ListKind::Number => ("decimal", format!("%{}.", level + 1)),
-    };
+    let (format, marker) = level_format(kind, u32::from(level));
     vec![
         ("numPr".to_owned(), num_pr),
         (
@@ -63,6 +55,14 @@ pub(crate) fn list_properties(kind: ListKind, level: u8, num_id: u32) -> Vec<(St
 }
 
 const HANGING: u32 = 360;
+
+/// The `numFmt` and `lvlText` of `level` in a list of `kind`.
+fn level_format(kind: ListKind, level: u32) -> (&'static str, String) {
+    match kind {
+        ListKind::Bullet => ("bullet", BULLETS[level as usize % 3].to_owned()),
+        ListKind::Number => ("decimal", format!("%{}.", level + 1)),
+    }
+}
 
 fn level_indent(level: u32) -> u32 {
     720 * (level + 1)
@@ -252,37 +252,8 @@ fn new_numbering_part(
     let numbering = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abstracts}{instances}</w:numbering>"
     );
-    let part = part.trim_start_matches('/');
-    let target = part.rsplit('/').next().unwrap_or(part);
-    let content_types = (!content_types.contains(&format!("PartName=\"/{part}\"")))
-        .then(|| {
-            content_types.rfind("</Types>").map(|at| {
-                format!(
-                    "{}<Override PartName=\"/{part}\" ContentType=\"{NUMBERING_CONTENT_TYPE}\"/>{}",
-                    &content_types[..at],
-                    &content_types[at..]
-                )
-            })
-        })
-        .flatten();
-    let relationships = relationships.unwrap_or(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>",
-    );
-    let relationships = (!relationships.contains(NUMBERING_RELATIONSHIP))
-        .then(|| {
-            let mut next = 1;
-            while relationships.contains(&format!("Id=\"rId{next}\"")) {
-                next += 1;
-            }
-            relationships.rfind("</Relationships>").map(|at| {
-                format!(
-                    "{}<Relationship Id=\"rId{next}\" Type=\"{NUMBERING_RELATIONSHIP}\" Target=\"{target}\"/>{}",
-                    &relationships[..at],
-                    &relationships[at..]
-                )
-            })
-        })
-        .flatten();
+    let (content_types, relationships) =
+        docx_parse::link_numbering_part(part, content_types, relationships);
     NumberingPatch {
         numbering,
         content_types,
@@ -302,10 +273,7 @@ fn definitions(missing: &[(u32, ListKind)], first_abstract: u32, prefix: &str) -
             "<{p}abstractNum {p}abstractNumId=\"{abstract_id}\"><{p}multiLevelType {p}val=\"hybridMultilevel\"/>"
         );
         for level in 0..9u32 {
-            let (format, text) = match kind {
-                ListKind::Bullet => ("bullet", BULLETS[level as usize % 3].to_owned()),
-                ListKind::Number => ("decimal", format!("%{}.", level + 1)),
-            };
+            let (format, text) = level_format(*kind, level);
             let left = level_indent(level);
             let _ = write!(
                 abstracts,

@@ -2018,32 +2018,48 @@ fn ensure_numbering_part(numbering: Option<&NumberingDefinitions>, package: &mut
         return;
     }
     package.set_text("word/numbering.xml", serialize_numbering_xml(numbering));
-
-    if let Some(content_types) = package.text("[Content_Types].xml")
-        && !content_types.contains("PartName=\"/word/numbering.xml\"")
-    {
-        let entry = format!(
-            "<Override PartName=\"/word/numbering.xml\" ContentType=\"{NUMBERING_CONTENT_TYPE}\"/>"
-        );
-        if let Some(updated) = append_before(&content_types, "</Types>", &entry) {
-            package.set_text("[Content_Types].xml", updated);
-        }
-    }
-
     let path = "word/_rels/document.xml.rels";
-    let mut relationships = RelationshipsIndex::parse(read_rels_or_stub(package, path));
-    if !relationships.xml_contains("Target=\"numbering.xml\"") {
-        let relationship_id = relationships.next_id();
-        relationships.push_new(
-            relationship_id,
-            relationship_types::NUMBERING,
-            "numbering.xml".to_owned(),
-            None,
-        );
-        if let Some(updated) = relationships.serialize() {
-            package.set_text(path, updated);
-        }
+    let (content_types, relationships) = link_numbering_part(
+        "word/numbering.xml",
+        &package.text("[Content_Types].xml").unwrap_or_default(),
+        package.text(path).as_deref(),
+    );
+    if let Some(content_types) = content_types {
+        package.set_text("[Content_Types].xml", content_types);
     }
+    if let Some(relationships) = relationships {
+        package.set_text(path, relationships);
+    }
+}
+
+/// Registers `part` as the main document's numbering part: its content-type override and a
+/// relationship in the document's `relationships`. Returns each of the two that changed.
+pub fn link_numbering_part(
+    part: &str,
+    content_types: &str,
+    relationships: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let part = part.trim_start_matches('/');
+    let content_types = (!content_types.contains(&format!("PartName=\"/{part}\"")))
+        .then(|| {
+            let entry = format!(
+                "<Override PartName=\"/{part}\" ContentType=\"{NUMBERING_CONTENT_TYPE}\"/>"
+            );
+            append_before(content_types, "</Types>", &entry)
+        })
+        .flatten();
+    let target = part.rsplit('/').next().unwrap_or(part);
+    let mut index = RelationshipsIndex::parse(normalize_relationships_root(
+        relationships.unwrap_or(EMPTY_RELS_XML),
+    ));
+    let linked = index.xml_contains(&format!("Target=\"{target}\""))
+        || index.xml_contains(&format!("Target=\"/{part}\""));
+    let relationships = (!linked).then(|| {
+        let id = index.next_id();
+        index.push_new(id, relationship_types::NUMBERING, target.to_owned(), None);
+        index.serialize()
+    });
+    (content_types, relationships.flatten())
 }
 
 fn serialize_comment_parts(
