@@ -284,6 +284,7 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
 
     let patch = doc
         .patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             Some(NUMBERING),
             CONTENT_TYPES,
@@ -312,6 +313,7 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
     );
     assert!(
         doc.patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             Some(xml),
             CONTENT_TYPES,
@@ -337,6 +339,7 @@ fn a_document_without_numbering_gets_a_numbering_part() {
     assert!(doc.lists_need_numbering());
     let patch = doc
         .patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             None,
             CONTENT_TYPES,
@@ -503,6 +506,7 @@ fn saving_defines_only_the_lists_batches_create() {
     assert!(!doc.lists_need_numbering());
     let patch = |doc: &EditingDoc| {
         doc.patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             Some(NUMBERING),
             CONTENT_TYPES,
@@ -740,6 +744,7 @@ fn a_self_closing_numbering_part_takes_new_lists() {
     listed(&doc);
     let patch = doc
         .patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             Some(r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" />"#),
             CONTENT_TYPES,
@@ -754,6 +759,7 @@ fn a_self_closing_numbering_part_takes_new_lists() {
 
     let patch = doc
         .patch_numbering_parts(
+            "word/document.xml",
             "word/numbering.xml",
             Some(r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x" x:note='a>b'/>"#),
             CONTENT_TYPES,
@@ -775,10 +781,44 @@ fn a_hyperlink_named_like_the_numbering_part_does_not_link_it() {
         r#"<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="numbering.xml" TargetMode="External"/></Relationships>"#,
     );
     let patch = doc
-        .patch_numbering_parts("word/numbering.xml", None, CONTENT_TYPES, Some(&rels))
+        .patch_numbering_parts(
+            "word/document.xml",
+            "word/numbering.xml",
+            None,
+            CONTENT_TYPES,
+            Some(&rels),
+        )
         .unwrap()
         .unwrap();
     assert!(patch.relationships.unwrap().contains(
         r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#
     ));
+}
+
+#[test]
+fn a_nested_numbering_part_is_linked_by_its_path_from_the_document() {
+    let doc = open(&p("00000001", "Lists"));
+    listed(&doc);
+    let patch = |part: &str, rels: &str| {
+        doc.patch_numbering_parts("word/document.xml", part, None, CONTENT_TYPES, Some(rels))
+            .unwrap()
+            .unwrap()
+            .relationships
+    };
+    let numbering = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+    let linked = DOCUMENT_RELS.replace(
+        "</Relationships>",
+        &format!(r#"<Relationship Id="rId2" Type="{numbering}" Target="lists/numbering.xml"/></Relationships>"#),
+    );
+    assert_eq!(patch("word/lists/numbering.xml", &linked), None);
+    assert!(
+        patch("word/lists/numbering.xml", DOCUMENT_RELS)
+            .unwrap()
+            .contains(r#"Target="lists/numbering.xml""#)
+    );
+    assert!(
+        patch("lists/numbering.xml", DOCUMENT_RELS)
+            .unwrap()
+            .contains(r#"Target="/lists/numbering.xml""#)
+    );
 }

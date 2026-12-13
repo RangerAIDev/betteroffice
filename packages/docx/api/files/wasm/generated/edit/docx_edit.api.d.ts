@@ -887,7 +887,7 @@ export class EditSession {
      * JSON of the numbering, content types and main-part relationships XML that define every
      * numbering instance a paragraph references while `numbering` lacks it, or `undefined`.
      */
-    patch_numbering_parts(part: string, numbering: string | null | undefined, content_types: string, relationships?: string | null): string | undefined;
+    patch_numbering_parts(document: string, part: string, numbering: string | null | undefined, content_types: string, relationships?: string | null): string | undefined;
     /**
      * Patches styles XML with the session's language overrides.
      */
@@ -1983,7 +1983,7 @@ export interface InitOutput {
     readonly editsession_paragraph_unit: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly editsession_paragraphs: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_part_metadata_json: (a: number) => [number, number];
-    readonly editsession_patch_numbering_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly editsession_patch_numbering_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly editsession_patch_style_languages_xml: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_persist_paragraph_ids: (a: number) => [number, number, number, number];
     readonly editsession_prime_save_seed_states: (a: number, b: number, c: number) => number;

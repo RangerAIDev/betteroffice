@@ -61,6 +61,7 @@ impl EditSessionCore {
 
     pub fn patch_numbering_parts(
         &self,
+        document: &str,
         part: &str,
         numbering: Option<&str>,
         content_types: &str,
@@ -68,7 +69,7 @@ impl EditSessionCore {
     ) -> EngineResult<Option<crate::NumberingPatch>> {
         self.engine
             .doc()
-            .patch_numbering_parts(part, numbering, content_types, relationships)
+            .patch_numbering_parts(document, part, numbering, content_types, relationships)
             .map_err(EngineError::message)
     }
 

@@ -1359,6 +1359,7 @@ impl EditSession {
     /// numbering instance a paragraph references while `numbering` lacks it, or `undefined`.
     pub fn patch_numbering_parts(
         &self,
+        document: &str,
         part: &str,
         numbering: Option<String>,
         content_types: &str,
@@ -1367,6 +1368,7 @@ impl EditSession {
         let patch = self
             .core
             .patch_numbering_parts(
+                document,
                 part,
                 numbering.as_deref(),
                 content_types,

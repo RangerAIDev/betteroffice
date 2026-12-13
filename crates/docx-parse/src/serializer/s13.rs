@@ -2020,6 +2020,7 @@ fn ensure_numbering_part(numbering: Option<&NumberingDefinitions>, package: &mut
     package.set_text("word/numbering.xml", serialize_numbering_xml(numbering));
     let path = "word/_rels/document.xml.rels";
     let (content_types, relationships) = link_numbering_part(
+        "word/document.xml",
         "word/numbering.xml",
         &package.text("[Content_Types].xml").unwrap_or_default(),
         package.text(path).as_deref(),
@@ -2032,9 +2033,11 @@ fn ensure_numbering_part(numbering: Option<&NumberingDefinitions>, package: &mut
     }
 }
 
-/// Registers `part` as the main document's numbering part: its content-type override and a
-/// relationship in the document's `relationships`. Returns each of the two that changed.
+/// Registers `part` as the numbering part of main document part `document`: its content-type
+/// override and a relationship in the document's `relationships`. Returns each of the two that
+/// changed.
 pub fn link_numbering_part(
+    document: &str,
     part: &str,
     content_types: &str,
     relationships: Option<&str>,
@@ -2048,20 +2051,30 @@ pub fn link_numbering_part(
             append_before(content_types, "</Types>", &entry)
         })
         .flatten();
-    let target = part.rsplit('/').next().unwrap_or(part);
+    let folder = document.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let target = match part
+        .strip_prefix(folder)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(relative) if !folder.is_empty() => relative.to_owned(),
+        _ if folder.is_empty() => part.to_owned(),
+        _ => format!("/{part}"),
+    };
     let mut index = RelationshipsIndex::parse(normalize_relationships_root(
         relationships.unwrap_or(EMPTY_RELS_XML),
     ));
-    let absolute = format!("/{part}");
     let linked = (0..index.entries.len()).any(|position| {
         let entry = *index.entry(position);
         index.attr(&entry.relationship_type) == Some(relationship_types::NUMBERING)
             && index.attr(&entry.target_mode) != Some("External")
-            && matches!(index.target(&entry), Some(found) if found == target || found == absolute)
+            && index.target(&entry).is_some_and(|found| {
+                crate::relationships::resolve_relative_path(document, found)
+                    .is_ok_and(|resolved| resolved.trim_start_matches('/') == part)
+            })
     });
     let relationships = (!linked).then(|| {
         let id = index.next_id();
-        index.push_new(id, relationship_types::NUMBERING, target.to_owned(), None);
+        index.push_new(id, relationship_types::NUMBERING, target, None);
         index.serialize()
     });
     (content_types, relationships.flatten())

@@ -1379,11 +1379,11 @@ export interface YrsSession extends CollaborationReplica {
     /** Whether a paragraph references a numbering instance the source package does not define. @internal */
     listsNeedNumbering(): boolean;
     /**
-     * The numbering part at `part`, and when it is new the content types and main-part
-     * relationships, defining every list instance a paragraph references that `numbering` lacks;
-     * undefined when none is missing. @internal
+     * The numbering part at `part`, and when it is new the content types and the relationships of
+     * main part `document`, defining every list instance a paragraph references that `numbering`
+     * lacks; undefined when none is missing. @internal
      */
-    patchNumberingParts(part: string, numbering: string | null, contentTypes: string, relationships: string | null): {
+    patchNumberingParts(document: string, part: string, numbering: string | null, contentTypes: string, relationships: string | null): {
         numbering: string;
         contentTypes?: string;
         relationships?: string;

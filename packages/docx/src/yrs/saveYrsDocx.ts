@@ -418,7 +418,7 @@ function withListNumbering(session: YrsSession, bytes: Uint8Array, bodyPart: str
     ?.match(/<Relationship\b[^>]*\/relationships\/numbering"[^>]*>/)?.[0]
     .match(/Target="([^"]+)"/)?.[1];
   const part = partPath(!target ? `${folder}numbering.xml` : target.startsWith('/') ? target : `${folder}${target}`);
-  const patch = session.patchNumberingParts(part, text(part), text('[Content_Types].xml') ?? '', relationships);
+  const patch = session.patchNumberingParts(bodyPart, part, text(part), text('[Content_Types].xml') ?? '', relationships);
   if (!patch) return bytes;
   const encode = (value: string) => new TextEncoder().encode(value);
   parts[part] = encode(patch.numbering);

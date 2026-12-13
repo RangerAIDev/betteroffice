@@ -180,11 +180,12 @@ impl EditingDoc {
 
     /// The parts that define every batch-created numbering instance a paragraph references while `numbering`
     /// (the package's numbering part, if any) lacks it, or `None` when nothing is missing.
-    /// `content_types` and `relationships` are the package's content types and the main
-    /// document part's relationships, updated only when the numbering part, at package path
-    /// `part` beside the main document part, is new.
+    /// `content_types` and `relationships` are the package's content types and the
+    /// relationships of main document part `document`, updated only when the numbering part,
+    /// at package path `part`, is new.
     pub fn patch_numbering_parts(
         &self,
+        document: &str,
         part: &str,
         numbering: Option<&str>,
         content_types: &str,
@@ -211,6 +212,7 @@ impl EditingDoc {
             .unwrap_or(0);
         let Some(source) = numbering else {
             return Ok(Some(new_numbering_part(
+                document,
                 part,
                 &missing,
                 first_abstract,
@@ -246,6 +248,7 @@ impl EditingDoc {
 }
 
 fn new_numbering_part(
+    document: &str,
     part: &str,
     missing: &[(u32, ListKind)],
     first_abstract: u32,
@@ -257,7 +260,7 @@ fn new_numbering_part(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">{abstracts}{instances}</w:numbering>"
     );
     let (content_types, relationships) =
-        docx_parse::link_numbering_part(part, content_types, relationships);
+        docx_parse::link_numbering_part(document, part, content_types, relationships);
     NumberingPatch {
         numbering,
         content_types,
