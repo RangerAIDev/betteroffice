@@ -282,13 +282,21 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
     assert_eq!(list(3).marker.as_deref(), Some("\u{2022}"));
     assert_eq!(list(5).marker.as_deref(), Some("1."));
 
+    let content_types = CONTENT_TYPES.replace(
+        "</Types>",
+        r#"<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#,
+    );
+    let rels = DOCUMENT_RELS.replace(
+        "</Relationships>",
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>"#,
+    );
     let patch = doc
         .patch_numbering_parts(
             "word/document.xml",
             "word/numbering.xml",
             Some(NUMBERING),
-            CONTENT_TYPES,
-            Some(DOCUMENT_RELS),
+            &content_types,
+            Some(&rels),
         )
         .unwrap()
         .unwrap();
@@ -820,5 +828,33 @@ fn a_nested_numbering_part_is_linked_by_its_path_from_the_document() {
         patch("lists/numbering.xml", DOCUMENT_RELS)
             .unwrap()
             .contains(r#"Target="/lists/numbering.xml""#)
+    );
+}
+
+#[test]
+fn an_existing_unlinked_numbering_part_gets_linked() {
+    let doc = open(&p("00000001", "Lists"));
+    listed(&doc);
+    let patch = doc
+        .patch_numbering_parts(
+            "word/document.xml",
+            "word/numbering.xml",
+            Some(NUMBERING),
+            CONTENT_TYPES,
+            Some(DOCUMENT_RELS),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        patch
+            .content_types
+            .unwrap()
+            .contains(r#"PartName="/word/numbering.xml""#)
+    );
+    assert!(
+        patch
+            .relationships
+            .unwrap()
+            .contains(r#"Target="numbering.xml""#)
     );
 }

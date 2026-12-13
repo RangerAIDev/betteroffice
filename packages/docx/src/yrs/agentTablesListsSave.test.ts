@@ -155,7 +155,7 @@ it('adds list definitions to a numbering part outside the body folder', async ()
   const text = (name: string) => new TextDecoder().decode(parts.get(name));
   parts.set('lists/numbering.xml', parts.get('word/numbering.xml')!);
   parts.delete('word/numbering.xml');
-  parts.set('word/_rels/document.xml.rels', toBytes(text('word/_rels/document.xml.rels').replace('Target="numbering.xml"', 'Target="../lists/numbering.xml"')));
+  parts.set('word/_rels/document.xml.rels', toBytes(text('word/_rels/document.xml.rels').replace(`Type="${REL}/numbering" Target="numbering.xml"`, `Type='${REL}/numbering' Target='../lists/numbering.xml'`)));
   parts.set('[Content_Types].xml', toBytes(text('[Content_Types].xml').replace('/word/numbering.xml', '/lists/numbering.xml')));
   const session = await open(new Uint8Array(rezipPartsToArrayBuffer(parts)));
   apply(session, [{

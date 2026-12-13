@@ -415,8 +415,8 @@ function withListNumbering(session: YrsSession, bytes: Uint8Array, bodyPart: str
   const relationshipsPath = `${folder}_rels/${bodyPart.slice(folder.length)}.rels`;
   const relationships = text(relationshipsPath);
   const target = relationships
-    ?.match(/<Relationship\b[^>]*\/relationships\/numbering"[^>]*>/)?.[0]
-    .match(/Target="([^"]+)"/)?.[1];
+    ?.match(/<Relationship\b[^>]*\/relationships\/numbering["'][^>]*>/)?.[0]
+    .match(/Target=(["'])(.+?)\1/)?.[2];
   const part = partPath(!target ? `${folder}numbering.xml` : target.startsWith('/') ? target : `${folder}${target}`);
   const patch = session.patchNumberingParts(bodyPart, part, text(part), text('[Content_Types].xml') ?? '', relationships);
   if (!patch) return bytes;

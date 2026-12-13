@@ -181,8 +181,8 @@ impl EditingDoc {
     /// The parts that define every batch-created numbering instance a paragraph references while `numbering`
     /// (the package's numbering part, if any) lacks it, or `None` when nothing is missing.
     /// `content_types` and `relationships` are the package's content types and the
-    /// relationships of main document part `document`, updated only when the numbering part,
-    /// at package path `part`, is new.
+    /// relationships of main document part `document`, updated only when they do not yet
+    /// register the numbering part at package path `part`.
     pub fn patch_numbering_parts(
         &self,
         document: &str,
@@ -240,9 +240,12 @@ impl EditingDoc {
         patched.push_str(&source[abstracts_at..instances_at]);
         patched.push_str(&instances);
         patched.push_str(&source[instances_at..]);
+        let (content_types, relationships) =
+            docx_parse::link_numbering_part(document, part, content_types, relationships);
         Ok(Some(NumberingPatch {
             numbering: patched,
-            ..NumberingPatch::default()
+            content_types,
+            relationships,
         }))
     }
 }
