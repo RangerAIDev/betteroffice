@@ -1731,6 +1731,7 @@ export function wrapSession(
     styleLanguages: () => JSON.parse(session.style_languages_json()),
     patchStyleLanguagesXml: source => session.patch_style_languages_xml(source),
     listsNeedNumbering: () => session.lists_need_numbering(),
+    numberingPartPath: (document, relationships) => session.numbering_part_path(document, relationships ?? undefined),
     patchNumberingParts: (document, part, numbering, contentTypes, relationships) => {
       const patch = session.patch_numbering_parts(document, part, numbering ?? undefined, contentTypes, relationships ?? undefined);
       return patch === undefined ? undefined : JSON.parse(patch);

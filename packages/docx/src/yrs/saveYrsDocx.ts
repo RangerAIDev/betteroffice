@@ -394,16 +394,6 @@ function withSourceOrdinals(
   });
 }
 
-/** `path` as a package entry name: no leading slash, `.` and `..` segments resolved. */
-function partPath(path: string): string {
-  const segments: string[] = [];
-  for (const segment of path.split('/')) {
-    if (segment === '..') segments.pop();
-    else if (segment !== '' && segment !== '.') segments.push(segment);
-  }
-  return segments.join('/');
-}
-
 /** `bytes` with numbering definitions for every list instance a paragraph references that the package lacks. */
 function withListNumbering(session: YrsSession, bytes: Uint8Array, bodyPart: string): Uint8Array {
   const parts = unzipContainer(bytes);
@@ -414,10 +404,7 @@ function withListNumbering(session: YrsSession, bytes: Uint8Array, bodyPart: str
   const folder = bodyPart.slice(0, bodyPart.lastIndexOf('/') + 1);
   const relationshipsPath = `${folder}_rels/${bodyPart.slice(folder.length)}.rels`;
   const relationships = text(relationshipsPath);
-  const target = relationships
-    ?.match(/<Relationship\b[^>]*\/relationships\/numbering["'][^>]*>/)?.[0]
-    .match(/Target=(["'])(.+?)\1/)?.[2];
-  const part = partPath(!target ? `${folder}numbering.xml` : target.startsWith('/') ? target : `${folder}${target}`);
+  const part = session.numberingPartPath(bodyPart, relationships);
   const patch = session.patchNumberingParts(bodyPart, part, text(part), text('[Content_Types].xml') ?? '', relationships);
   if (!patch) return bytes;
   const encode = (value: string) => new TextEncoder().encode(value);

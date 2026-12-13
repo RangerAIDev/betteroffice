@@ -1355,6 +1355,11 @@ impl EditSession {
         self.core.lists_need_numbering()
     }
 
+    /// The package path of main part `document`'s numbering part, from its `relationships`.
+    pub fn numbering_part_path(&self, document: &str, relationships: Option<String>) -> String {
+        crate::numbering_part_path(document, relationships.as_deref())
+    }
+
     /// JSON of the numbering, content types and main-part relationships XML that define every
     /// numbering instance a paragraph references while `numbering` lacks it, or `undefined`.
     pub fn patch_numbering_parts(

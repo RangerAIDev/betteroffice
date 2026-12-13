@@ -858,3 +858,36 @@ fn an_existing_unlinked_numbering_part_gets_linked() {
             .contains(r#"Target="numbering.xml""#)
     );
 }
+
+#[test]
+fn the_numbering_part_comes_from_the_documents_relationships() {
+    let numbering = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+    let rels = |relationship: &str| {
+        DOCUMENT_RELS.replace(
+            "</Relationships>",
+            &format!("{relationship}</Relationships>"),
+        )
+    };
+    assert_eq!(
+        docx_edit::numbering_part_path("word/document.xml", None),
+        "word/numbering.xml"
+    );
+    assert_eq!(
+        docx_edit::numbering_part_path(
+            "word/document.xml",
+            Some(&rels(&format!(
+                r#"<Relationship Id='rId2' Type = '{numbering}' Target = '../lists/numbering.xml'/>"#
+            )))
+        ),
+        "lists/numbering.xml"
+    );
+    assert_eq!(
+        docx_edit::numbering_part_path(
+            "word/document.xml",
+            Some(&rels(&format!(
+                r#"<Relationship Id="rId2" Type="{numbering}" Target="https://example.com/n.xml" TargetMode="External"/>"#
+            )))
+        ),
+        "word/numbering.xml"
+    );
+}

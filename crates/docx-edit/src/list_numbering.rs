@@ -250,6 +250,39 @@ impl EditingDoc {
     }
 }
 
+/// The package path of main part `document`'s numbering part: the target of its internal
+/// numbering relationship in `relationships`, else `numbering.xml` beside it.
+pub fn numbering_part_path(document: &str, relationships: Option<&str>) -> String {
+    let limits = docx_parse::ParseLimits::default();
+    relationships
+        .and_then(|xml| {
+            docx_parse::parse_relationships(
+                xml.as_bytes(),
+                document,
+                &mut docx_parse::ParseBudget::new(&limits),
+            )
+            .ok()
+        })
+        .and_then(|map| {
+            map.values()
+                .filter(|relationship| {
+                    relationship.relationship_type == docx_parse::relationship_types::NUMBERING
+                })
+                .find_map(|relationship| {
+                    match docx_parse::resolve_relationship_target(document, relationship) {
+                        Ok(docx_parse::RelationshipTarget::Internal(path)) => {
+                            Some(path.trim_start_matches('/').to_owned())
+                        }
+                        _ => None,
+                    }
+                })
+        })
+        .unwrap_or_else(|| match document.rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/numbering.xml"),
+            None => "numbering.xml".to_owned(),
+        })
+}
+
 fn new_numbering_part(
     document: &str,
     part: &str,

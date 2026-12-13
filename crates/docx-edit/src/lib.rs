@@ -163,7 +163,7 @@ pub use identity::{
     ParagraphIdentity, ParagraphOrigin, ParagraphRef, ParagraphSavePlan, PersistedParagraphIds,
     SourceParagraphRef, SourceStory, SourceStoryKind, SpliceAnchor, SplicedPart,
 };
-pub use list_numbering::{ListKind, NumberingPatch};
+pub use list_numbering::{ListKind, NumberingPatch, numbering_part_path};
 pub use op::{Loc, LocRange, OpError, OpResult, Receipt, SplitReceipt};
 pub use ops::paragraph::{
     INDENT_STEP_TWIPS, MergeDirection, ParaAttrDelta, ParaSelector, ResolvedStyleProjection,

@@ -789,6 +789,10 @@ export class EditSession {
      */
     note_separators_state(): Uint8Array;
     /**
+     * The package path of main part `document`'s numbering part, from its `relationships`.
+     */
+    numbering_part_path(document: string, relationships?: string | null): string;
+    /**
      * Parses a DOCX package, optionally seeds its editable stories into this
      * replica, and retains the source bytes for
      * [`EditSession::materialize_docx`] and paragraph identity reads.
@@ -1971,6 +1975,7 @@ export interface InitOutput {
     readonly editsession_new: (a: number) => [number, number, number];
     readonly editsession_next_paragraph_style: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly editsession_note_separators_state: (a: number) => [number, number, number, number];
+    readonly editsession_numbering_part_path: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly editsession_open_docx: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly editsession_open_docx_preview: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly editsession_open_docx_preview_with_budget: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
