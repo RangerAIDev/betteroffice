@@ -122,6 +122,7 @@ export const editsession_list_content_controls_json: (a: number, b: number, c: n
 export const editsession_list_revisions: (a: number) => [number, number, number, number];
 export const editsession_list_sections_json: (a: number) => [number, number, number, number];
 export const editsession_list_stories_json: (a: number) => [number, number, number, number];
+export const editsession_lists_need_numbering: (a: number) => number;
 export const editsession_load: (a: number, b: number, c: number) => [number, number];
 export const editsession_load_json: (a: number, b: number, c: number) => [number, number, number, number];
 export const editsession_load_media_sources: (a: number, b: number, c: number) => [number, number];
@@ -151,6 +152,7 @@ export const editsession_paragraph_spans: (a: number, b: number, c: number) => [
 export const editsession_paragraph_unit: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const editsession_paragraphs: (a: number, b: number, c: number) => [number, number, number, number];
 export const editsession_part_metadata_json: (a: number) => [number, number];
+export const editsession_patch_numbering_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const editsession_patch_style_languages_xml: (a: number, b: number, c: number) => [number, number, number, number];
 export const editsession_persist_paragraph_ids: (a: number) => [number, number, number, number];
 export const editsession_prime_save_seed_states: (a: number, b: number, c: number) => number;

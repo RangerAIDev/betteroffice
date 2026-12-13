@@ -55,6 +55,23 @@ impl EditSessionCore {
             .map_err(EngineError::message)
     }
 
+    pub fn lists_need_numbering(&self) -> bool {
+        self.engine.doc().lists_need_numbering()
+    }
+
+    pub fn patch_numbering_parts(
+        &self,
+        part: &str,
+        numbering: Option<&str>,
+        content_types: &str,
+        relationships: Option<&str>,
+    ) -> EngineResult<Option<crate::NumberingPatch>> {
+        self.engine
+            .doc()
+            .patch_numbering_parts(part, numbering, content_types, relationships)
+            .map_err(EngineError::message)
+    }
+
     pub fn list_sections_json(&self) -> EngineResult<String> {
         let sections = self
             .engine

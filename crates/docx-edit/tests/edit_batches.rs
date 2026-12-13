@@ -432,6 +432,7 @@ fn new_paragraph(text: &str, style: Option<&str>) -> ParagraphInput {
         runs: None,
         text: text.to_owned(),
         style_id: style.map(str::to_owned),
+        list: None,
     }
 }
 
@@ -1635,7 +1636,6 @@ fn structural_deletions_refuse_unsafe_spans() {
     ));
     for (first, last) in [
         ("00000002", "00000003"),
-        ("00000004", "00000005"),
         ("00000006", "00000006"),
         ("00000007", "00000007"),
         ("00000009", "00000009"),

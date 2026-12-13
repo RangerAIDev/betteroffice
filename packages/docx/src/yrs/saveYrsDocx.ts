@@ -394,6 +394,29 @@ function withSourceOrdinals(
   });
 }
 
+/** `bytes` with numbering definitions for every list instance a paragraph references that the package lacks. */
+function withListNumbering(session: YrsSession, bytes: Uint8Array, bodyPart: string): Uint8Array {
+  const parts = unzipContainer(bytes);
+  const text = (path: string) => {
+    const part = parts[path];
+    return part ? new TextDecoder().decode(part) : null;
+  };
+  const folder = bodyPart.slice(0, bodyPart.lastIndexOf('/') + 1);
+  const relationshipsPath = `${folder}_rels/${bodyPart.slice(folder.length)}.rels`;
+  const relationships = text(relationshipsPath);
+  const target = relationships
+    ?.match(/<Relationship\b[^>]*\/relationships\/numbering"[^>]*>/)?.[0]
+    .match(/Target="([^"]+)"/)?.[1];
+  const part = !target ? `${folder}numbering.xml` : target.startsWith('/') ? target.slice(1) : `${folder}${target}`;
+  const patch = session.patchNumberingParts(part, text(part), text('[Content_Types].xml') ?? '', relationships);
+  if (!patch) return bytes;
+  const encode = (value: string) => new TextEncoder().encode(value);
+  parts[part] = encode(patch.numbering);
+  if (patch.contentTypes !== undefined) parts['[Content_Types].xml'] = encode(patch.contentTypes);
+  if (patch.relationships !== undefined) parts[relationshipsPath] = encode(patch.relationships);
+  return rezipContainer(parts);
+}
+
 /** The identities and paragraph ID plan a session save applies. @internal */
 export interface DocxSessionSave {
   identities: DocxParagraphIdentitySnapshot;
@@ -695,6 +718,7 @@ export async function writeSessionSave(
     parts['word/styles.xml'] = new TextEncoder().encode(session.patchStyleLanguagesXml(new TextDecoder().decode(source)));
     bytes = rezipContainer(parts);
   }
+  if (session.listsNeedNumbering?.()) bytes = withListNumbering(session, bytes, bodyPart);
   engineProgress();
   const held = session.writtenParagraphIds(bytes);
   engineProgress();

@@ -39,6 +39,7 @@ use crate::{
 const MAX_STEPS: usize = 128;
 const MAX_INSERTED_UNITS: usize = 1_048_576;
 const MAX_INSERTED_PARAGRAPHS: usize = 1_024;
+const MAX_TABLE_CELLS: usize = 1_024;
 const MAX_STAGING_BYTES: usize = 256 * 1024 * 1024;
 /// Transaction origin of batches that stay out of local undo history.
 pub(crate) const HOST_ORIGIN: &str = "host";
@@ -188,6 +189,29 @@ pub struct ParagraphInput {
     pub runs: Option<Vec<TextRun>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style_id: Option<String>,
+    /// Makes the paragraph a list item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<ListInput>,
+}
+
+/// A list item's kind and level, `0..=8`. Consecutive items of one kind in a step share one
+/// numbering instance.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListInput {
+    pub kind: crate::ListKind,
+    #[serde(default)]
+    pub level: u8,
+}
+
+/// One table cell's text; it carries exactly one of `text` and `runs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCellInput {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<TextRun>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -219,11 +243,25 @@ pub enum EditOperation {
         at: TargetEdge,
         paragraphs: Vec<ParagraphInput>,
     },
-    /// Deletes the inclusive, contiguous span of complete paragraphs.
+    /// Deletes the inclusive, contiguous span of complete paragraphs and the tables between them.
     DeleteParagraphs {
         story: String,
         first_para_id: String,
         last_para_id: String,
+    },
+    /// Inserts a bordered table of `rows` before (`start`) or after (`end`) the paragraph; short
+    /// rows are padded with empty cells. `header` makes the first row a bold, repeating header.
+    InsertTable {
+        target: ParagraphTarget,
+        at: TargetEdge,
+        rows: Vec<Vec<TableCellInput>>,
+        #[serde(default)]
+        header: bool,
+    },
+    /// Deletes the table directly before (`start`) or after (`end`) the paragraph.
+    DeleteTable {
+        target: ParagraphTarget,
+        at: TargetEdge,
     },
     /// Applies a paragraph style defined in the document, with its paragraph and run effects.
     SetParagraphStyle {
@@ -331,6 +369,16 @@ impl<'de> Deserialize<'de> for ParagraphInput {
     }
 }
 
+impl<'de> Deserialize<'de> for TableCellInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(object) = value.as_object() {
+            text_xor_runs(object, "a table cell").map_err(D::Error::custom)?;
+        }
+        wire::TableCellInputDef::deserialize(value).map_err(D::Error::custom)
+    }
+}
+
 impl<'de> Deserialize<'de> for EditOperation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
@@ -352,8 +400,8 @@ mod wire {
     use serde_json::Value;
 
     use super::{
-        ContentControlSelector, EditOperation, OnUnsupported, ParagraphInput, ParagraphTarget,
-        TargetEdge, TextRun, TextTarget,
+        ContentControlSelector, EditOperation, ListInput, OnUnsupported, ParagraphInput,
+        ParagraphTarget, TableCellInput, TargetEdge, TextRun, TextTarget,
     };
 
     #[derive(Deserialize)]
@@ -369,6 +417,21 @@ mod wire {
         runs: Option<Vec<TextRun>>,
         #[serde(default)]
         style_id: Option<String>,
+        #[serde(default)]
+        list: Option<ListInput>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(
+        remote = "TableCellInput",
+        rename_all = "camelCase",
+        deny_unknown_fields
+    )]
+    pub(super) struct TableCellInputDef {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        runs: Option<Vec<TextRun>>,
     }
 
     #[derive(Deserialize)]
@@ -407,6 +470,17 @@ mod wire {
             story: String,
             first_para_id: String,
             last_para_id: String,
+        },
+        InsertTable {
+            target: ParagraphTarget,
+            at: TargetEdge,
+            rows: Vec<Vec<TableCellInput>>,
+            #[serde(default)]
+            header: bool,
+        },
+        DeleteTable {
+            target: ParagraphTarget,
+            at: TargetEdge,
         },
         SetParagraphStyle {
             target: ParagraphTarget,
@@ -560,6 +634,8 @@ impl<'a> BatchStep<'a> {
             | EditOperation::DeleteText { target }
             | EditOperation::FormatText { target, .. } => Some(target.story()),
             EditOperation::InsertParagraphs { target, .. }
+            | EditOperation::InsertTable { target, .. }
+            | EditOperation::DeleteTable { target, .. }
             | EditOperation::SetParagraphStyle { target, .. }
             | EditOperation::InsertSectionBreakAfter { target, .. } => Some(target.story.as_str()),
             EditOperation::DeleteParagraphs { story, .. } => Some(story.as_str()),
@@ -738,6 +814,19 @@ pub struct EditReceipt {
     /// Paragraphs a `formatText` step with `onUnsupported: skip` left as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedParagraph>,
+    /// The table an `insertTable` step created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<InsertedTable>,
+    /// The table cell stories a step removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_stories: Vec<String>,
+}
+
+/// A table a batch inserted: each cell's story and its one paragraph, row by row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsertedTable {
+    pub cells: Vec<Vec<ParagraphTarget>>,
 }
 
 /// What one step would do, resolved against the validated state. It reserves nothing.
@@ -817,6 +906,20 @@ enum Effect {
     RemoveParagraphs {
         start: u32,
         end: u32,
+        /// Story indices of the tables in the span.
+        tables: Vec<u32>,
+    },
+    Table {
+        at: u32,
+        cells: Vec<Vec<Vec<OverlayRun>>>,
+        header: bool,
+        properties: Vec<(String, yrs::Any)>,
+        run: Vec<(String, yrs::Any)>,
+        /// A paragraph to follow a table inserted at the end of the story.
+        trailing: Option<ParagraphRecord>,
+    },
+    RemoveTable {
+        at: u32,
     },
     Style(StylePlan),
     Control(ControlFill),
@@ -838,7 +941,10 @@ impl Effect {
     /// The story index the effect starts at, for effects that shift later indices.
     fn shifting_start(&self) -> Option<u32> {
         match self {
-            Self::Insert { at, .. } | Self::Paragraphs { at, .. } => Some(*at),
+            Self::Insert { at, .. }
+            | Self::Paragraphs { at, .. }
+            | Self::Table { at, .. }
+            | Self::RemoveTable { at } => Some(*at),
             Self::Replace { start, .. }
             | Self::Delete { start, .. }
             | Self::Rich { start, .. }
@@ -1141,6 +1247,16 @@ fn inserted_units(step: &BatchStep<'_>) -> (usize, usize) {
                 .sum(),
             paragraphs.len(),
         ),
+        EditOperation::InsertTable { rows, .. } => {
+            let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+            (
+                rows.iter()
+                    .flatten()
+                    .map(|cell| units(&cell.text, &cell.runs))
+                    .sum(),
+                rows.len() * columns + 1,
+            )
+        }
         _ => (0, 0),
     }
 }
@@ -1606,7 +1722,28 @@ fn plan_insert_paragraphs<T: ReadTxn>(
     }
     let anchor_style = anchor.mark.style_id();
     let mut records = Vec::with_capacity(paragraphs.len());
+    let floor = views.doc().source_num_floor();
+    let mut instances = 0_u32;
+    let mut previous: Option<crate::ListKind> = None;
     for paragraph in paragraphs {
+        let list = match paragraph.list {
+            Some(list) if list.level > 8 => {
+                return Err(invalid("a list level is 0 to 8", &requested));
+            }
+            Some(list) => {
+                if previous.is_some_and(|kind| kind != list.kind) {
+                    instances += 1;
+                }
+                previous = Some(list.kind);
+                Some((list.kind, list.level, instances, floor))
+            }
+            None => {
+                if previous.take().is_some() {
+                    instances += 1;
+                }
+                None
+            }
+        };
         let runs = Content::of(&paragraph.text, &paragraph.runs, &requested)?.runs(&requested)?;
         for run in &runs {
             validate_text(&run.text).map_err(|_| {
@@ -1649,6 +1786,7 @@ fn plan_insert_paragraphs<T: ReadTxn>(
             },
             properties: styled.properties,
             run: styled.run,
+            list,
         });
     }
     let count = records.len() as u32;
@@ -1840,12 +1978,22 @@ fn plan_delete_paragraphs<T: ReadTxn>(
             &requested,
         ));
     }
+    let mut tables = Vec::new();
+    let mut cells = Vec::new();
     for (offset, paragraph) in span.iter().enumerate() {
         if offset > 0 && paragraph.node_start > paragraph.start {
-            return Err(unsupported(
-                "the span contains a table, content control or break block",
-                &requested,
-            ));
+            let found =
+                leading_tables(views.txn(), story_id, paragraph.start, paragraph.node_start)
+                    .ok_or_else(|| {
+                        unsupported(
+                            "the span contains a content control or break block",
+                            &requested,
+                        )
+                    })?;
+            for (at, stories) in found {
+                tables.push(at);
+                cells.extend(stories);
+            }
         }
         if let Some((kind, _)) = paragraph
             .embeds
@@ -1909,6 +2057,7 @@ fn plan_delete_paragraphs<T: ReadTxn>(
     {
         return Err(unsupported("a comment is anchored in the span", &requested));
     }
+    check_table_cells(views, &cells, &requested)?;
     Ok(Planned {
         index,
         story: story_id.to_owned(),
@@ -1920,9 +2069,300 @@ fn plan_delete_paragraphs<T: ReadTxn>(
         ],
         touched: ids.clone(),
         exclusive: true,
-        effect: Some(Effect::RemoveParagraphs { start, end }),
+        effect: Some(Effect::RemoveParagraphs { start, end, tables }),
         shape: Shape::Raw { start, len: 0 },
         removed: ids,
+        new_paragraph_count: 0,
+        suggest: false,
+        control: None,
+        also_changes: None,
+        companion: false,
+    })
+}
+
+/// The tables among a paragraph's leading blocks in `[start, end)`, each with its cell stories,
+/// or `None` when another block sits there or a table is unavailable.
+fn leading_tables<T: ReadTxn>(
+    txn: &T,
+    story_id: &str,
+    start: u32,
+    end: u32,
+) -> Option<Vec<(u32, Vec<String>)>> {
+    let story = story_ref(txn, story_id).ok()?;
+    crate::ops::snapshot_range(&story, txn, start, end)
+        .into_iter()
+        .filter(|chunk| chunk.start >= start && chunk.end() <= end)
+        .map(|chunk| match &chunk.kind {
+            crate::ops::ChunkKind::Embed(Some(map))
+                if crate::map_string(map, txn, crate::KIND_KEY).as_deref() == Some("table") =>
+            {
+                if crate::ops::table::table_revisions(map, txn)
+                    .iter()
+                    .any(Option::is_some)
+                {
+                    return None;
+                }
+                crate::ops::table::table_cell_stories(map, txn).map(|cells| (chunk.start, cells))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Refuses removing table cells that hold a comment, a lock or a tracked change.
+fn check_table_cells<T: ReadTxn>(
+    views: &mut Views<'_, T>,
+    cells: &[String],
+    target: &EditTarget,
+) -> Result<(), EditFailure> {
+    let Some(stories) = views.txn().get_map(crate::STORIES) else {
+        return Ok(());
+    };
+    let nested: Vec<String> = crate::live_stories(&stories, views.txn())
+        .map(|(id, _)| id.to_owned())
+        .filter(|id| {
+            cells
+                .iter()
+                .any(|cell| id == cell || id.starts_with(&format!("{cell}:")))
+        })
+        .collect();
+    for story in &nested {
+        if crate::empty_cells::is_empty_cell(views.txn(), story) {
+            continue;
+        }
+        if !comment_spans(views.txn(), story).is_empty() {
+            return Err(unsupported("a comment is anchored in a table cell", target));
+        }
+        views.check_story_writable(story, target)?;
+        if let Some(view) = views.story(story, EditTextView::Accepted)
+            && (0..view.paragraphs.len()).any(|index| {
+                view.structurally_revised(index) || view.paragraphs[index].has_revisions()
+            })
+        {
+            return Err(revision_conflict(
+                "a table cell carries a tracked change",
+                target,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_insert_table<T: ReadTxn>(
+    views: &mut Views<'_, T>,
+    source: Option<&SourceMetadata>,
+    index: u32,
+    step: &EditStep,
+    target: &ParagraphTarget,
+    at: TargetEdge,
+    rows: &[Vec<TableCellInput>],
+    header: bool,
+) -> Result<Planned, EditFailure> {
+    let requested = EditTarget::Paragraph(target.clone());
+    let (story, anchor_index) = views.paragraph(target, EditTextView::Accepted)?;
+    let anchor = &story.paragraphs[anchor_index];
+    guard(&step.expect, &anchor.text, &requested)?;
+    views.check_story_writable(&target.story, &requested)?;
+    refuse_suggestion(step, &requested)?;
+    if story.structurally_revised(anchor_index) {
+        return Err(revision_conflict(
+            "the anchor paragraph has a pending paragraph-mark revision",
+            &requested,
+        ));
+    }
+    let source = require_source(source, &requested)?;
+    check_opaque_order(views, Some(source), &target.story, &requested)?;
+    let anchors = opaque_anchors(source, &story, &[], &requested)?;
+    let last = anchor_index + 1 == story.paragraphs.len();
+    let (boundary, follower) = match at {
+        TargetEdge::End => {
+            let next = story
+                .paragraphs
+                .get(anchor_index + 1)
+                .filter(|next| next.node_start == next.start);
+            (anchor.pilcrow + 1, next.map(|next| next.para_id.as_str()))
+        }
+        TargetEdge::Start => (anchor.node_start, Some(anchor.para_id.as_str())),
+    };
+    if follower.is_some_and(|id| anchors.iter().any(|held| held == id)) {
+        return Err(unsupported(
+            "an opaque block sits at the insertion point",
+            &requested,
+        ));
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return Err(invalid(
+            "a table needs at least one row with a cell",
+            &requested,
+        ));
+    }
+    if rows.len() * columns > MAX_TABLE_CELLS {
+        return Err(failure(
+            EditFailureCode::LimitExceeded,
+            format!("a table holds at most {MAX_TABLE_CELLS} cells"),
+            Some(requested),
+        ));
+    }
+    let bold = crate::format::text_marks_overlay(
+        serde_json::json!({ "bold": true })
+            .as_object()
+            .expect("a JSON object"),
+    )
+    .map_err(|message| invalid(message, &requested))?;
+    let mut cells = Vec::with_capacity(rows.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut row_cells = Vec::with_capacity(columns);
+        for cell in row {
+            let mut runs = Content::of(&cell.text, &cell.runs, &requested)?.runs(&requested)?;
+            for run in &mut runs {
+                validate_text(&run.text).map_err(|_| {
+                    invalid(
+                        "cell text may not contain paragraph or line breaks",
+                        &requested,
+                    )
+                })?;
+                if header && row_index == 0 {
+                    for (key, value) in &bold {
+                        if !run.overlay.iter().any(|(other, _)| other == key) {
+                            run.overlay.push((key.clone(), value.clone()));
+                        }
+                    }
+                }
+            }
+            row_cells.push(runs);
+        }
+        row_cells.resize_with(columns, Vec::new);
+        cells.push(row_cells);
+    }
+    let styled = source
+        .styled_paragraph(None)
+        .map_err(|message| invalid(message, &requested))?;
+    if styled.properties.iter().any(|(key, _)| key == "numPr") {
+        return Err(unsupported(
+            format!(
+                "the default paragraph style defines list numbering, which v1 batches do not apply; {NUMBERING_FOLLOW_UP}"
+            ),
+            &requested,
+        ));
+    }
+    let trailing = (at == TargetEdge::End && last).then(|| ParagraphRecord {
+        text: String::new(),
+        runs: Vec::new(),
+        properties: styled.properties.clone(),
+        run: styled.run.clone(),
+        list: None,
+    });
+    let count = (rows.len() * columns) as u32 + u32::from(trailing.is_some());
+    Ok(Planned {
+        index,
+        story: target.story.clone(),
+        target: requested,
+        claims: vec![Claim::Point(boundary)],
+        touched: Vec::new(),
+        exclusive: false,
+        effect: Some(Effect::Table {
+            at: boundary,
+            cells,
+            header,
+            properties: styled.properties,
+            run: styled.run,
+            trailing,
+        }),
+        shape: Shape::NewParagraphs,
+        removed: Vec::new(),
+        new_paragraph_count: count,
+        suggest: false,
+        control: None,
+        also_changes: None,
+        companion: false,
+    })
+}
+
+fn plan_delete_table<T: ReadTxn>(
+    views: &mut Views<'_, T>,
+    source: Option<&SourceMetadata>,
+    index: u32,
+    step: &EditStep,
+    target: &ParagraphTarget,
+    at: TargetEdge,
+) -> Result<Planned, EditFailure> {
+    let requested = EditTarget::Paragraph(target.clone());
+    let (story, anchor_index) = views.paragraph(target, EditTextView::Accepted)?;
+    let anchor = &story.paragraphs[anchor_index];
+    guard(&step.expect, &anchor.text, &requested)?;
+    views.check_story_writable(&target.story, &requested)?;
+    refuse_suggestion(step, &requested)?;
+    let source = require_source(source, &requested)?;
+    check_opaque_order(views, Some(source), &target.story, &requested)?;
+    let owner = match at {
+        TargetEdge::Start => Some(anchor),
+        TargetEdge::End => story.paragraphs.get(anchor_index + 1),
+    };
+    let missing = || {
+        failure(
+            EditFailureCode::MissingTarget,
+            format!(
+                "no table directly {} the paragraph",
+                if at == TargetEdge::Start {
+                    "before"
+                } else {
+                    "after"
+                }
+            ),
+            Some(requested.clone()),
+        )
+    };
+    let owner = owner
+        .filter(|owner| owner.node_start > owner.start)
+        .ok_or_else(missing)?;
+    let blocks = crate::ops::snapshot_range(
+        &story_ref(views.txn(), &target.story)
+            .map_err(|error| unsupported(error.to_string(), &requested))?,
+        views.txn(),
+        owner.start,
+        owner.node_start,
+    );
+    let block = match at {
+        TargetEdge::Start => blocks.last(),
+        TargetEdge::End => blocks.first(),
+    }
+    .ok_or_else(missing)?;
+    let (table_at, end) = (block.start, block.end());
+    let found = leading_tables(views.txn(), &target.story, table_at, end)
+        .filter(|found| found.len() == 1)
+        .ok_or_else(|| {
+            let is_table = matches!(&block.kind, crate::ops::ChunkKind::Embed(Some(map))
+                if crate::map_string(map, views.txn(), crate::KIND_KEY).as_deref() == Some("table"));
+            if is_table {
+                unsupported(
+                    "the table carries a tracked change or cannot be read",
+                    &requested,
+                )
+            } else {
+                missing()
+            }
+        })?;
+    let cells = &found[0].1;
+    check_table_cells(views, cells, &requested)?;
+    Ok(Planned {
+        index,
+        story: target.story.clone(),
+        target: requested,
+        claims: vec![
+            Claim::Span(table_at, end),
+            Claim::Point(table_at),
+            Claim::Point(end),
+        ],
+        touched: Vec::new(),
+        exclusive: false,
+        effect: Some(Effect::RemoveTable { at: table_at }),
+        shape: Shape::Raw {
+            start: table_at,
+            len: 0,
+        },
+        removed: Vec::new(),
         new_paragraph_count: 0,
         suggest: false,
         control: None,
@@ -2609,6 +3049,7 @@ fn plan_block_fill<T: ReadTxn>(
                     runs: Vec::new(),
                     properties: styled.properties.clone(),
                     run: baseline.clone(),
+                    list: None,
                 })
                 .collect();
             new_paragraph_count = records.len() as u32;
@@ -2785,6 +3226,15 @@ fn plan_step<T: ReadTxn>(
             first_para_id,
             last_para_id,
         ),
+        EditOperation::InsertTable {
+            target,
+            at,
+            rows,
+            header,
+        } => plan_insert_table(views, source, index, step, target, *at, rows, *header),
+        EditOperation::DeleteTable { target, at } => {
+            plan_delete_table(views, source, index, step, target, *at)
+        }
         EditOperation::SetParagraphStyle { target, style_id } => {
             plan_style(views, source, index, step, target, style_id)
         }
@@ -2949,6 +3399,10 @@ struct Executed {
     refused: Option<EditFailure>,
     /// Units between a replacement's start and the text it inserted.
     inserted_offset: u32,
+    /// An inserted table's cells, row by row, as story and paragraph key.
+    table: Option<Vec<Vec<(String, String)>>>,
+    /// The table cell stories the step removed.
+    removed_stories: Vec<String>,
 }
 
 fn staging_error(index: u32, error: impl fmt::Display) -> EditError {
@@ -3104,9 +3558,38 @@ fn execute(stage: &EditingDoc, steps: &[Planned]) -> EditResult<Vec<Option<Execu
                     .insert_paragraph_records(story, *at, records)
                     .map_err(fail)?;
             }
-            Some(Effect::RemoveParagraphs { start, end }) => {
+            Some(Effect::RemoveParagraphs { start, end, tables }) => {
+                if !tables.is_empty() {
+                    outcome.removed_stories = stage
+                        .remove_batch_tables(story, tables, false)
+                        .map_err(fail)?;
+                }
                 stage
                     .remove_paragraph_records(story, *start, *end)
+                    .map_err(fail)?;
+            }
+            Some(Effect::Table {
+                at,
+                cells,
+                header,
+                properties,
+                run,
+                trailing,
+            }) => {
+                if let Some(trailing) = trailing {
+                    outcome.new_ids = stage
+                        .insert_paragraph_records(story, *at, std::slice::from_ref(trailing))
+                        .map_err(fail)?;
+                }
+                outcome.table = Some(
+                    stage
+                        .insert_batch_table(story, *at, cells, *header, properties, run)
+                        .map_err(fail)?,
+                );
+            }
+            Some(Effect::RemoveTable { at }) => {
+                outcome.removed_stories = stage
+                    .remove_batch_tables(story, &[*at], true)
                     .map_err(fail)?;
             }
             Some(
@@ -3149,8 +3632,17 @@ fn changed_stories(steps: &[Planned], executed: &[Option<Executed>]) -> Vec<Stri
                 .as_ref()
                 .is_some_and(|outcome| outcome.skipped.is_empty())
         })
-        .flat_map(|(planned, _)| {
-            std::iter::once(planned.story.clone()).chain(planned.also_changes.clone())
+        .flat_map(|(planned, outcome)| {
+            let cells = outcome
+                .as_ref()
+                .and_then(|outcome| outcome.table.as_ref())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|(story, _)| story.clone());
+            std::iter::once(planned.story.clone())
+                .chain(planned.also_changes.clone())
+                .chain(cells)
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -3314,6 +3806,25 @@ fn receipts<T: ReadTxn>(
                 skipped: outcome
                     .as_ref()
                     .map_or_else(Vec::new, |outcome| outcome.skipped.clone()),
+                table: outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.table.as_ref())
+                    .map(|cells| InsertedTable {
+                        cells: cells
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .map(|(story, para_id)| ParagraphTarget {
+                                        story: story.clone(),
+                                        para_id: para_id.clone(),
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    }),
+                removed_stories: outcome
+                    .as_ref()
+                    .map_or_else(Vec::new, |outcome| outcome.removed_stories.clone()),
             }
         })
         .collect()
@@ -3619,12 +4130,20 @@ impl EditingDoc {
             staged.stage.id_counter.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        let mut changed_stories = staged.changed_stories;
+        changed_stories.extend(
+            receipts
+                .iter()
+                .flat_map(|receipt| receipt.removed_stories.iter().cloned()),
+        );
+        changed_stories.sort();
+        changed_stories.dedup();
         Ok(Ok(EditApplication {
             base_version: plan.base_version,
             version: self.version(),
             applied: true,
             source: plan.source,
-            changed_stories: staged.changed_stories,
+            changed_stories,
             receipts,
         }))
     }

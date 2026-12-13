@@ -682,6 +682,10 @@ export class EditSession {
      */
     list_stories_json(): string;
     /**
+     * Whether a paragraph references a numbering instance the source package does not define.
+     */
+    lists_need_numbering(): boolean;
+    /**
      * Hydrates from a yrs v1 update. The first load after an unseeded open retains prior
      * comment writes and marks loaded fields differing from seed placeholders as authored.
      */
@@ -879,6 +883,11 @@ export class EditSession {
      */
     paragraphs(story: string): string;
     part_metadata_json(): string;
+    /**
+     * JSON of the numbering, content types and main-part relationships XML that define every
+     * numbering instance a paragraph references while `numbering` lacks it, or `undefined`.
+     */
+    patch_numbering_parts(part: string, numbering: string | null | undefined, content_types: string, relationships?: string | null): string | undefined;
     /**
      * Patches styles XML with the session's language overrides.
      */
@@ -1944,6 +1953,7 @@ export interface InitOutput {
     readonly editsession_list_revisions: (a: number) => [number, number, number, number];
     readonly editsession_list_sections_json: (a: number) => [number, number, number, number];
     readonly editsession_list_stories_json: (a: number) => [number, number, number, number];
+    readonly editsession_lists_need_numbering: (a: number) => number;
     readonly editsession_load: (a: number, b: number, c: number) => [number, number];
     readonly editsession_load_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_load_media_sources: (a: number, b: number, c: number) => [number, number];
@@ -1973,6 +1983,7 @@ export interface InitOutput {
     readonly editsession_paragraph_unit: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly editsession_paragraphs: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_part_metadata_json: (a: number) => [number, number];
+    readonly editsession_patch_numbering_parts: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly editsession_patch_style_languages_xml: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_persist_paragraph_ids: (a: number) => [number, number, number, number];
     readonly editsession_prime_save_seed_states: (a: number, b: number, c: number) => number;

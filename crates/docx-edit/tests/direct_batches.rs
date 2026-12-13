@@ -700,6 +700,7 @@ fn separate_histories_and_structural_operations_use_replicas() {
                     runs: None,
                     text: "New".to_owned(),
                     style_id: None,
+                    list: None,
                 }],
             }),
         ),

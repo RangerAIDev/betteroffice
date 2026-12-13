@@ -127,6 +127,7 @@ impl EditingDoc {
                 runs: Vec::new(),
                 properties: styled.properties,
                 run: styled.run,
+                list: None,
             })
         } else {
             None

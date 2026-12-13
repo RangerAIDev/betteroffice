@@ -1376,6 +1376,18 @@ export interface YrsSession extends CollaborationReplica {
     setStyleLanguage(styleId: string | null, slots: YrsLanguagePatch): boolean;
     styleLanguages(): Record<string, YrsLanguagePatch>;
     patchStyleLanguagesXml(source: string): string;
+    /** Whether a paragraph references a numbering instance the source package does not define. @internal */
+    listsNeedNumbering(): boolean;
+    /**
+     * The numbering part at `part`, and when it is new the content types and main-part
+     * relationships, defining every list instance a paragraph references that `numbering` lacks;
+     * undefined when none is missing. @internal
+     */
+    patchNumberingParts(part: string, numbering: string | null, contentTypes: string, relationships: string | null): {
+        numbering: string;
+        contentTypes?: string;
+        relationships?: string;
+    } | undefined;
     /** Resolves a text target and formats it in one call. @internal */
     formatTextTarget(target: DocxTextTarget, delta: YrsInlineFormatDelta): YrsTargetEditResult;
     /** Resolves a text target and anchors side-map comment `id` over it in one call. @internal */

@@ -93,6 +93,7 @@ mod identity;
 mod inline_content;
 pub mod layout_request;
 mod list_marker;
+mod list_numbering;
 pub mod media;
 mod paragraph_facts;
 mod resident_font;
@@ -141,8 +142,8 @@ pub mod session;
 pub use batch::{
     DocumentVersion, EditApplication, EditFailure, EditFailureCode, EditFailureReason, EditGuard,
     EditHistory, EditOperation, EditPreview, EditReceipt, EditRefusal, EditRequest, EditSource,
-    EditStep, EditSuggestion, EditTarget, EditValidation, OnUnsupported, ParagraphInput,
-    ResolvedControl, SkippedParagraph, TargetEdge, TextRun,
+    EditStep, EditSuggestion, EditTarget, EditValidation, InsertedTable, ListInput, OnUnsupported,
+    ParagraphInput, ResolvedControl, SkippedParagraph, TableCellInput, TargetEdge, TextRun,
 };
 pub use canonical::{CanonicalItem, checksum, project_story, story_checksum, to_canonical_bytes};
 pub use ctx::{EditCtx, EditOrigin, SuggestCtx};
@@ -162,6 +163,7 @@ pub use identity::{
     ParagraphIdentity, ParagraphOrigin, ParagraphRef, ParagraphSavePlan, PersistedParagraphIds,
     SourceParagraphRef, SourceStory, SourceStoryKind, SpliceAnchor, SplicedPart,
 };
+pub use list_numbering::{ListKind, NumberingPatch};
 pub use op::{Loc, LocRange, OpError, OpResult, Receipt, SplitReceipt};
 pub use ops::paragraph::{
     INDENT_STEP_TWIPS, MergeDirection, ParaAttrDelta, ParaSelector, ResolvedStyleProjection,
