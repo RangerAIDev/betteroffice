@@ -317,7 +317,16 @@ fn root_prefix(xml: &str) -> Option<String> {
 /// `xml` with its self-closing `numbering` root written as a start and an end tag.
 fn expand_empty_root(xml: &str, prefix: &str) -> Option<String> {
     let start = find_element(xml, &format!("{prefix}numbering"))?;
-    let end = start + xml[start..].find('>')?;
+    let mut quote = None;
+    let end = start
+        + xml[start..].find(|ch| {
+            match quote {
+                Some(open) if ch == open => quote = None,
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                _ => {}
+            }
+            quote.is_none() && ch == '>'
+        })?;
     xml[..end].ends_with('/').then(|| {
         format!(
             "{}></{prefix}numbering>{}",

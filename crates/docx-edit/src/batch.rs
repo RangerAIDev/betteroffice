@@ -1279,9 +1279,12 @@ fn check_budget(steps: &[BatchStep<'_>]) -> Result<(), EditFailure> {
         return Err(limit(format!("a batch holds at most {MAX_STEPS} steps")));
     }
     let (units, paragraphs) = steps.iter().map(inserted_units).fold(
-        (0, 0),
+        (0usize, 0usize),
         |(units, paragraphs), (more_units, more_paragraphs)| {
-            (units + more_units, paragraphs + more_paragraphs)
+            (
+                units.saturating_add(more_units),
+                paragraphs.saturating_add(more_paragraphs),
+            )
         },
     );
     if units > MAX_INSERTED_UNITS {

@@ -751,6 +751,19 @@ fn a_self_closing_numbering_part_takes_new_lists() {
         r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum "#
     ));
     assert!(patch.numbering.ends_with(r#"</w:num></w:numbering>"#));
+
+    let patch = doc
+        .patch_numbering_parts(
+            "word/numbering.xml",
+            Some(r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x" x:note='a>b'/>"#),
+            CONTENT_TYPES,
+            Some(DOCUMENT_RELS),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(patch.numbering.starts_with(
+        r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x" x:note='a>b'><w:abstractNum "#
+    ));
 }
 
 #[test]
