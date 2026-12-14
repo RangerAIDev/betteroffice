@@ -258,11 +258,6 @@ pub enum EditOperation {
         #[serde(default)]
         header: bool,
     },
-    /// Deletes the table directly before (`start`) or after (`end`) the paragraph.
-    DeleteTable {
-        target: ParagraphTarget,
-        at: TargetEdge,
-    },
     /// Applies a paragraph style defined in the document, with its paragraph and run effects.
     SetParagraphStyle {
         target: ParagraphTarget,
@@ -478,10 +473,6 @@ mod wire {
             #[serde(default)]
             header: bool,
         },
-        DeleteTable {
-            target: ParagraphTarget,
-            at: TargetEdge,
-        },
         SetParagraphStyle {
             target: ParagraphTarget,
             style_id: String,
@@ -635,7 +626,6 @@ impl<'a> BatchStep<'a> {
             | EditOperation::FormatText { target, .. } => Some(target.story()),
             EditOperation::InsertParagraphs { target, .. }
             | EditOperation::InsertTable { target, .. }
-            | EditOperation::DeleteTable { target, .. }
             | EditOperation::SetParagraphStyle { target, .. }
             | EditOperation::InsertSectionBreakAfter { target, .. } => Some(target.story.as_str()),
             EditOperation::DeleteParagraphs { story, .. } => Some(story.as_str()),
@@ -918,9 +908,6 @@ enum Effect {
         /// A paragraph to follow a table inserted at the end of the story.
         trailing: Option<ParagraphRecord>,
     },
-    RemoveTable {
-        at: u32,
-    },
     Style(StylePlan),
     Control(ControlFill),
     Section(crate::sections::SectionPlan),
@@ -941,10 +928,9 @@ impl Effect {
     /// The story index the effect starts at, for effects that shift later indices.
     fn shifting_start(&self) -> Option<u32> {
         match self {
-            Self::Insert { at, .. }
-            | Self::Paragraphs { at, .. }
-            | Self::Table { at, .. }
-            | Self::RemoveTable { at } => Some(*at),
+            Self::Insert { at, .. } | Self::Paragraphs { at, .. } | Self::Table { at, .. } => {
+                Some(*at)
+            }
             Self::Replace { start, .. }
             | Self::Delete { start, .. }
             | Self::Rich { start, .. }
@@ -2347,97 +2333,6 @@ fn plan_insert_table<T: ReadTxn>(
     })
 }
 
-fn plan_delete_table<T: ReadTxn>(
-    views: &mut Views<'_, T>,
-    source: Option<&SourceMetadata>,
-    index: u32,
-    step: &EditStep,
-    target: &ParagraphTarget,
-    at: TargetEdge,
-) -> Result<Planned, EditFailure> {
-    let requested = EditTarget::Paragraph(target.clone());
-    let (story, anchor_index) = views.paragraph(target, EditTextView::Accepted)?;
-    let anchor = &story.paragraphs[anchor_index];
-    guard(&step.expect, &anchor.text, &requested)?;
-    views.check_story_writable(&target.story, &requested)?;
-    refuse_suggestion(step, &requested)?;
-    let source = require_source(source, &requested)?;
-    check_opaque_order(views, Some(source), &target.story, &requested)?;
-    let owner = match at {
-        TargetEdge::Start => Some(anchor),
-        TargetEdge::End => story.paragraphs.get(anchor_index + 1),
-    };
-    let missing = || {
-        failure(
-            EditFailureCode::MissingTarget,
-            format!(
-                "no table directly {} the paragraph",
-                if at == TargetEdge::Start {
-                    "before"
-                } else {
-                    "after"
-                }
-            ),
-            Some(requested.clone()),
-        )
-    };
-    let owner = owner
-        .filter(|owner| owner.node_start > owner.start)
-        .ok_or_else(missing)?;
-    let blocks = crate::ops::snapshot_range(
-        &story_ref(views.txn(), &target.story)
-            .map_err(|error| unsupported(error.to_string(), &requested))?,
-        views.txn(),
-        owner.start,
-        owner.node_start,
-    );
-    let block = match at {
-        TargetEdge::Start => blocks.last(),
-        TargetEdge::End => blocks.first(),
-    }
-    .ok_or_else(missing)?;
-    let (table_at, end) = (block.start, block.end());
-    let found = leading_tables(views.txn(), &target.story, table_at, end)
-        .filter(|found| found.len() == 1)
-        .ok_or_else(|| {
-            let is_table = matches!(&block.kind, crate::ops::ChunkKind::Embed(Some(map))
-                if crate::map_string(map, views.txn(), crate::KIND_KEY).as_deref() == Some("table"));
-            if is_table {
-                unsupported(
-                    "the table carries a tracked change or cannot be read",
-                    &requested,
-                )
-            } else {
-                missing()
-            }
-        })?;
-    let dropped = check_table_cells(views, source, &found[0].1, &requested)?;
-    Ok(Planned {
-        index,
-        story: target.story.clone(),
-        target: requested,
-        claims: vec![
-            Claim::Span(table_at, end),
-            Claim::Point(table_at),
-            Claim::Point(end),
-        ],
-        touched: Vec::new(),
-        exclusive: false,
-        effect: Some(Effect::RemoveTable { at: table_at }),
-        shape: Shape::Raw {
-            start: table_at,
-            len: 0,
-        },
-        removed: Vec::new(),
-        new_paragraph_count: 0,
-        suggest: false,
-        control: None,
-        also_changes: None,
-        companion: false,
-        dropped,
-    })
-}
-
 fn plan_style<T: ReadTxn>(
     views: &mut Views<'_, T>,
     source: Option<&SourceMetadata>,
@@ -3303,9 +3198,6 @@ fn plan_step<T: ReadTxn>(
             rows,
             header,
         } => plan_insert_table(views, source, index, step, target, *at, rows, *header),
-        EditOperation::DeleteTable { target, at } => {
-            plan_delete_table(views, source, index, step, target, *at)
-        }
         EditOperation::SetParagraphStyle { target, style_id } => {
             plan_style(views, source, index, step, target, style_id)
         }
@@ -3658,11 +3550,6 @@ fn execute(stage: &EditingDoc, steps: &[Planned]) -> EditResult<Vec<Option<Execu
                         .insert_batch_table(story, *at, cells, *header, properties, run)
                         .map_err(fail)?,
                 );
-            }
-            Some(Effect::RemoveTable { at }) => {
-                outcome.removed_stories = stage
-                    .remove_batch_tables(story, &[*at], true)
-                    .map_err(fail)?;
             }
             Some(
                 Effect::Style(_) | Effect::Control(_) | Effect::Section(_) | Effect::Format { .. },

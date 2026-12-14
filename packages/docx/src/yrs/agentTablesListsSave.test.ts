@@ -134,20 +134,14 @@ it('appends list definitions to an existing numbering part', async () => {
   expect(numbering.indexOf('w:abstractNumId="1"')).toBeLessThan(numbering.indexOf('<w:num '));
 });
 
-it('deletes the tables inside a deleted span and the table beside a paragraph', async () => {
+it('deletes the tables inside a deleted span', async () => {
   const body = `${paragraph('00000001', 'Heading')}${paragraph('00000002', 'First')}${table('inside')}${paragraph('00000003', 'Last')}${table('after')}${paragraph('00000004', 'Next')}`;
   const session = await open(fixture(body));
   const result = apply(session, [{ op: 'deleteParagraphs', story: 'body', firstParaId: '00000002', lastParaId: '00000003' }]);
   expect(result.receipts[0]!.removedStories).toHaveLength(1);
-  let xml = (await saved(session))['word/document.xml']!;
+  const xml = (await saved(session))['word/document.xml']!;
   expect(xml).not.toContain('inside');
   expect(xml.match(/<w:tbl>/g)).toHaveLength(1);
-
-  apply(session, [{ op: 'deleteTable', target: { story: 'body', paraId: '00000004' }, at: 'start' }]);
-  xml = (await saved(session))['word/document.xml']!;
-  expect(xml).not.toContain('<w:tbl>');
-  expect(xml).toContain('Heading');
-  expect(xml).toContain('Next');
 });
 
 it('adds list definitions to a numbering part outside the body folder', async () => {
