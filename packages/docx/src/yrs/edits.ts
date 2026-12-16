@@ -148,6 +148,7 @@ export type DocxEditOperation =
     }
   | { op: 'deleteParagraphs'; story: string; firstParaId: string; lastParaId: string }
   | DocxInsertTableOperation
+  | DocxDeleteTableOperation
   | { op: 'insertSectionBreakAfter'; target: DocxParagraphTarget; kind: SectionStartKind }
   | { op: 'setSectionProperties'; section: string; properties: SectionPropertyPatch }
   | { op: 'setParagraphStyle'; target: DocxParagraphTarget; styleId: string }
@@ -166,6 +167,13 @@ export interface DocxInsertTableOperation {
   at: 'start' | 'end';
   rows: readonly (readonly DocxTextContent[])[];
   header?: boolean;
+}
+
+/** Deletes the table directly before (`start`) or after (`end`) a paragraph, with its cell stories. */
+export interface DocxDeleteTableOperation {
+  op: 'deleteTable';
+  target: DocxParagraphTarget;
+  at: 'start' | 'end';
 }
 
 /**
@@ -280,7 +288,7 @@ export interface DocxEditReceipt {
   skipped?: DocxSkippedParagraph[];
   /** The table an `insertTable` step created: each cell's story and paragraph, row by row. */
   table?: { cells: DocxParagraphTarget[][] };
-  /** The table cell stories a `deleteParagraphs` step removed. */
+  /** The table cell stories a `deleteParagraphs` or `deleteTable` step removed. */
   removedStories?: string[];
 }
 

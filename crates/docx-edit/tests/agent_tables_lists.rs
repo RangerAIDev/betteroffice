@@ -245,6 +245,94 @@ fn insert_table_refuses_empty_rows_and_overlapping_inserts() {
 }
 
 #[test]
+fn insert_table_never_touches_an_existing_table() {
+    let doc = open(&format!(
+        "{}{}{}",
+        p("00000001", "Intro"),
+        table("Old"),
+        p("00000002", "After")
+    ));
+    let applied = apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("New")]],
+        )],
+    );
+    assert_eq!(tables(&doc), 2);
+    assert_eq!(texts(&doc, "body"), ["Intro", "", "After"]);
+    assert_eq!(applied.receipts[0].new_paragraphs.len(), 1);
+    let applied = apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("Last")]],
+        )],
+    );
+    assert_eq!(tables(&doc), 3);
+    assert_eq!(texts(&doc, "body"), ["Intro", "", "", "After"]);
+    assert_eq!(applied.receipts[0].new_paragraphs.len(), 1);
+    let kinds: Vec<bool> = doc
+        .story_segments("body")
+        .unwrap()
+        .into_iter()
+        .filter_map(|segment| match &segment.content {
+            SegmentContent::OtherEmbed { kind, .. } if kind == "table" => Some(true),
+            SegmentContent::Text(_) => None,
+            _ => Some(false),
+        })
+        .collect();
+    assert!(
+        kinds.windows(2).all(|pair| !(pair[0] && pair[1])),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn content_serializes_as_exactly_one_of_text_and_runs() {
+    let runs = Some(vec![TextRun {
+        text: "Pump".to_owned(),
+        marks: None,
+    }]);
+    let rich = TableCellInput {
+        text: String::new(),
+        runs: runs.clone(),
+    };
+    assert_eq!(
+        serde_json::to_value(&rich).unwrap(),
+        serde_json::json!({"runs": [{"text": "Pump"}]})
+    );
+    assert_eq!(
+        serde_json::to_value(cell("")).unwrap(),
+        serde_json::json!({"text": ""})
+    );
+    let paragraph = ParagraphInput {
+        runs: runs.clone(),
+        ..item("", Some(ListKind::Bullet), 1)
+    };
+    let steps = [
+        insert_table("00000001", TargetEdge::End, vec![vec![rich, cell("")]]),
+        EditOperation::InsertParagraphs {
+            target: body("00000001"),
+            at: TargetEdge::End,
+            paragraphs: vec![paragraph, item("Plain", None, 0)],
+        },
+        EditOperation::InsertText {
+            target: docx_edit::TextTarget::Paragraph(body("00000001")),
+            at: TargetEdge::End,
+            text: String::new(),
+            runs,
+        },
+    ];
+    for step in steps {
+        let json = serde_json::to_value(&step).unwrap();
+        assert_eq!(serde_json::from_value::<EditOperation>(json).unwrap(), step);
+    }
+}
+
+#[test]
 fn list_items_share_an_instance_per_run_of_one_kind() {
     let doc = EditingDoc::new(9002);
     seed_from_docx(&doc, &package(&p("00000001", "Lists"), Some(NUMBERING))).unwrap();
@@ -419,12 +507,54 @@ fn delete_paragraphs_removes_the_tables_inside_the_span() {
 }
 
 #[test]
-fn a_new_table_can_be_deleted_in_a_later_batch() {
+fn delete_table_removes_the_table_beside_a_paragraph() {
     let doc = open(&format!(
         "{}{}{}",
         p("00000001", "Heading"),
-        p("00000002", "Body"),
-        p("00000003", "Tail")
+        table("only"),
+        p("00000002", "Next"),
+    ));
+    let missing = refuse(
+        &doc,
+        vec![EditOperation::DeleteTable {
+            target: body("00000002"),
+            at: TargetEdge::End,
+        }],
+    );
+    assert_eq!(missing.failure.code, EditFailureCode::MissingTarget);
+    let applied = apply(
+        &doc,
+        vec![EditOperation::DeleteTable {
+            target: body("00000001"),
+            at: TargetEdge::End,
+        }],
+    );
+    assert_eq!(tables(&doc), 0);
+    assert_eq!(texts(&doc, "body"), ["Heading", "Next"]);
+    assert_eq!(applied.receipts[0].removed_stories.len(), 1);
+
+    let doc = open(&format!(
+        "{}{}{}",
+        p("00000001", "Heading"),
+        table("only"),
+        p("00000002", "Next"),
+    ));
+    apply(
+        &doc,
+        vec![EditOperation::DeleteTable {
+            target: body("00000002"),
+            at: TargetEdge::Start,
+        }],
+    );
+    assert_eq!(tables(&doc), 0);
+}
+
+#[test]
+fn a_new_table_can_be_deleted_in_a_later_batch() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Body")
     ));
     apply(
         &doc,
@@ -436,14 +566,12 @@ fn a_new_table_can_be_deleted_in_a_later_batch() {
     );
     apply(
         &doc,
-        vec![EditOperation::DeleteParagraphs {
-            story: "body".to_owned(),
-            first_para_id: "00000001".to_owned(),
-            last_para_id: "00000002".to_owned(),
+        vec![EditOperation::DeleteTable {
+            target: body("00000002"),
+            at: TargetEdge::Start,
         }],
     );
     assert_eq!(tables(&doc), 0);
-    assert_eq!(texts(&doc, "body"), ["Tail"]);
 }
 
 #[test]
@@ -575,6 +703,17 @@ fn steps_inside_a_removed_table_conflict_with_its_removal() {
     let refused = refuse(
         &doc,
         vec![
+            EditOperation::DeleteTable {
+                target: body("00000002"),
+                at: TargetEdge::Start,
+            },
+            edit_inside.clone(),
+        ],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::OverlappingSteps);
+    let refused = refuse(
+        &doc,
+        vec![
             edit_inside,
             EditOperation::DeleteParagraphs {
                 story: "body".to_owned(),
@@ -585,6 +724,36 @@ fn steps_inside_a_removed_table_conflict_with_its_removal() {
     );
     assert_eq!(refused.failure.code, EditFailureCode::OverlappingSteps);
     assert_eq!(tables(&doc), 1);
+}
+
+#[test]
+fn delete_table_refuses_a_bookmark_leaving_it_or_a_control_in_it() {
+    let crossing = format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:bookmarkStart w:id="5" w:name="mark"/><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p w14:paraId="00000002"><w:r><w:t>Next</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p>"#,
+        p("00000001", "Heading"),
+    );
+    let control = format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:sdt><w:sdtPr><w:tag w:val="block"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:sdtContent></w:sdt><w:p/></w:tc></w:tr></w:tbl>{}"#,
+        p("00000001", "Heading"),
+        p("00000002", "Next"),
+    );
+    for body_xml in [crossing, control] {
+        let doc = open(&body_xml);
+        assert_eq!(tables(&doc), 1);
+        let refused = refuse(
+            &doc,
+            vec![EditOperation::DeleteTable {
+                target: body("00000001"),
+                at: TargetEdge::End,
+            }],
+        );
+        assert_eq!(
+            refused.failure.code,
+            EditFailureCode::Unsupported,
+            "{body_xml}"
+        );
+        assert_eq!(tables(&doc), 1);
+    }
 }
 
 fn listed(doc: &EditingDoc) {
@@ -599,7 +768,7 @@ fn listed(doc: &EditingDoc) {
 }
 
 #[test]
-fn delete_paragraphs_refuses_a_table_with_one_pending_row() {
+fn delete_table_refuses_a_table_with_one_pending_row() {
     let doc = open(&format!(
         "{}{}",
         p("00000001", "Heading"),
@@ -618,14 +787,19 @@ fn delete_paragraphs_refuses_a_table_with_one_pending_row() {
         &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
     )
     .unwrap();
-    refuse(
-        &doc,
-        vec![EditOperation::DeleteParagraphs {
+    for step in [
+        EditOperation::DeleteTable {
+            target: body("00000002"),
+            at: TargetEdge::Start,
+        },
+        EditOperation::DeleteParagraphs {
             story: "body".to_owned(),
             first_para_id: "00000001".to_owned(),
             last_para_id: "00000002".to_owned(),
-        }],
-    );
+        },
+    ] {
+        refuse(&doc, vec![step]);
+    }
     assert_eq!(tables(&doc), 1);
 }
 

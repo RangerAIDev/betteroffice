@@ -149,7 +149,7 @@ export type DocxEditOperation = ({
     story: string;
     firstParaId: string;
     lastParaId: string;
-} | DocxInsertTableOperation | {
+} | DocxInsertTableOperation | DocxDeleteTableOperation | {
     op: 'insertSectionBreakAfter';
     target: DocxParagraphTarget;
     kind: SectionStartKind;
@@ -174,6 +174,12 @@ export interface DocxInsertTableOperation {
     at: 'start' | 'end';
     rows: readonly (readonly DocxTextContent[])[];
     header?: boolean;
+}
+/** Deletes the table directly before (`start`) or after (`end`) a paragraph, with its cell stories. */
+export interface DocxDeleteTableOperation {
+    op: 'deleteTable';
+    target: DocxParagraphTarget;
+    at: 'start' | 'end';
 }
 /**
  * Replaces a plain- or rich-text content control's content with plain text and clears its
@@ -251,7 +257,7 @@ export interface DocxEditReceipt {
     table?: {
         cells: DocxParagraphTarget[][];
     };
-    /** The table cell stories a `deleteParagraphs` step removed. */
+    /** The table cell stories a `deleteParagraphs` or `deleteTable` step removed. */
     removedStories?: string[];
 }
 /** A paragraph a step left as it is, and why. */
