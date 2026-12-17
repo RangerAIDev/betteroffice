@@ -93,6 +93,7 @@ mod identity;
 mod inline_content;
 pub mod layout_request;
 mod list_marker;
+mod list_numbering;
 pub mod media;
 mod paragraph_facts;
 mod resident_font;
@@ -141,8 +142,8 @@ pub mod session;
 pub use batch::{
     DocumentVersion, EditApplication, EditFailure, EditFailureCode, EditFailureReason, EditGuard,
     EditHistory, EditOperation, EditPreview, EditReceipt, EditRefusal, EditRequest, EditSource,
-    EditStep, EditSuggestion, EditTarget, EditValidation, OnUnsupported, ParagraphInput,
-    ResolvedControl, SkippedParagraph, TargetEdge, TextRun,
+    EditStep, EditSuggestion, EditTarget, EditValidation, InsertedTable, ListInput, OnUnsupported,
+    ParagraphInput, ResolvedControl, SkippedParagraph, TableCellInput, TargetEdge, TextRun,
 };
 pub use canonical::{CanonicalItem, checksum, project_story, story_checksum, to_canonical_bytes};
 pub use ctx::{EditCtx, EditOrigin, SuggestCtx};
@@ -162,6 +163,7 @@ pub use identity::{
     ParagraphIdentity, ParagraphOrigin, ParagraphRef, ParagraphSavePlan, PersistedParagraphIds,
     SourceParagraphRef, SourceStory, SourceStoryKind, SpliceAnchor, SplicedPart,
 };
+pub use list_numbering::{ListKind, NumberingPatch, numbering_part_path};
 pub use op::{Loc, LocRange, OpError, OpResult, Receipt, SplitReceipt};
 pub use ops::paragraph::{
     INDENT_STEP_TWIPS, MergeDirection, ParaAttrDelta, ParaSelector, ResolvedStyleProjection,
@@ -825,6 +827,7 @@ impl EditingDoc {
         doc.get_or_insert_map(document_properties::DOCUMENT_PROPERTIES);
         doc.get_or_insert_map(style_languages::STYLE_LANGUAGES);
         doc.get_or_insert_map(section_margins::SECTION_MARGINS);
+        doc.get_or_insert_map(list_numbering::BATCH_LISTS);
         doc.get_or_insert_map(identity::PARAGRAPH_IDS);
         doc.get_or_insert_map(identity::SOURCE_PARAGRAPH_IDS);
         doc.get_or_insert_map(identity::SESSION);

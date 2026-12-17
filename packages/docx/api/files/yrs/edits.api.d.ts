@@ -116,9 +116,18 @@ export type DocxTextContent = {
     runs: readonly DocxTextRun[];
     text?: never;
 };
+/**
+ * A list item's kind and level, 0 to 8 (default 0). Consecutive items of one kind in a step share
+ * one numbering instance; saving adds the numbering definitions the document lacks.
+ */
+export interface DocxListInput {
+    kind: 'bullet' | 'number';
+    level?: number;
+}
 /** One new paragraph; without `styleId` it takes the anchor paragraph's style. */
 export type DocxParagraphInput = DocxTextContent & {
     styleId?: string;
+    list?: DocxListInput;
 };
 export type DocxEditOperation = ({
     op: 'insertText';
@@ -140,7 +149,7 @@ export type DocxEditOperation = ({
     story: string;
     firstParaId: string;
     lastParaId: string;
-} | {
+} | DocxInsertTableOperation | DocxDeleteTableOperation | {
     op: 'insertSectionBreakAfter';
     target: DocxParagraphTarget;
     kind: SectionStartKind;
@@ -153,6 +162,25 @@ export type DocxEditOperation = ({
     target: DocxParagraphTarget;
     styleId: string;
 } | DocxFormatTextOperation | Omit<DocxSetContentControlTextStep, 'expect'>;
+/**
+ * Inserts a bordered table before (`start`) or after (`end`) a paragraph, one paragraph per cell;
+ * shorter rows are padded with empty cells. `header` bolds the first row and repeats it on each
+ * page. A table after the last paragraph of a story is followed by a new empty paragraph. The
+ * receipt's `table` lists every cell's story and paragraph.
+ */
+export interface DocxInsertTableOperation {
+    op: 'insertTable';
+    target: DocxParagraphTarget;
+    at: 'start' | 'end';
+    rows: readonly (readonly DocxTextContent[])[];
+    header?: boolean;
+}
+/** Deletes the table directly before (`start`) or after (`end`) a paragraph, with its cell stories. */
+export interface DocxDeleteTableOperation {
+    op: 'deleteTable';
+    target: DocxParagraphTarget;
+    at: 'start' | 'end';
+}
 /**
  * Replaces a plain- or rich-text content control's content with plain text and clears its
  * placeholder state. CRLF becomes LF; LF is a line break (a paragraph break in a rich-text block
@@ -225,6 +253,12 @@ export interface DocxEditReceipt {
     control?: DocxResolvedControl;
     /** Paragraphs a `formatText` step with `onUnsupported: 'skip'` left as they are. */
     skipped?: DocxSkippedParagraph[];
+    /** The table an `insertTable` step created: each cell's story and paragraph, row by row. */
+    table?: {
+        cells: DocxParagraphTarget[][];
+    };
+    /** The table cell stories a `deleteParagraphs` or `deleteTable` step removed. */
+    removedStories?: string[];
 }
 /** A paragraph a step left as it is, and why. */
 export interface DocxSkippedParagraph {

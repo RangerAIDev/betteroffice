@@ -994,6 +994,9 @@ pub(crate) struct ParagraphRecord {
     pub properties: Vec<(String, Any)>,
     /// Formatting attributes for the paragraph's text.
     pub run: Vec<(String, Any)>,
+    /// Makes it a list item: kind, level, which of the call's numbering instances it joins, and
+    /// the lowest instance id the call may use.
+    pub list: Option<(crate::ListKind, u8, u32, u32)>,
 }
 
 /// The pilcrow and run changes that apply one resolved paragraph style.
@@ -1769,6 +1772,16 @@ impl EditingDoc {
             identity::promote_story(self, &mut txn, story_id);
         }
         let mut allocator = IdAllocator::new(self, &txn);
+        let mut kinds = Vec::new();
+        let mut floor = 1;
+        for (kind, _, instance, lowest) in records.iter().filter_map(|record| record.list) {
+            if kinds.len() <= instance as usize {
+                kinds.resize(instance as usize + 1, kind);
+            }
+            floor = floor.max(lowest);
+        }
+        let first_num_id =
+            (!kinds.is_empty()).then(|| self.allocate_lists(&mut txn, &kinds, floor));
         let mut index = at;
         let mut ids = Vec::with_capacity(records.len());
         for record in records {
@@ -1800,6 +1813,13 @@ impl EditingDoc {
             for (key, value) in &record.properties {
                 if !crate::is_identity_key(key) {
                     pilcrow.insert(&mut txn, key.clone(), value.clone());
+                }
+            }
+            if let (Some((kind, level, instance, _)), Some(first)) = (record.list, first_num_id) {
+                for (key, value) in
+                    crate::list_numbering::list_properties(kind, level, first + instance)
+                {
+                    pilcrow.insert(&mut txn, key, value);
                 }
             }
             allocator.bind(&mut txn, &pilcrow, &para_id, ParagraphIdOrigin::Authored);

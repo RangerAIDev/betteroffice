@@ -2,6 +2,7 @@
 
 pub use docx_edit::RunInheritance;
 pub use docx_edit::engine::RetainedLayoutMeta;
+pub use docx_edit::numbering_part_path;
 pub use docx_edit::session::{
     EditSessionCore as Document, EngineError, EngineErrorKind, EngineResult, Host,
     UpdateSubscription,

@@ -213,6 +213,9 @@ export declare class EditSession {
   style_languages_json(): string
   set_style_language(styleId: string | undefined | null, slotsJson: string): boolean
   patch_style_languages_xml(source: string): string
+  lists_need_numbering(): boolean
+  numbering_part_path(document: string, relationships?: string | undefined | null): string
+  patch_numbering_parts(document: string, part: string, numbering: string | undefined | null, contentTypes: string, relationships?: string | undefined | null): string | undefined
   set_document_property(key: string, json: string): boolean
   set_header_footer_aliases(json: string): void
   set_hyperlink(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, hyperlinkJson: string, authorName?: string | undefined | null, authorDate?: string | undefined | null): void

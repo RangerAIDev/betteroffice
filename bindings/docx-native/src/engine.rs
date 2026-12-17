@@ -2977,6 +2977,47 @@ impl EditSession {
             .map_err(|error| map_error(env, error))
     }
 
+    #[napi(catch_unwind, js_name = "lists_need_numbering")]
+    pub fn lists_need_numbering(&self, env: Env) -> Result<bool> {
+        let _call = EngineCall::new(env);
+        Ok(self.document(env)?.lists_need_numbering())
+    }
+
+    #[napi(catch_unwind, js_name = "numbering_part_path")]
+    pub fn numbering_part_path(&self, document: String, relationships: Option<String>) -> String {
+        docx_engine::numbering_part_path(&document, relationships.as_deref())
+    }
+
+    #[napi(catch_unwind, js_name = "patch_numbering_parts")]
+    pub fn patch_numbering_parts(
+        &self,
+        env: Env,
+        document: String,
+        part: String,
+        numbering: Option<String>,
+        content_types: String,
+        relationships: Option<String>,
+    ) -> Result<Either<String, Undefined>> {
+        let _call = EngineCall::new(env);
+        let patch = self
+            .document(env)?
+            .patch_numbering_parts(
+                &document,
+                &part,
+                numbering.as_deref(),
+                &content_types,
+                relationships.as_deref(),
+            )
+            .map_err(|error| map_error(env, error))?;
+        patch
+            .map(|patch| {
+                serde_json::to_string(&patch)
+                    .map_err(|error| map_error(env, EngineError::message(error)))
+            })
+            .transpose()
+            .map(optional_result)
+    }
+
     #[napi(catch_unwind, js_name = "set_document_property")]
     pub fn set_document_property(&self, env: Env, key: String, json: String) -> Result<bool> {
         let _call = EngineCall::new(env);

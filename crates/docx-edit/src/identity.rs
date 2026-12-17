@@ -6521,6 +6521,7 @@ mod tests {
                             runs: None,
                             text: "Inserted".to_owned(),
                             style_id: None,
+                            list: None,
                         }],
                     })],
                 },
@@ -6595,6 +6596,7 @@ mod tests {
                     runs: Vec::new(),
                     properties: Vec::new(),
                     run: Vec::new(),
+                    list: None,
                 }],
             )
             .unwrap();

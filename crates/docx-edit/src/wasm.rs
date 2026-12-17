@@ -1350,6 +1350,43 @@ impl EditSession {
             .map_err(JsValue::from)
     }
 
+    /// Whether a paragraph references a numbering instance the source package does not define.
+    pub fn lists_need_numbering(&self) -> bool {
+        self.core.lists_need_numbering()
+    }
+
+    /// The package path of main part `document`'s numbering part, from its `relationships`.
+    pub fn numbering_part_path(&self, document: &str, relationships: Option<String>) -> String {
+        crate::numbering_part_path(document, relationships.as_deref())
+    }
+
+    /// JSON of the numbering, content types and main-part relationships XML that define every
+    /// numbering instance a paragraph references while `numbering` lacks it, or `undefined`.
+    pub fn patch_numbering_parts(
+        &self,
+        document: &str,
+        part: &str,
+        numbering: Option<String>,
+        content_types: &str,
+        relationships: Option<String>,
+    ) -> Result<Option<String>, JsValue> {
+        let patch = self
+            .core
+            .patch_numbering_parts(
+                document,
+                part,
+                numbering.as_deref(),
+                content_types,
+                relationships.as_deref(),
+            )
+            .map_err(JsValue::from)?;
+        patch
+            .map(|patch| {
+                serde_json::to_string(&patch).map_err(|error| JsValue::from(error.to_string()))
+            })
+            .transpose()
+    }
+
     pub fn list_sections_json(&self) -> Result<String, JsValue> {
         self.core.list_sections_json().map_err(JsValue::from)
     }
