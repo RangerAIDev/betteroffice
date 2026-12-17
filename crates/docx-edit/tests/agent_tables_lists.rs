@@ -1101,6 +1101,53 @@ fn a_merge_refuses_a_source_cell_in_a_row_pending_deletion() {
 }
 
 #[test]
+fn a_merge_refuses_a_survivor_in_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("going")], vec![cell("keep")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (upper, lower) = (stories[0].clone(), stories[1].clone());
+    let upper_id = read(&doc, &upper)[0].para_id.clone();
+    let lower_id = read(&doc, &lower)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 0, 0)),
+    )
+    .unwrap();
+    // The target is the writable lower cell, but the merge always survives in
+    // the top-left one, which is the cell pending deletion.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: lower,
+                para_id: lower_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: upper,
+                    para_id: upper_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
 fn insert_table_refuses_more_columns_than_a_table_reads() {
     let doc = open(&p("00000001", "Heading"));
     let refusal = refuse(

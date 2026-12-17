@@ -2708,16 +2708,24 @@ fn plan_edit_table<T: ReadTxn>(
         // A merge empties every other cell of the rectangle into the survivor,
         // so each one answers to the check the anchor answered to: text from a
         // row pending deletion must not outlive that deletion in the survivor.
+        // The survivor is the rectangle's top left whichever end the step
+        // targeted, so it is checked here rather than through target.story.
         TableAction::MergeCells { .. } => {
             let range = crate::ops::table::TableRange::new(
                 cell.clone(),
                 through.clone().unwrap_or_else(|| cell.clone()),
             );
-            let going = views
+            let merging = views
                 .doc()
                 .table_cells_merged_by(&range)
                 .map_err(|error| invalid(error.to_string(), &requested))?;
-            check_table_cells(views, source, &going, &requested)?
+            match merging.split_first() {
+                Some((survivor, absorbed)) => {
+                    views.check_story_writable(survivor, &requested)?;
+                    check_table_cells(views, source, absorbed, &requested)?
+                }
+                None => Vec::new(),
+            }
         }
         _ => Vec::new(),
     };
