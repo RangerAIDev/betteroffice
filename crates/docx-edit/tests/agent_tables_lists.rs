@@ -5,7 +5,7 @@ mod fixture;
 use docx_edit::{
     CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
     EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
-    ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableAction,
+    ParagraphInput, ParagraphTarget, RawOp, ReadParagraphsRequest, SegmentContent, TableAction,
     TableCellInput, TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
 
@@ -808,6 +808,226 @@ fn delete_table_refuses_a_table_with_one_pending_row() {
 }
 
 #[test]
+fn a_row_delete_refuses_a_cell_the_whole_table_delete_would_refuse() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![
+                vec![cell("keep"), cell("keep")],
+                vec![cell("target"), cell("commented")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (target, commented) = (stories[2].clone(), stories[3].clone());
+    // The target cell itself stays writable; its neighbour in the row carries
+    // the comment, which only a check of every removed cell sees.
+    doc.apply_raw_ops(
+        &commented,
+        vec![RawOp::SetComment {
+            id: "1".to_owned(),
+            ranges: vec![(0, 1)],
+            author: "Ann".to_owned(),
+            date: String::new(),
+            body: yrs::Any::Null,
+        }],
+        &EditCtx::local("", ""),
+    )
+    .unwrap();
+    let para_id = read(&doc, &target)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: target,
+                para_id,
+            },
+            action: TableAction::DeleteRow,
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::Unsupported);
+}
+
+#[test]
+fn a_merge_endpoint_must_sit_in_the_same_table() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "First"),
+        p("00000002", "Second")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::Start,
+            vec![vec![cell("a"), cell("b")]],
+        )],
+    );
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("c"), cell("d")]],
+        )],
+    );
+    let first = cell_stories(&doc)[0].clone();
+    let other = table_cell_stories(&doc, 1)[0].clone();
+    let para_id = read(&doc, &first)[0].para_id.clone();
+    let through_id = read(&doc, &other)[0].para_id.clone();
+    // Both cells sit in `body`, so only the table itself tells them apart.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: other,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_split_counts_its_new_cells_against_the_paragraph_budget() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SplitCell {
+                rows: 2048,
+                columns: 1,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_merge_reports_the_cell_that_survives_it() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("left"), cell("right")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (left, right) = (stories[0].clone(), stories[1].clone());
+    let para_id = read(&doc, &left)[0].para_id.clone();
+    let through_id = read(&doc, &right)[0].para_id.clone();
+    let applied = apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: left.clone(),
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: right,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    // The survivor holds the merged content, so a consumer refreshing from
+    // changedStories has to hear about it.
+    assert!(
+        applied.changed_stories.contains(&left),
+        "{:?}",
+        applied.changed_stories
+    );
+}
+
+#[test]
+fn a_table_outline_reaches_past_a_merged_cell() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("a"), cell("b"), cell("c")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (first, second, third) = (stories[0].clone(), stories[1].clone(), stories[2].clone());
+    let first_id = read(&doc, &first)[0].para_id.clone();
+    let second_id = read(&doc, &second)[0].para_id.clone();
+    // Two stored cells over three grid columns once the first two merge.
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first.clone(),
+                para_id: first_id.clone(),
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: second,
+                    para_id: second_id,
+                },
+            },
+        }],
+    );
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id: first_id,
+            },
+            action: TableAction::SetTableBorders {
+                style: "single".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .expect("the table")
+    );
+    // Counting stored cells would stop at the merged pair and leave the last
+    // cell without the outline's right edge.
+    assert!(
+        !read(&doc, &third).is_empty(),
+        "the third cell is still there"
+    );
+    let right = cell_border_side(&doc, 0, 1, "right")
+        .unwrap_or_else(|| panic!("the last cell has no right border: {payload}"));
+    assert_eq!(
+        right.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
+    );
+    assert!(!payload.contains("insideV"), "{payload}");
+}
+
+#[test]
 fn insert_table_refuses_more_columns_than_a_table_reads() {
     let doc = open(&p("00000001", "Heading"));
     let refusal = refuse(
@@ -1060,19 +1280,34 @@ fn edit_table_grows_and_shrinks_the_table_a_cell_sits_in() {
 /// Every cell story of the body's first table, row by row.
 /// The border the save path reads off `side` of the table's first cell.
 fn border_side(doc: &EditingDoc, side: &str) -> docx_parse::borders::BorderSpec {
+    cell_border_side(doc, 0, 0, side).expect("a border the save path accepts")
+}
+
+/// The border the save path reads off `side` of the cell at `row`, `cell`,
+/// or None where that cell has none.
+fn cell_border_side(
+    doc: &EditingDoc,
+    row: usize,
+    cell: usize,
+    side: &str,
+) -> Option<docx_parse::borders::BorderSpec> {
     let payload = doc
         .table_payload(&docx_edit::TableLocator::new("body", 0))
         .expect("the table");
     let mut json = String::new();
     yrs::Any::from(std::collections::HashMap::from_iter(payload)).to_json(&mut json);
     let value: serde_json::Value = serde_json::from_str(&json).expect("the payload");
-    serde_json::from_value(value["rows"][0]["cells"][0]["tcPr"]["borders"][side].clone())
-        .expect("a border the save path accepts")
+    serde_json::from_value(value["rows"][row]["cells"][cell]["tcPr"]["borders"][side].clone()).ok()
 }
 
 fn cell_stories(doc: &EditingDoc) -> Vec<String> {
+    table_cell_stories(doc, 0)
+}
+
+/// The cell stories of the body's table at `index`, row by row.
+fn table_cell_stories(doc: &EditingDoc, index: u32) -> Vec<String> {
     let payload = doc
-        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .table_payload(&docx_edit::TableLocator::new("body", index))
         .unwrap();
     let Some(yrs::Any::Array(rows)) = payload.get("rows") else {
         panic!("table without rows: {payload:?}");

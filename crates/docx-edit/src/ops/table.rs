@@ -1916,6 +1916,45 @@ impl EditingDoc {
     /// Finds a cell by stable cell-story identity, falling back to a clamped
     /// grid coordinate if the selected cell was removed by a local edit.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// The cell stories a row or column delete over `range` would remove
+    /// outright, mirroring delete_row and delete_column: a cell whose span
+    /// lies entirely inside the deleted band goes, one the delete only
+    /// narrows stays and keeps its story.
+    pub(crate) fn table_cells_deleted_by(
+        &self,
+        range: &TableRange,
+        rows: bool,
+    ) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        Ok(cell_anchors
+            .into_iter()
+            .filter(|anchor| {
+                let (start, span, from, to) = if rows {
+                    (anchor.row, anchor.rowspan, rect.top, rect.bottom)
+                } else {
+                    (anchor.column, anchor.colspan, rect.left, rect.right)
+                };
+                (start + span).min(to).saturating_sub(start.max(from)) == span
+            })
+            .map(|anchor| anchor.cell.story)
+            .collect())
+    }
+
+    /// The table's logical grid size, rows by columns, counting a merged
+    /// cell's full span rather than its stored cells.
+    pub(crate) fn table_grid_size(&self, locator: &TableLocator) -> OpResult<(usize, usize)> {
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, locator)?;
+        let data = read_table(&table, &txn)?;
+        let (_, columns) = anchors(&data)?;
+        Ok((data.rows.len(), columns))
+    }
+
     pub(crate) fn cell_loc_for_story(
         &self,
         locator: &TableLocator,

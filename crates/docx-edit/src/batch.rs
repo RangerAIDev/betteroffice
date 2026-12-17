@@ -1422,6 +1422,20 @@ fn inserted_units(step: &BatchStep<'_>) -> (usize, usize) {
                 rows.len().saturating_mul(columns),
             )
         }
+        EditOperation::EditTable { action, .. } => match action {
+            TableAction::InsertRow { cells, .. } | TableAction::InsertColumn { cells, .. } => (
+                cells.iter().map(|cell| units(&cell.text, &cell.runs)).sum(),
+                cells.len(),
+            ),
+            // A split leaves the cell and authors the rest, each a paragraph.
+            TableAction::SplitCell { rows, columns } => (
+                0,
+                (*rows as usize)
+                    .saturating_mul(*columns as usize)
+                    .saturating_sub(1),
+            ),
+            _ => (0, 0),
+        },
         _ => (0, 0),
     }
 }
@@ -2655,7 +2669,16 @@ fn plan_edit_table<T: ReadTxn>(
         }
         | TableAction::MergeCells { through } => {
             let other = cell_parent(views, &through.story, &requested)?;
-            if other != parent {
+            // Its own locator, not just its parent story: cell_loc_for_story
+            // falls back to the first cell for a story this table lacks, so a
+            // second table in the same story would merge or border the wrong
+            // cells.
+            let same_table = other == parent
+                && views
+                    .doc()
+                    .table_locator_for_cell(&other, &through.story)
+                    .is_ok_and(|(through_locator, _, _)| through_locator == locator);
+            if !same_table {
                 return Err(invalid("both cells must be in the same table", &requested));
             }
             Some(
@@ -2672,6 +2695,20 @@ fn plan_edit_table<T: ReadTxn>(
             .iter()
             .map(|cell| cell_runs(cell, &requested))
             .collect::<Result<Vec<_>, _>>()?,
+        _ => Vec::new(),
+    };
+    // A delete takes whole cells with it, so it answers to the policy
+    // deleteTable answers to: no comment, no tracked change, nothing
+    // read-only in what goes.
+    let dropped = match action {
+        TableAction::DeleteRow | TableAction::DeleteColumn => {
+            let range = crate::ops::table::TableRange::cell(cell.clone());
+            let going = views
+                .doc()
+                .table_cells_deleted_by(&range, matches!(action, TableAction::DeleteRow))
+                .map_err(|error| invalid(error.to_string(), &requested))?;
+            check_table_cells(views, source, &going, &requested)?
+        }
         _ => Vec::new(),
     };
     Ok(Planned {
@@ -2702,7 +2739,7 @@ fn plan_edit_table<T: ReadTxn>(
         control: None,
         also_changes: None,
         companion: false,
-        dropped: Vec::new(),
+        dropped,
     })
 }
 
@@ -3783,6 +3820,9 @@ struct Executed {
     table: Option<Vec<Vec<(String, String)>>>,
     /// The table cell stories the step removed.
     removed_stories: Vec<String>,
+    /// Stories the step changed that are neither its own nor cells it made,
+    /// such as the cell a merge leaves behind holding the merged content.
+    changed_stories: Vec<String>,
 }
 
 fn staging_error(index: u32, error: impl fmt::Display) -> EditError {
@@ -3988,6 +4028,7 @@ fn execute(stage: &EditingDoc, steps: &[Planned]) -> EditResult<Vec<Option<Execu
                 let receipt =
                     apply_table_action(stage, cell, through.as_ref(), action).map_err(fail)?;
                 outcome.removed_stories = receipt.deleted_story_ids;
+                outcome.changed_stories = receipt.changed_story_ids;
                 // The values travel with the action so the cells are filled in this
                 // batch: a later one would target stories the editor has yet to adopt.
                 fill_new_cells(stage, &receipt.created_story_ids, cells).map_err(fail)?;
@@ -4101,24 +4142,11 @@ fn whole_table(
     cell: &crate::ops::table::CellLoc,
 ) -> crate::op::OpResult<crate::ops::table::TableRange> {
     use crate::ops::table::{CellLoc, TableRange};
-    let payload = stage.table_payload(&cell.table())?;
-    let Some(yrs::Any::Array(rows)) = payload.get("rows") else {
-        return Err(crate::op::OpError::InvalidTable(
-            "the table has no rows".to_owned(),
-        ));
-    };
-    let columns = rows
-        .iter()
-        .filter_map(|row| match row {
-            yrs::Any::Map(row) => match row.get("cells") {
-                Some(yrs::Any::Array(cells)) => Some(cells.len()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .max()
-        .unwrap_or_default();
-    if rows.is_empty() || columns == 0 {
+    // The logical grid, not the stored cells: a row of a colspan=2 cell and a
+    // plain one holds two cells over three columns, and counting the cells
+    // would leave the rightmost column out of the outline.
+    let (rows, columns) = stage.table_grid_size(&cell.table())?;
+    if rows == 0 || columns == 0 {
         return Err(crate::op::OpError::InvalidTable(
             "the table has no cells".to_owned(),
         ));
@@ -4126,7 +4154,7 @@ fn whole_table(
     let last = CellLoc::new(
         cell.story.clone(),
         cell.table_index,
-        u32::try_from(rows.len() - 1).unwrap_or(u32::MAX),
+        u32::try_from(rows - 1).unwrap_or(u32::MAX),
         u32::try_from(columns - 1).unwrap_or(u32::MAX),
     );
     Ok(TableRange::new(
@@ -4199,9 +4227,14 @@ fn changed_stories(steps: &[Planned], executed: &[Option<Executed>]) -> Vec<Stri
                 .flatten()
                 .flatten()
                 .map(|(story, _)| story.clone());
+            let changed = outcome
+                .as_ref()
+                .map(|outcome| outcome.changed_stories.clone())
+                .unwrap_or_default();
             std::iter::once(planned.story.clone())
                 .chain(planned.also_changes.clone())
                 .chain(cells)
+                .chain(changed)
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
