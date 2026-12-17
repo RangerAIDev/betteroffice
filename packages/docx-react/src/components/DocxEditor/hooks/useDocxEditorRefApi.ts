@@ -107,6 +107,7 @@ export const DOCX_REF_REPLICA_ACCESS = {
   loadDocument: 'independent',
   loadDocumentBuffer: 'independent',
   readParagraphs: 'await',
+  readStories: 'await',
   getParagraphIdentities: 'await',
   resolveParagraphAnchors: 'await',
   listContentControls: 'await',
@@ -836,6 +837,10 @@ export function useDocxEditorRefApi({
           (await mainSession()).session.readParagraphs(input);
         const authority = proposalAuthority();
         return authority ? authority.readParagraphs(request, main) : main(request);
+      },
+      readStories: (request) => {
+        const main = async () => (await mainSession()).session.readStories(request);
+        return proposalAuthority()?.readStories(request, main) ?? main();
       },
       getParagraphIdentities: () => {
         const main = async () =>

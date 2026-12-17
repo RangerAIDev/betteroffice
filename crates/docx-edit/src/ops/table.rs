@@ -1851,6 +1851,37 @@ impl EditingDoc {
         })
     }
 
+    /// The table in `story_id` whose cells include `cell_story`, with its span
+    /// in that story.
+    pub(crate) fn table_locator_for_cell(
+        &self,
+        story_id: &str,
+        cell_story: &str,
+    ) -> OpResult<(TableLocator, u32, u32)> {
+        let txn = self.yrs_doc().transact();
+        let story = story_ref(&txn, story_id).map_err(OpError::from)?;
+        let mut offset = 0u32;
+        let mut ordinal = 0u32;
+        for diff in story.diff(&txn, YChange::identity) {
+            let len = out_len(&diff.insert);
+            if let Out::YMap(map) = diff.insert
+                && map_string(&map, &txn, KIND_KEY).as_deref() == Some("table")
+            {
+                if table_cell_stories(&map, &txn)
+                    .is_some_and(|stories| stories.iter().any(|story| story == cell_story))
+                {
+                    return Ok((TableLocator::new(story_id, ordinal), offset, offset + len));
+                }
+                ordinal += 1;
+            }
+            offset += len;
+        }
+        Err(OpError::UnknownTable {
+            story: story_id.to_owned(),
+            table_index: ordinal,
+        })
+    }
+
     /// Canonicalizes a grid location to the covering cell's anchor and story.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
     pub(crate) fn resolve_cell_identity(&self, loc: &CellLoc) -> OpResult<(CellLoc, String)> {

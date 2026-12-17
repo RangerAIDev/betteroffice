@@ -912,6 +912,7 @@ export function createPeerlessShellController(initial: Options) {
     exportStructuredWithPages,
     flushPendingInput: async () => { await flushComments(); },
     readParagraphs: (request) => read({ kind: 'readParagraphs', request }),
+    readStories: (request) => read({ kind: 'readStories', request }),
     getParagraphIdentities: () => read({ kind: 'paragraphIdentities' }),
     resolveParagraphAnchors: async (anchors) => {
       const current = await flush();

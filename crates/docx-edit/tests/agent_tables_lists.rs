@@ -1,8 +1,12 @@
+#[allow(dead_code)]
+#[path = "support/page_fixture.rs"]
+mod fixture;
+
 use docx_edit::{
     CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
     EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
-    ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableCellInput,
-    TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
+    ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableAction,
+    TableCellInput, TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
 
 const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
@@ -978,4 +982,245 @@ fn the_numbering_part_comes_from_the_documents_relationships() {
         ),
         "word/numbering.xml"
     );
+}
+
+#[test]
+fn edit_table_grows_and_shrinks_the_table_a_cell_sits_in() {
+    let doc = open(&format!(
+        "{}{}{}",
+        p("00000001", "Heading"),
+        table("only"),
+        p("00000002", "Next"),
+    ));
+    let rows = |doc: &EditingDoc| match doc
+        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .unwrap()
+        .get("rows")
+    {
+        Some(yrs::Any::Array(rows)) => rows.len(),
+        other => panic!("table without rows: {other:?}"),
+    };
+    let a_cell = |doc: &EditingDoc| {
+        let story = cell_stories(doc)[0].clone();
+        let para_id = read(doc, &story)[0].para_id.clone();
+        ParagraphTarget { story, para_id }
+    };
+
+    // A body paragraph is not in a cell, so it names no table.
+    let missing = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: body("00000002"),
+            action: TableAction::InsertRow {
+                below: true,
+                cells: Vec::new(),
+            },
+        }],
+    );
+    assert_eq!(missing.failure.code, EditFailureCode::MissingTarget);
+
+    let before = rows(&doc);
+    let grown = apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: a_cell(&doc),
+            action: TableAction::InsertRow {
+                below: true,
+                cells: Vec::new(),
+            },
+        }],
+    );
+    assert_eq!(rows(&doc), before + 1);
+    // The new row's cells come back as targets to write into.
+    let new_cells = grown.receipts[0]
+        .table
+        .as_ref()
+        .expect("the new row's cells")
+        .cells
+        .concat();
+    assert_eq!(new_cells.len(), 1);
+    assert!(
+        texts(&doc, &new_cells[0].story)
+            .iter()
+            .all(String::is_empty)
+    );
+
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: new_cells[0].clone(),
+            action: TableAction::DeleteRow,
+        }],
+    );
+    assert_eq!(rows(&doc), before);
+    assert_eq!(texts(&doc, "body"), ["Heading", "Next"]);
+    assert_eq!(tables(&doc), 1);
+}
+
+/// Every cell story of the body's first table, row by row.
+fn cell_stories(doc: &EditingDoc) -> Vec<String> {
+    let payload = doc
+        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .unwrap();
+    let Some(yrs::Any::Array(rows)) = payload.get("rows") else {
+        panic!("table without rows: {payload:?}");
+    };
+    rows.iter()
+        .flat_map(|row| {
+            let yrs::Any::Map(row) = row else {
+                panic!("row is not a map: {row:?}");
+            };
+            let Some(yrs::Any::Array(cells)) = row.get("cells") else {
+                panic!("row without cells: {row:?}");
+            };
+            cells
+                .iter()
+                .map(|cell| match cell {
+                    yrs::Any::Map(cell) => match cell.get("story") {
+                        Some(yrs::Any::String(story)) => story.to_string(),
+                        other => panic!("cell without story: {other:?}"),
+                    },
+                    other => panic!("cell is not a map: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn edit_table_leaves_the_document_laid_out() {
+    let bytes = package(
+        &format!(
+            "{}{}{}",
+            p("00000001", "Heading"),
+            table("only"),
+            p("00000002", "Next"),
+        ),
+        None,
+    );
+    let (engine, request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    // The row's values travel with the action, so one batch both makes and fills it.
+    let grown = apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("Sprocket")],
+            },
+        }],
+    );
+    let made = grown.receipts[0]
+        .table
+        .as_ref()
+        .expect("the new row's cells")
+        .cells
+        .concat();
+    assert_eq!(texts(doc, &made[0].story), ["Sprocket"]);
+    engine
+        .layout_document_with_regions_retained_json(&request)
+        .expect("the table's new row lays out");
+    engine
+        .export_structured_with_pages(&docx_edit::structured::PageExportOptions::new(
+            docx_edit::structured::RevisionView::Markup,
+        ))
+        .expect("the editor can read the body back");
+}
+
+#[test]
+fn borders_reach_every_edge_of_the_cell() {
+    let doc = open(&format!("{}{}", p("00000001", "Heading"), table("only")));
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .unwrap()
+    );
+    for side in ["top", "bottom", "left", "right"] {
+        assert!(
+            payload.contains(&format!("\"{side}\": Map(")),
+            "{side} border: {payload}"
+        );
+    }
+    assert!(
+        payload.contains("String(\"FF0000\")"),
+        "the colour: {payload}"
+    );
+    assert!(payload.contains("BigInt(8)"), "the width: {payload}");
+}
+
+#[test]
+fn a_new_row_is_listed_among_the_table_cells() {
+    let bytes = package(
+        &format!("{}{}", p("00000001", "Heading"), table("only")),
+        None,
+    );
+    let (engine, _request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("Sprocket")],
+            },
+        }],
+    );
+    let listed = cell_stories(doc);
+    let found: Vec<String> = listed
+        .iter()
+        .flat_map(|story| texts(doc, story))
+        .filter(|text| text == "Sprocket")
+        .collect();
+    assert_eq!(found, ["Sprocket"], "listed cells: {listed:?}");
+}
+
+#[test]
+fn a_table_outline_leaves_the_lines_between_its_cells() {
+    let bytes = package(
+        &format!("{}{}", p("00000001", "Heading"), table("only")),
+        None,
+    );
+    let (engine, _request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetTableBorders {
+                style: "double".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .expect("the table")
+    );
+    assert!(payload.contains("String(\"FF0000\")"), "{payload}");
+    // The inside keys are left out, so a cell's inner edges keep what they had.
+    assert!(!payload.contains("insideH"), "{payload}");
 }

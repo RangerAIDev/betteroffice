@@ -206,6 +206,57 @@ pub struct TableCellInput {
     pub runs: Option<Vec<TextRun>>,
 }
 
+/// What an `editTable` step does to the table cell it names.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum TableAction {
+    /// `cells` fills the new row's cells, left to right; extra values are ignored.
+    InsertRow {
+        #[serde(default)]
+        below: bool,
+        #[serde(default)]
+        cells: Vec<TableCellInput>,
+    },
+    DeleteRow,
+    /// `cells` fills the new column's cells, top to bottom; extra values are ignored.
+    InsertColumn {
+        #[serde(default)]
+        after: bool,
+        #[serde(default)]
+        cells: Vec<TableCellInput>,
+    },
+    DeleteColumn,
+    /// Merges the cell through the one `through` names, in the same table.
+    MergeCells {
+        through: ParagraphTarget,
+    },
+    SplitCell {
+        rows: u32,
+        columns: u32,
+    },
+    /// `color` is a hex fill; `null` clears the cell's shading.
+    SetCellShading {
+        color: Option<String>,
+    },
+    /// Draws the table's outer edges, leaving the lines between its cells.
+    SetTableBorders {
+        style: String,
+        color: Option<String>,
+        /// The line's width in eighths of a point.
+        size: Option<u32>,
+    },
+    /// Draws every edge of the cell, or of the block through `through` in the same
+    /// table. `style` is a Word border style; `"none"` leaves no line.
+    SetCellBorders {
+        through: Option<ParagraphTarget>,
+        style: String,
+        color: Option<String>,
+        /// The line's width in eighths of a point.
+        size: Option<u32>,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[non_exhaustive]
@@ -252,6 +303,12 @@ pub enum EditOperation {
     DeleteTable {
         target: ParagraphTarget,
         at: TargetEdge,
+    },
+    /// Mutates the table a cell's paragraph sits in: its rows, columns, merges
+    /// or that cell's shading.
+    EditTable {
+        target: ParagraphTarget,
+        action: TableAction,
     },
     /// Applies a paragraph style defined in the document, with its paragraph and run effects.
     SetParagraphStyle {
@@ -481,7 +538,7 @@ mod wire {
 
     use super::{
         ContentControlSelector, EditOperation, ListInput, OnUnsupported, ParagraphInput,
-        ParagraphTarget, TableCellInput, TargetEdge, TextRun, TextTarget,
+        ParagraphTarget, TableAction, TableCellInput, TargetEdge, TextRun, TextTarget,
     };
 
     #[derive(Deserialize)]
@@ -561,6 +618,10 @@ mod wire {
         DeleteTable {
             target: ParagraphTarget,
             at: TargetEdge,
+        },
+        EditTable {
+            target: ParagraphTarget,
+            action: TableAction,
         },
         SetParagraphStyle {
             target: ParagraphTarget,
@@ -716,6 +777,7 @@ impl<'a> BatchStep<'a> {
             EditOperation::InsertParagraphs { target, .. }
             | EditOperation::InsertTable { target, .. }
             | EditOperation::DeleteTable { target, .. }
+            | EditOperation::EditTable { target, .. }
             | EditOperation::SetParagraphStyle { target, .. }
             | EditOperation::InsertSectionBreakAfter { target, .. } => Some(target.story.as_str()),
             EditOperation::DeleteParagraphs { story, .. } => Some(story.as_str()),
@@ -1003,6 +1065,14 @@ enum Effect {
     RemoveTable {
         at: u32,
     },
+    TableEdit {
+        at: u32,
+        cell: crate::ops::table::CellLoc,
+        through: Option<crate::ops::table::CellLoc>,
+        action: TableAction,
+        /// The runs filling the cells the action creates, in the order it creates them.
+        cells: Vec<Vec<crate::ops::text::OverlayRun>>,
+    },
     Style(StylePlan),
     Control(ControlFill),
     Section(crate::sections::SectionPlan),
@@ -1026,7 +1096,8 @@ impl Effect {
             Self::Insert { at, .. }
             | Self::Paragraphs { at, .. }
             | Self::Table { at, .. }
-            | Self::RemoveTable { at } => Some(*at),
+            | Self::RemoveTable { at }
+            | Self::TableEdit { at, .. } => Some(*at),
             Self::Replace { start, .. }
             | Self::Delete { start, .. }
             | Self::Rich { start, .. }
@@ -2549,6 +2620,129 @@ fn plan_delete_table<T: ReadTxn>(
     })
 }
 
+fn plan_edit_table<T: ReadTxn>(
+    views: &mut Views<'_, T>,
+    source: Option<&SourceMetadata>,
+    index: u32,
+    step: &EditStep,
+    target: &ParagraphTarget,
+    action: &TableAction,
+) -> Result<Planned, EditFailure> {
+    let requested = EditTarget::Paragraph(target.clone());
+    let (story, anchor_index) = views.paragraph(target, EditTextView::Accepted)?;
+    guard(
+        &step.expect,
+        &story.paragraphs[anchor_index].text,
+        &requested,
+    )?;
+    views.check_story_writable(&target.story, &requested)?;
+    refuse_suggestion(step, &requested)?;
+    let source = require_source(source, &requested)?;
+    let parent = cell_parent(views, &target.story, &requested)?;
+    check_opaque_order(views, Some(source), &parent, &requested)?;
+    let (locator, table_at, end) = views
+        .doc()
+        .table_locator_for_cell(&parent, &target.story)
+        .map_err(|error| invalid(error.to_string(), &requested))?;
+    let cell = views
+        .doc()
+        .cell_loc_for_story(&locator, &target.story, 0, 0)
+        .map_err(|error| invalid(error.to_string(), &requested))?;
+    let through = match action {
+        TableAction::SetCellBorders {
+            through: Some(through),
+            ..
+        }
+        | TableAction::MergeCells { through } => {
+            let other = cell_parent(views, &through.story, &requested)?;
+            if other != parent {
+                return Err(invalid("both cells must be in the same table", &requested));
+            }
+            Some(
+                views
+                    .doc()
+                    .cell_loc_for_story(&locator, &through.story, 0, 0)
+                    .map_err(|error| invalid(error.to_string(), &requested))?,
+            )
+        }
+        _ => None,
+    };
+    let cells = match action {
+        TableAction::InsertRow { cells, .. } | TableAction::InsertColumn { cells, .. } => cells
+            .iter()
+            .map(|cell| cell_runs(cell, &requested))
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => Vec::new(),
+    };
+    Ok(Planned {
+        index,
+        story: parent,
+        target: requested.clone(),
+        claims: vec![
+            Claim::Span(table_at, end),
+            Claim::Point(table_at),
+            Claim::Point(end),
+        ],
+        touched: Vec::new(),
+        exclusive: false,
+        effect: Some(Effect::TableEdit {
+            at: table_at,
+            cell,
+            through,
+            action: action.clone(),
+            cells,
+        }),
+        shape: Shape::Raw {
+            start: table_at,
+            len: 0,
+        },
+        removed: Vec::new(),
+        new_paragraph_count: 0,
+        suggest: false,
+        control: None,
+        also_changes: None,
+        companion: false,
+        dropped: Vec::new(),
+    })
+}
+
+/// One cell's runs, refusing text a cell cannot hold.
+fn cell_runs(
+    cell: &TableCellInput,
+    requested: &EditTarget,
+) -> Result<Vec<crate::ops::text::OverlayRun>, EditFailure> {
+    let runs = Content::of(&cell.text, &cell.runs, requested)?.runs(requested)?;
+    for run in &runs {
+        validate_text(&run.text).map_err(|_| {
+            invalid(
+                "cell text may not contain paragraph or line breaks",
+                requested,
+            )
+        })?;
+    }
+    Ok(runs)
+}
+
+/// The story holding the table whose cell owns `story`.
+fn cell_parent<T: ReadTxn>(
+    views: &mut Views<'_, T>,
+    story: &str,
+    requested: &EditTarget,
+) -> Result<String, EditFailure> {
+    views
+        .ownership()
+        .owner(story)
+        .filter(|owner| owner.cell)
+        .map(|owner| owner.parent.clone())
+        .ok_or_else(|| {
+            failure(
+                EditFailureCode::MissingTarget,
+                "the paragraph is not in a table cell".to_owned(),
+                Some(requested.clone()),
+            )
+        })
+}
+
 fn plan_style<T: ReadTxn>(
     views: &mut Views<'_, T>,
     source: Option<&SourceMetadata>,
@@ -3417,6 +3611,9 @@ fn plan_step<T: ReadTxn>(
         EditOperation::DeleteTable { target, at } => {
             plan_delete_table(views, source, index, step, target, *at)
         }
+        EditOperation::EditTable { target, action } => {
+            plan_edit_table(views, source, index, step, target, action)
+        }
         EditOperation::SetParagraphStyle { target, style_id } => {
             plan_style(views, source, index, step, target, style_id)
         }
@@ -3781,6 +3978,28 @@ fn execute(stage: &EditingDoc, steps: &[Planned]) -> EditResult<Vec<Option<Execu
                     .remove_batch_tables(story, &[*at], true)
                     .map_err(fail)?;
             }
+            Some(Effect::TableEdit {
+                cell,
+                through,
+                action,
+                cells,
+                ..
+            }) => {
+                let receipt =
+                    apply_table_action(stage, cell, through.as_ref(), action).map_err(fail)?;
+                outcome.removed_stories = receipt.deleted_story_ids;
+                // The values travel with the action so the cells are filled in this
+                // batch: a later one would target stories the editor has yet to adopt.
+                fill_new_cells(stage, &receipt.created_story_ids, cells).map_err(fail)?;
+                let created: Vec<(String, String)> = receipt
+                    .created_story_ids
+                    .into_iter()
+                    .zip(receipt.new_para_ids)
+                    .collect();
+                if !created.is_empty() {
+                    outcome.table = Some(vec![created]);
+                }
+            }
             Some(
                 Effect::Style(_) | Effect::Control(_) | Effect::Section(_) | Effect::Format { .. },
             )
@@ -3790,6 +4009,152 @@ fn execute(stage: &EditingDoc, steps: &[Planned]) -> EditResult<Vec<Option<Execu
         executed[slot] = Some(outcome);
     }
     Ok(executed)
+}
+
+/// Writes `cells` into the stories the action just created, in order.
+fn fill_new_cells(
+    stage: &EditingDoc,
+    stories: &[String],
+    cells: &[Vec<crate::ops::text::OverlayRun>],
+) -> crate::op::OpResult<()> {
+    let ctx = EditCtx::local(String::new(), String::new());
+    for (story, runs) in stories.iter().zip(cells) {
+        let slices: Vec<_> = runs
+            .iter()
+            .filter(|run| !run.text.is_empty())
+            .map(crate::ops::text::OverlayRun::slice)
+            .collect();
+        if slices.is_empty() {
+            continue;
+        }
+        stage.insert_runs(
+            &ctx,
+            Position::new(story, 0),
+            &slices,
+            FormatPolicy::Inherit,
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs one table action against the cell the plan resolved.
+fn apply_table_action(
+    stage: &EditingDoc,
+    cell: &crate::ops::table::CellLoc,
+    through: Option<&crate::ops::table::CellLoc>,
+    action: &TableAction,
+) -> crate::op::OpResult<crate::ops::table::TableReceipt> {
+    use crate::ops::table::TableRange;
+    let ctx = EditCtx::local(String::new(), String::new());
+    let one = || TableRange::cell(cell.clone());
+    match action {
+        TableAction::InsertRow { below, .. } => stage.insert_row(&ctx, cell, *below),
+        TableAction::DeleteRow => stage.delete_row(&ctx, &one()),
+        TableAction::InsertColumn { after, .. } => stage.insert_column(&ctx, cell, *after),
+        TableAction::DeleteColumn => stage.delete_column(&ctx, &one()),
+        TableAction::MergeCells { .. } => match through {
+            Some(through) => {
+                stage.merge_cells(&ctx, &TableRange::new(cell.clone(), through.clone()))
+            }
+            None => Err(crate::op::OpError::InvalidTable(
+                "a merge needs a second cell".to_owned(),
+            )),
+        },
+        TableAction::SplitCell { rows, columns } => {
+            stage.split_cell_grid(&ctx, cell, Some(*rows), Some(*columns))
+        }
+        TableAction::SetCellShading { color } => {
+            stage.set_cell_shading(&ctx, &one(), color.as_deref())
+        }
+        TableAction::SetCellBorders {
+            style, color, size, ..
+        } => {
+            let range = match through {
+                Some(through) => TableRange::new(cell.clone(), through.clone()),
+                None => one(),
+            };
+            stage.set_cell_borders(
+                &ctx,
+                &range,
+                &border_sides(style, color.as_deref(), *size, &EVERY_SIDE),
+            )
+        }
+        TableAction::SetTableBorders { style, color, size } => {
+            // A side is written only where the cell sits on that edge of the
+            // range, so a range over every cell with no inside keys is an outline.
+            let range = whole_table(stage, cell)?;
+            stage.set_cell_borders(
+                &ctx,
+                &range,
+                &border_sides(style, color.as_deref(), *size, &OUTER_SIDES),
+            )
+        }
+    }
+}
+
+const EVERY_SIDE: [&str; 6] = ["top", "bottom", "left", "right", "insideH", "insideV"];
+const OUTER_SIDES: [&str; 4] = ["top", "bottom", "left", "right"];
+
+/// The range over every cell of the table `cell` sits in.
+fn whole_table(
+    stage: &EditingDoc,
+    cell: &crate::ops::table::CellLoc,
+) -> crate::op::OpResult<crate::ops::table::TableRange> {
+    use crate::ops::table::{CellLoc, TableRange};
+    let payload = stage.table_payload(&cell.table())?;
+    let Some(yrs::Any::Array(rows)) = payload.get("rows") else {
+        return Err(crate::op::OpError::InvalidTable(
+            "the table has no rows".to_owned(),
+        ));
+    };
+    let columns = rows
+        .iter()
+        .filter_map(|row| match row {
+            yrs::Any::Map(row) => match row.get("cells") {
+                Some(yrs::Any::Array(cells)) => Some(cells.len()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .max()
+        .unwrap_or_default();
+    if rows.is_empty() || columns == 0 {
+        return Err(crate::op::OpError::InvalidTable(
+            "the table has no cells".to_owned(),
+        ));
+    }
+    let last = CellLoc::new(
+        cell.story.clone(),
+        cell.table_index,
+        u32::try_from(rows.len() - 1).unwrap_or(u32::MAX),
+        u32::try_from(columns - 1).unwrap_or(u32::MAX),
+    );
+    Ok(TableRange::new(
+        CellLoc::new(cell.story.clone(), cell.table_index, 0, 0),
+        last,
+    ))
+}
+
+/// The same border under every source an edge of the range can take.
+fn border_sides(
+    style: &str,
+    color: Option<&str>,
+    size: Option<u32>,
+    sides: &[&str],
+) -> std::collections::HashMap<String, yrs::Any> {
+    use yrs::Any;
+    let mut border = std::collections::HashMap::from([("style".to_owned(), Any::from(style))]);
+    if let Some(color) = color {
+        border.insert("color".to_owned(), Any::from(color));
+    }
+    if let Some(size) = size {
+        border.insert("size".to_owned(), Any::BigInt(i64::from(size)));
+    }
+    let border = Any::from(border);
+    sides
+        .iter()
+        .map(|side| ((*side).to_owned(), border.clone()))
+        .collect()
 }
 
 fn execution_order(steps: &[Planned]) -> Vec<usize> {

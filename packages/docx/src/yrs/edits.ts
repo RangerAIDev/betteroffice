@@ -149,6 +149,7 @@ export type DocxEditOperation =
   | { op: 'deleteParagraphs'; story: string; firstParaId: string; lastParaId: string }
   | DocxInsertTableOperation
   | DocxDeleteTableOperation
+  | DocxEditTableOperation
   | { op: 'insertSectionBreakAfter'; target: DocxParagraphTarget; kind: SectionStartKind }
   | { op: 'setSectionProperties'; section: string; properties: SectionPropertyPatch }
   | { op: 'setParagraphStyle'; target: DocxParagraphTarget; styleId: string }
@@ -174,6 +175,46 @@ export interface DocxDeleteTableOperation {
   op: 'deleteTable';
   target: DocxParagraphTarget;
   at: 'start' | 'end';
+}
+
+/** What an `editTable` step does to the cell its step names. */
+export type DocxTableAction =
+  /** `cells` fills the new row, left to right; extra values are ignored. */
+  | { kind: 'insertRow'; below?: boolean; cells?: readonly DocxTextContent[] }
+  | { kind: 'deleteRow' }
+  /** `cells` fills the new column, top to bottom; extra values are ignored. */
+  | { kind: 'insertColumn'; after?: boolean; cells?: readonly DocxTextContent[] }
+  | { kind: 'deleteColumn' }
+  /** Merges the cell through the one `through` names, in the same table. */
+  | { kind: 'mergeCells'; through: DocxParagraphTarget }
+  | { kind: 'splitCell'; rows: number; columns: number }
+  /** `color` is a hex fill; `null` clears the cell's shading. */
+  | { kind: 'setCellShading'; color: string | null }
+  /**
+   * Draws every edge of the cell, or of the block through `through` in the same table.
+   * `style` is a Word border style; `'none'` leaves no line. `size` is in eighths of a point.
+   */
+  | {
+      kind: 'setCellBorders';
+      through?: DocxParagraphTarget;
+      style: string;
+      color?: string;
+      size?: number;
+    }
+  /** Draws the table's outer edges, leaving the lines between its cells. */
+  | { kind: 'setTableBorders'; style: string; color?: string; size?: number };
+
+/**
+ * Changes the table a cell's paragraph sits in: its rows and columns, a merge or a split, or that
+ * cell's shading. `target` is a paragraph in one of the table's cells — a paragraph outside one
+ * names no table and refuses with `missing-target`. The receipt's `table` lists the cells the
+ * action created, so a new row or column can be written into, and `removedStories` the cell
+ * stories it took away.
+ */
+export interface DocxEditTableOperation {
+  op: 'editTable';
+  target: DocxParagraphTarget;
+  action: DocxTableAction;
 }
 
 /**
