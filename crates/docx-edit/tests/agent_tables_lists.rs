@@ -1028,6 +1028,79 @@ fn a_table_outline_reaches_past_a_merged_cell() {
 }
 
 #[test]
+fn an_empty_insert_column_still_counts_the_cells_it_fills() {
+    let rows: String = (0..1200)
+        .map(|row| format!(r#"<w:tr><w:tc><w:p><w:r><w:t>r{row}</w:t></w:r></w:p></w:tc></w:tr>"#))
+        .collect();
+    let doc = open(&format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>"#,
+        p("00000001", "Heading")
+    ));
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    // The step supplies nothing and still fills one cell per row, so the
+    // paragraphs it authors have to be counted against the limit.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertColumn {
+                cells: Vec::new(),
+                after: true,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_merge_refuses_a_source_cell_in_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("keep")], vec![cell("going")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (survivor, going) = (stories[0].clone(), stories[1].clone());
+    let para_id = read(&doc, &survivor)[0].para_id.clone();
+    let through_id = read(&doc, &going)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    // Merging would move the pending row's text into the survivor, where
+    // accepting the deletion would no longer reach it.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: survivor,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: going,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
 fn insert_table_refuses_more_columns_than_a_table_reads() {
     let doc = open(&p("00000001", "Heading"));
     let refusal = refuse(

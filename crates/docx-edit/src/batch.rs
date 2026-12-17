@@ -1422,17 +1422,13 @@ fn inserted_units(step: &BatchStep<'_>) -> (usize, usize) {
                 rows.len().saturating_mul(columns),
             )
         }
+        // Only the text is countable here: how many cells an action authors
+        // depends on the table, so the paragraphs are counted once the step is
+        // planned and the grid is known.
         EditOperation::EditTable { action, .. } => match action {
             TableAction::InsertRow { cells, .. } | TableAction::InsertColumn { cells, .. } => (
                 cells.iter().map(|cell| units(&cell.text, &cell.runs)).sum(),
-                cells.len(),
-            ),
-            // A split leaves the cell and authors the rest, each a paragraph.
-            TableAction::SplitCell { rows, columns } => (
                 0,
-                (*rows as usize)
-                    .saturating_mul(*columns as usize)
-                    .saturating_sub(1),
             ),
             _ => (0, 0),
         },
@@ -2709,7 +2705,41 @@ fn plan_edit_table<T: ReadTxn>(
                 .map_err(|error| invalid(error.to_string(), &requested))?;
             check_table_cells(views, source, &going, &requested)?
         }
+        // A merge empties every other cell of the rectangle into the survivor,
+        // so each one answers to the check the anchor answered to: text from a
+        // row pending deletion must not outlive that deletion in the survivor.
+        TableAction::MergeCells { .. } => {
+            let range = crate::ops::table::TableRange::new(
+                cell.clone(),
+                through.clone().unwrap_or_else(|| cell.clone()),
+            );
+            let going = views
+                .doc()
+                .table_cells_merged_by(&range)
+                .map_err(|error| invalid(error.to_string(), &requested))?;
+            check_table_cells(views, source, &going, &requested)?
+        }
         _ => Vec::new(),
+    };
+    // An insert fills the band it opens, whatever the step supplied, so the
+    // budget counts the grid's own width or height; a cell a crossing span
+    // already covers is not authored, which leaves this an upper bound.
+    let new_paragraph_count = match action {
+        TableAction::InsertRow { .. } | TableAction::InsertColumn { .. } => {
+            let (rows, columns) = views
+                .doc()
+                .table_grid_size(&locator)
+                .map_err(|error| invalid(error.to_string(), &requested))?;
+            let authored = if matches!(action, TableAction::InsertRow { .. }) {
+                columns
+            } else {
+                rows
+            };
+            u32::try_from(authored).unwrap_or(u32::MAX)
+        }
+        // A split leaves the cell and authors the rest, each a paragraph.
+        TableAction::SplitCell { rows, columns } => rows.saturating_mul(*columns).saturating_sub(1),
+        _ => 0,
     };
     Ok(Planned {
         index,
@@ -2734,7 +2764,7 @@ fn plan_edit_table<T: ReadTxn>(
             len: 0,
         },
         removed: Vec::new(),
-        new_paragraph_count: 0,
+        new_paragraph_count,
         suggest: false,
         control: None,
         also_changes: None,

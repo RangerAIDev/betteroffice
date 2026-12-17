@@ -1920,6 +1920,33 @@ impl EditingDoc {
     /// outright, mirroring delete_row and delete_column: a cell whose span
     /// lies entirely inside the deleted band goes, one the delete only
     /// narrows stays and keeps its story.
+    /// The cell stories a merge over `range` would empty into the survivor,
+    /// mirroring merge_cells: every cell whose span lies entirely inside the
+    /// rectangle, the survivor at its top left left out.
+    pub(crate) fn table_cells_merged_by(&self, range: &TableRange) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        let mut selected: Vec<CellAnchor> = cell_anchors
+            .into_iter()
+            .filter(|anchor| {
+                anchor.row >= rect.top
+                    && anchor.row + anchor.rowspan <= rect.bottom
+                    && anchor.column >= rect.left
+                    && anchor.column + anchor.colspan <= rect.right
+            })
+            .collect();
+        selected.sort_by_key(|anchor| (anchor.row, anchor.column));
+        Ok(selected
+            .into_iter()
+            .skip(1)
+            .map(|anchor| anchor.cell.story)
+            .collect())
+    }
+
     pub(crate) fn table_cells_deleted_by(
         &self,
         range: &TableRange,
