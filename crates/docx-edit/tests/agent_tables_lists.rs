@@ -1058,6 +1058,18 @@ fn edit_table_grows_and_shrinks_the_table_a_cell_sits_in() {
 }
 
 /// Every cell story of the body's first table, row by row.
+/// The border the save path reads off `side` of the table's first cell.
+fn border_side(doc: &EditingDoc, side: &str) -> docx_parse::borders::BorderSpec {
+    let payload = doc
+        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .expect("the table");
+    let mut json = String::new();
+    yrs::Any::from(std::collections::HashMap::from_iter(payload)).to_json(&mut json);
+    let value: serde_json::Value = serde_json::from_str(&json).expect("the payload");
+    serde_json::from_value(value["rows"][0]["cells"][0]["tcPr"]["borders"][side].clone())
+        .expect("a border the save path accepts")
+}
+
 fn cell_stories(doc: &EditingDoc) -> Vec<String> {
     let payload = doc
         .table_payload(&docx_edit::TableLocator::new("body", 0))
@@ -1158,11 +1170,13 @@ fn borders_reach_every_edge_of_the_cell() {
             "{side} border: {payload}"
         );
     }
-    assert!(
-        payload.contains("String(\"FF0000\")"),
-        "the colour: {payload}"
+    let border = border_side(&doc, "top");
+    assert_eq!(border.style, "single");
+    assert_eq!(
+        border.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
     );
-    assert!(payload.contains("BigInt(8)"), "the width: {payload}");
+    assert_eq!(border.size, Some(8.0));
 }
 
 #[test]
@@ -1220,7 +1234,12 @@ fn a_table_outline_leaves_the_lines_between_its_cells() {
         doc.table_payload(&docx_edit::TableLocator::new("body", 0))
             .expect("the table")
     );
-    assert!(payload.contains("String(\"FF0000\")"), "{payload}");
+    let border = border_side(doc, "top");
+    assert_eq!(border.style, "double");
+    assert_eq!(
+        border.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
+    );
     // The inside keys are left out, so a cell's inner edges keep what they had.
     assert!(!payload.contains("insideH"), "{payload}");
 }

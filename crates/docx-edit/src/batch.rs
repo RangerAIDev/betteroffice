@@ -4145,7 +4145,12 @@ fn border_sides(
     use yrs::Any;
     let mut border = std::collections::HashMap::from([("style".to_owned(), Any::from(style))]);
     if let Some(color) = color {
-        border.insert("color".to_owned(), Any::from(color));
+        // A border's colour is a ColorValue, not a bare string.
+        let rgb = std::collections::HashMap::from([(
+            "rgb".to_owned(),
+            Any::from(color.trim_start_matches('#')),
+        )]);
+        border.insert("color".to_owned(), Any::from(rgb));
     }
     if let Some(size) = size {
         border.insert("size".to_owned(), Any::BigInt(i64::from(size)));
