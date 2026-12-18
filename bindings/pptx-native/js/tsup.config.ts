@@ -4,9 +4,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeEnginePlugin } from '../../../scripts/native-engine';
 import { packageBoundary } from '../../../scripts/package-boundary';
+import { buildWorkerStubs } from '../../../scripts/worker-stub';
 
 const source = '../../../packages/pptx';
 const dist = '../dist';
+const external = ['node:*', '@betteroffice/fonts', '@betteroffice/fonts-cjk', '@betteroffice/fonts-intl', '@betteroffice/fonts-latin', '#session-worker'];
 const browser = 'throw new Error("@betteroffice/pptx-native runs on Node.js, Bun and Deno; use @betteroffice/pptx in browsers");\n';
 
 export default defineConfig({
@@ -15,7 +17,7 @@ export default defineConfig({
     'wasm-preflight': `${source}/src/wasm/preflight.ts`,
     worker: `${source}/src/worker.ts`,
     collaboration: `${source}/src/collaboration/index.ts`,
-    pptxSessionWorker: `${source}/src/session/worker.ts`,
+    pptxWorkerStart: `${source}/src/session/workerStart.ts`,
     'pptxSessionWorker.node': `${source}/src/session/worker.node.ts`,
     'sessionWorker.node': `${source}/src/session/sessionWorker.node.ts`,
     'sessionWorker.missing': `${source}/src/session/sessionWorker.missing.ts`,
@@ -33,7 +35,7 @@ export default defineConfig({
   clean: true,
   treeshake: true,
   minify: true,
-  external: ['@betteroffice/fonts', '@betteroffice/fonts-cjk', '@betteroffice/fonts-intl', '@betteroffice/fonts-latin', '#session-worker'],
+  external,
   esbuildPlugins: [
     packageBoundary(fileURLToPath(new URL(`${source}/`, import.meta.url))),
     nativeEnginePlugin('pptx'),
@@ -42,7 +44,7 @@ export default defineConfig({
     options.chunkNames = 'chunk-[hash]';
   },
   onSuccess: async () => {
-    await rename(join(dist, 'pptxSessionWorker.js'), join(dist, 'pptxSessionWorker.mjs'));
+    await buildWorkerStubs('pptx', dist, { plugins: [nativeEnginePlugin('pptx')], external: [...external, '@betteroffice/fonts/*'] });
     await rename(join(dist, 'pptxSessionWorker.node.js'), join(dist, 'pptxSessionWorker.node.mjs'));
     await writeFile(join(dist, 'package.json'), JSON.stringify({
       type: 'module',

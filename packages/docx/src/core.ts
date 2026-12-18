@@ -134,6 +134,8 @@ export {
   preloadCommonFonts,
   setGoogleFontsEnabled,
   isGoogleFontsEnabled,
+  setRemoteFontProvider,
+  getRemoteFontProvider,
 } from './utils/fontLoader';
 export { decodeFontFace } from './wasm/fontDecoder';
 
@@ -245,3 +247,5 @@ export type {
 export type { ResolvedLine, ResolvedSegment } from './layout/pagination/types';
 
 export type { DocxParagraphText, DocxParagraphList } from './yrs/edits';
+
+export type { FontDefinition, FontLoading, FontOptions, FontPack, FontProvider, FontSource } from '@betteroffice/fonts/options';

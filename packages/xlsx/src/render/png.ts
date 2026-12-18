@@ -1,10 +1,14 @@
 import { PngExportError } from '../../../../shared/office-session/pngExportError';
 import { fontUnavailable, installPngFaces, pngFontKey, pngFontSet, type PngFontFace, type PngRunFont } from '../../../../shared/office-session/pngFonts';
 import { textScripts } from '../../../../shared/office-session/textScripts';
+import { untilAborted } from './untilAborted';
+import { textWithNumberFormatParts } from '../../../../shared/office-session/xlsxTextRuns';
 import type { DisplayList, TextCmd } from '../display-list/types';
 import { MAX_PNG_PIXELS, MAX_PNG_SIDE } from '../wasm/pngResolve';
 import { paintDisplayList } from './canvas2d';
 import { fontString } from './fontString';
+import { createSheetPictures } from './pictures';
+import { runPieces, type PaintedTextRun } from './textRuns';
 
 export interface DisplayListToPngOptions {
   /** Device pixels per display-list pixel. */
@@ -29,7 +33,9 @@ export function canvasPngAvailable(): boolean {
 }
 
 /** Paints a sheet display list with the editor's painter on a white canvas and encodes it. */
-export async function displayListToPng(list: DisplayList, options: DisplayListToPngOptions): Promise<Uint8Array> {
+export async function displayListToPng(
+  list: DisplayList, options: DisplayListToPngOptions, mediaBytes?: (assetId: string) => Uint8Array,
+): Promise<Uint8Array> {
   const { width, height, dpr } = options;
   if (width > MAX_PNG_SIDE || height > MAX_PNG_SIDE || width * height > MAX_PNG_PIXELS) {
     throw new PngExportError('canvas-too-large', `A ${width}x${height}px PNG is over the ${MAX_PNG_SIDE}px side or ${MAX_PNG_PIXELS} pixel limit; lower the scale or set maxWidth and maxHeight.`);
@@ -39,13 +45,20 @@ export async function displayListToPng(list: DisplayList, options: DisplayListTo
     prefix: 'bo-xlsx-png', fonts: sheetFonts(list), faces: options.fonts ?? [], choose: sheetFace, fallbacks: options.fallbacks, subject: 'sheet',
     canvasFont: (font, family) => fontString({ op: 'text', x: 0, y: 0, text: '', color: '#000000', fontSize: 12, fontFamily: family, bold: font.bold, italic: font.italic }),
   });
+  const pictures = mediaBytes && createSheetPictures(mediaBytes);
   try {
     await loadChartFonts(list);
     options.signal?.throwIfAborted();
     const canvas = createCanvas(width, height);
     const ctx = canvas.getContext('2d') as CanvasRenderingContext2D | null;
     if (!ctx) throw canvasUnavailable('PNG export needs a 2d canvas context.');
-    paintDisplayList(ctx, withFaces(list, faces.families), dpr);
+    const assetIds: string[] = [];
+    if (pictures) {
+      for (const cmd of list.commands) if (cmd.op === 'image') assetIds.push(cmd.assetId);
+    }
+    const resolveImage = pictures && assetIds.length ? await untilAborted(pictures.loadAll(assetIds), options.signal) : undefined;
+    options.signal?.throwIfAborted();
+    paintDisplayList(ctx, withFaces(list, faces.families), dpr, undefined, { resolveImage });
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = 'destination-over';
@@ -54,7 +67,10 @@ export async function displayListToPng(list: DisplayList, options: DisplayListTo
     ctx.restore();
     options.signal?.throwIfAborted();
     return new Uint8Array(await (await encode(canvas)).arrayBuffer());
-  } finally { faces.release(); }
+  } finally {
+    pictures?.dispose();
+    faces.release();
+  }
 }
 
 /** The error for a runtime without a canvas. */
@@ -96,6 +112,11 @@ function runFont(cmd: TextCmd): PngRunFont | undefined {
   return family === undefined ? undefined : { family, bold: cmd.bold === true, italic: cmd.italic === true };
 }
 
+/** The command's own text and font, then each of its run pieces with theirs. */
+function textFonts(cmd: TextCmd): { text: string; font: PngRunFont | undefined }[] {
+  return [{ text: textWithNumberFormatParts(cmd), font: runFont(cmd) }, ...(runPieces(cmd) ?? []).map((piece) => ({ text: piece.text, font: runFont(piece.cmd) }))];
+}
+
 /** A font the sheet's text asks for, with the script buckets of one text in it. */
 export interface SheetFontRequest {
   font: PngRunFont;
@@ -109,11 +130,13 @@ export interface SheetFontRequest {
 export function sheetFontRequests(list: DisplayList): SheetFontRequest[] {
   const requests = new Map<string, SheetFontRequest>();
   for (const cmd of list.commands) {
-    const font = cmd.op === 'text' ? runFont(cmd) : undefined;
-    if (!font || cmd.op !== 'text') continue;
-    const scripts = textScripts(cmd.text);
-    const key = JSON.stringify([pngFontKey(font), scripts]);
-    if (!requests.has(key)) requests.set(key, { font, scripts });
+    if (cmd.op !== 'text') continue;
+    for (const { text, font } of textFonts(cmd)) {
+      if (!font) continue;
+      const scripts = textScripts(text);
+      const key = JSON.stringify([pngFontKey(font), scripts]);
+      if (!requests.has(key)) requests.set(key, { font, scripts });
+    }
   }
   return [...requests.values()];
 }
@@ -122,8 +145,8 @@ export function sheetFontRequests(list: DisplayList): SheetFontRequest[] {
 export function sheetFonts(list: DisplayList): PngRunFont[] {
   const fonts = new Map<string, PngRunFont>();
   for (const cmd of list.commands) {
-    const font = cmd.op === 'text' ? runFont(cmd) : undefined;
-    if (font) fonts.set(JSON.stringify(font), font);
+    if (cmd.op !== 'text') continue;
+    for (const { font } of textFonts(cmd)) if (font) fonts.set(JSON.stringify(font), font);
   }
   return [...fonts.values()];
 }
@@ -147,15 +170,34 @@ function withFaces(list: DisplayList, families: (font: PngRunFont) => string[]):
   const commands = list.commands.map((cmd) => {
     const font = cmd.op === 'text' ? runFont(cmd) : undefined;
     const aliases = font ? families(font) : [];
-    if (!aliases.length || cmd.op !== 'text') return cmd;
+    const runs = cmd.op === 'text' ? runsWithFaces(cmd, families, aliases.length > 0) : undefined;
+    if ((!aliases.length && !runs) || cmd.op !== 'text') return cmd;
     changed = true;
+    if (!aliases.length) return { ...cmd, runs };
     const head = aliases.map((alias) => `"${alias}"`).join(', ');
     return {
       ...cmd, fontFamily: cmd.chart ? `"${aliases[0]}", ${cmd.fontFamily}` : aliases[0],
       cssFontFamily: `${head}, ${cmd.chart ? cmd.fontFamily : 'sans-serif'}`,
+      ...(runs ? { runs } : {}),
     };
   });
   return changed ? { ...list, commands } : list;
+}
+
+/**
+ * The command's runs with the faces their own fonts paint with, or `undefined` when it paints no runs. A run whose
+ * font has no supplied face names its family, so it does not take the face supplied for the command's font.
+ */
+function runsWithFaces(cmd: TextCmd, families: (font: PngRunFont) => string[], commandFaced: boolean): PaintedTextRun[] | undefined {
+  const family = primaryFamily(cmd);
+  if (!cmd.runs || !runPieces(cmd)) return undefined;
+  return cmd.runs.map((run) => {
+    const own = run.fontFamily ?? family;
+    if (own === undefined) return run;
+    const aliases = families({ family: own, bold: run.bold ?? cmd.bold === true, italic: run.italic ?? cmd.italic === true });
+    if (aliases.length) return { ...run, fontFamily: aliases[0], cssFontFamily: `${aliases.map((alias) => `"${alias}"`).join(', ')}, sans-serif` };
+    return commandFaced ? { ...run, fontFamily: own } : run;
+  });
 }
 
 /** Text with no family of its own to supply a face for (generic chart lists, unnamed fonts); wait for it as the editor would. */

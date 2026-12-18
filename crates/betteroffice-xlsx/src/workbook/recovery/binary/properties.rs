@@ -5,7 +5,7 @@ use xlsx_model::{
     Alignment, AnchorCell, AnchorEditAs, AnchorExtent, AnchorPos, AutoFilter, Border, BorderEdge,
     BorderStyle, ChartRef, ChartRefKind, ColStyle, Color, ConditionalFormatRule,
     ConditionalFormatting, DefinedName, DifferentialFormat, Fill, Font, HAlign, PatternType,
-    Protection, RunUnderline, Table, VAlign,
+    Protection, RunUnderline, Table, TableStyleElement, TableStyleElementType, VAlign,
 };
 
 use super::*;
@@ -310,15 +310,18 @@ fn number_mutation() -> S<NumberFormatMutation> {
 }
 
 fn style_patch() -> S<StylePatch> {
-    record!(StylePatch {
-        bold: opt(any::<bool>()),
-        italic: opt(any::<bool>()),
-        strikethrough: opt(any::<bool>()),
-        font_family: opt(text()),
-        font_size: opt(finite()),
-        text_color: opt(text()),
-        fill_color: opt(text()),
-        border: opt(record!(BorderPatch {
+    (
+        (
+            opt(any::<bool>()),
+            opt(any::<bool>()),
+            opt(any::<bool>()),
+            opt(any::<bool>()),
+        ),
+        opt(text()),
+        opt(finite()),
+        opt(text()),
+        opt(text()),
+        opt(record!(BorderPatch {
             preset: opt(select(vec![
                 BorderPreset::All,
                 BorderPreset::Inner,
@@ -339,25 +342,26 @@ fn style_patch() -> S<StylePatch> {
             ])),
             color: opt(text()),
         })),
-        horizontal_alignment: opt(select(vec![
+        opt(select(vec![
             HorizontalAlignment::Left,
             HorizontalAlignment::Center,
-            HorizontalAlignment::Right
+            HorizontalAlignment::Right,
         ])),
-        vertical_alignment: opt(select(vec![
+        opt(select(vec![
             VerticalAlignment::Top,
             VerticalAlignment::Middle,
-            VerticalAlignment::Bottom
+            VerticalAlignment::Bottom,
         ])),
-        text_wrapping: opt(select(vec![
+        opt(select(vec![
             TextWrapping::Overflow,
             TextWrapping::Wrap,
-            TextWrapping::Clip
+            TextWrapping::Clip,
         ])),
-        clear: prop::collection::vec(
+        prop::collection::vec(
             select(vec![
                 StyleProperty::Bold,
                 StyleProperty::Italic,
+                StyleProperty::Underline,
                 StyleProperty::Strikethrough,
                 StyleProperty::FontFamily,
                 StyleProperty::FontSize,
@@ -366,11 +370,40 @@ fn style_patch() -> S<StylePatch> {
                 StyleProperty::Borders,
                 StyleProperty::HorizontalAlignment,
                 StyleProperty::VerticalAlignment,
-                StyleProperty::TextWrapping
+                StyleProperty::TextWrapping,
             ]),
-            0..12
+            0..12,
         ),
-    })
+    )
+        .prop_map(
+            |(
+                (bold, italic, underline, strikethrough),
+                font_family,
+                font_size,
+                text_color,
+                fill_color,
+                border,
+                horizontal_alignment,
+                vertical_alignment,
+                text_wrapping,
+                clear,
+            )| StylePatch {
+                bold,
+                italic,
+                underline,
+                strikethrough,
+                font_family,
+                font_size,
+                text_color,
+                fill_color,
+                border,
+                horizontal_alignment,
+                vertical_alignment,
+                text_wrapping,
+                clear,
+            },
+        )
+        .boxed()
 }
 
 fn anchor_cell() -> S<AnchorCell> {
@@ -473,14 +506,27 @@ fn defined_name() -> S<DefinedName> {
     })
 }
 
-fn table() -> S<Table> {
+fn table(style: std::ops::Range<usize>) -> S<Table> {
     record!(Table {
         name: text(),
         sheet: sheet(),
         range: range(),
         header_rows: any::<u32>(),
         totals_rows: any::<u32>(),
-        columns: prop::collection::vec(text(), 0..3)
+        columns: prop::collection::vec(text(), 0..3),
+        style: prop::collection::vec(
+            record!(TableStyleElement {
+                kind: select(vec![
+                    TableStyleElementType::WholeTable,
+                    TableStyleElementType::SecondRowStripe,
+                    TableStyleElementType::HeaderRow,
+                    TableStyleElementType::LastTotalCell,
+                ]),
+                size: any::<u32>(),
+                format: differential()
+            }),
+            style
+        )
     })
 }
 
@@ -676,14 +722,41 @@ fn op(tag: u8) -> S<Op> {
             formulas: prop::collection::vec((sheet(), at(), cell()), 0..4)
         }),
         37 => operation!(SetTables {
-            tables: prop::collection::vec(table(), 0..3)
+            tables: prop::collection::vec(table(0..1), 0..3)
+        }),
+        38 => operation!(MoveCols {
+            sheet: sheet(),
+            col: any::<u32>(),
+            count: any::<u32>(),
+            before: any::<u32>()
+        }),
+        39 => operation!(MoveRows {
+            sheet: sheet(),
+            row: any::<u32>(),
+            count: any::<u32>(),
+            before: any::<u32>()
+        }),
+        40 => operation!(SetColsVisibility {
+            sheet: sheet(),
+            col: any::<u32>(),
+            count: any::<u32>(),
+            hidden: any::<bool>()
+        }),
+        41 => operation!(SetRowsVisibility {
+            sheet: sheet(),
+            row: any::<u32>(),
+            count: any::<u32>(),
+            hidden: any::<bool>()
+        }),
+        44 => operation!(SetTables {
+            tables: prop::collection::vec(table(1..3), 1..3)
         }),
         _ => unreachable!(),
     }
 }
 
 fn all_ops() -> S<Vec<Op>> {
-    (0..38).fold(Just(Vec::new()).boxed(), |ops, tag| {
+    (0..42).fold(Just(Vec::new()).boxed(), |ops, tag| {
         (ops, op(tag))
             .prop_map(|(mut ops, op)| {
                 ops.push(op);
@@ -694,7 +767,7 @@ fn all_ops() -> S<Vec<Op>> {
 }
 
 fn any_op() -> S<Op> {
-    (0u8..38).prop_flat_map(op).boxed()
+    prop_oneof![40 => (0u8..40).prop_flat_map(op), 1 => op(44)].boxed()
 }
 
 fn history() -> S<Vec<Vec<Op>>> {
@@ -720,6 +793,7 @@ fn preserved_history(count: usize) -> Vec<RecoveryPreservedHistory> {
             },
             proposals_before: None,
             proposals_after: None,
+            active_sheet: None,
         })
         .collect()
 }
@@ -733,6 +807,10 @@ proptest! {
             let bytes = encoded(&op);
             prop_assert_eq!(bytes[0], tag as u8);
             let mut reader = Reader::new(&bytes);
+            if cfg!(not(feature = "unstable-track-visibility")) && matches!(tag, 40 | 41) {
+                prop_assert!(Op::read(&mut reader).is_err());
+                continue;
+            }
             prop_assert_eq!(Op::read(&mut reader).unwrap(), op);
             prop_assert!(reader.finish().is_ok());
         }

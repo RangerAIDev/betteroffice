@@ -49,10 +49,14 @@ export interface WorkerEditorProbe {
   generation(index?: number): number;
   readyCount(): number;
   saves: number[][];
+  saveStates: string[];
+  restoreOnSave(): void;
   setReadOnly(value: boolean, toolbar?: boolean): void;
   readOnlyEditRefusal(): string;
   savedInputs(): Promise<string[]>;
   releaseHydration(): void;
+  openHeld(): boolean;
+  releaseOpen(): void;
   holdCellInputs(): void;
   heldCellInputs(): number;
   releaseCellInputs(): void;

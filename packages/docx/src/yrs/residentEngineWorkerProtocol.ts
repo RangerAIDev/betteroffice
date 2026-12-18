@@ -5,11 +5,12 @@ import type { ResidentPartGeometry, ResidentPartMetadata } from './residentParts
 import type { ResidentControlSnapshot } from './residentControls';
 import type { ResidentPropertyTarget, ResidentPropertySnapshot } from './residentProperties';
 import type { ResidentSectionSnapshot } from './residentSections';
-import type { YrsStoryRange } from './index';
+import type { YrsRevisionInfo, YrsStoryRange, YrsTableRange } from './index';
 import type { DocxReviewSnapshot, DocxReviewTarget, DocxReviewTargetRanges } from './residentReview';
 import type { ResidentCommentInsertionRange } from './residentCommentProjection';
 import type { DocxToolbarMetadata } from './residentToolbarMetadata';
 import type { LayoutMetaV1 } from './layoutMeta';
+import type { DocxSavedDocument } from './saveYrsDocx';
 import type { Checkpoint } from '../../../../shared/office-session/commands/types';
 import type { ReplyError } from '../../../../shared/office-session/protocol';
 import type { SessionFailureCode } from '../../../../shared/office-session/types';
@@ -75,6 +76,7 @@ import type {
   DocxReadParagraphsResult,
   DocxReadStoriesRequest,
   DocxReadStoriesResult,
+  DocxTextRange,
 } from './edits';
 import type { DocxListStoriesResult } from './stories';
 import type {
@@ -114,6 +116,13 @@ export interface ResidentProposalResponse {
   fontRequirements?: { layoutInput: string; requirementsJson: string };
 }
 
+type WorkerDocumentProjection = {
+  comments: Comment[];
+  /** `host` when `comments` is the host's list and wins over the worker's own comments. @internal */
+  commentsSource?: 'host';
+  host?: Document;
+};
+
 /** @internal */
 export type DocxDocumentRead =
   | { kind: 'collabStateVector' }
@@ -125,7 +134,7 @@ export type DocxDocumentRead =
   | { kind: 'partSnapshot' }
   | { kind: 'fontOutlinesInstalled' }
   | { kind: 'properties'; target: ResidentPropertyTarget }
-  | { kind: 'sectionProperties' }
+  | { kind: 'sectionProperties'; paragraphs?: { story: string; paraId: string }[] }
   | { kind: 'exportStructuredWithPages'; options: DocxPageExportOptions; currentRequest: string; workerFonts?: boolean }
   | { kind: 'listContentControls'; options: DocxContentControlsOptions }
   | { kind: 'findContentControls'; query: DocxContentControlQuery; options: DocxContentControlsOptions }
@@ -136,9 +145,18 @@ export type DocxDocumentRead =
   | { kind: 'toolbarMetadata' }
   | { kind: 'paragraphIdentities' }
   | { kind: 'resolveParagraphAnchors'; anchors: DocxParagraphAnchor[] }
+  | ({ kind: 'document' } & Partial<WorkerDocumentProjection>)
   | { kind: 'readParagraphs'; request: DocxReadParagraphsRequest }
+  | { kind: 'readRevisions' }
+  | { kind: 'readReview' }
+  | { kind: 'commentLiveness'; includeComments?: boolean }
   | { kind: 'rawSelectionInfo'; selection: DocxCommandSelection }
-  | { kind: 'clipboardSlice'; selection: DocxCommandSelection }
+  | {
+      kind: 'clipboardSlice';
+      selection: DocxCommandSelection;
+      /** The cell selection to copy in place of `selection`, null for none; omitted, the live one applies. */
+      cells?: YrsTableRange | null;
+    }
   | { kind: 'listStories' }
   | { kind: 'readStories'; request: DocxReadStoriesRequest }
   | { kind: 'findText'; request: DocxFindTextRequest }
@@ -150,6 +168,7 @@ export type DocxDocumentRead =
   | { kind: 'bookmarkTarget'; story: string; name: string }
   | { kind: 'anchorTargets'; targets: Exclude<AnchorGeometryTarget, { kind: 'proposal' }>[] }
   | { kind: 'reviewTarget'; target: DocxReviewTarget }
+  | { kind: 'textRangeTarget'; range: DocxTextRange }
   | { kind: 'pointPosition'; hit: PointPosition; expectVersion: string; nativePoint?: DocxSelectionPointIntent }
   | {
       kind: 'selectionUnit';
@@ -192,7 +211,22 @@ export interface DocxDocumentReadValues {
   toolbarMetadata: DocxToolbarMetadata;
   paragraphIdentities: DocxParagraphIdentitySnapshot;
   resolveParagraphAnchors: { results: DocxParagraphAnchorResult[] };
+  document: Document;
   readParagraphs: DocxReadParagraphsResult;
+  readRevisions: YrsRevisionInfo[];
+  readReview: {
+    revisions: YrsRevisionInfo[];
+    comments: {
+      id: number;
+      parentId: number | null;
+      author: string;
+      date: string | null;
+      text: string;
+      done: boolean;
+      anchors: YrsStoryRange[];
+    }[];
+  };
+  commentLiveness: { live: number[]; comments?: Comment[] };
   rawSelectionInfo: YrsSelectionText;
   clipboardSlice: DocxClipboardSlice;
   listStories: DocxListStoriesResult;
@@ -203,6 +237,7 @@ export interface DocxDocumentReadValues {
   bookmarkTarget: { loc: YrsLoc; position: number } | null;
   anchorTargets: ProposalGeometryTarget[];
   reviewTarget: DocxReviewTargetRanges | null;
+  textRangeTarget: { start: YrsLoc; end: YrsLoc } | null;
   searchText: ResidentSearchResult;
   findParagraphs: DocxParagraphMatch[];
   stickyAnchors: Array<YrsStickyPosition | null>;
@@ -289,17 +324,13 @@ export type DocxEngineWorkerRequest =
   | { id: number; type: 'fontRequirements'; layoutInput: string }
   | { id: number; type: 'layoutJson'; layoutRevision: number }
   | { id: number; type: 'encodeState'; peerMetadata?: true }
-  | {
+  | ({
       id: number;
       type: 'save';
-      comments: Comment[];
-      /** `host` when `comments` is the host's list and wins over the worker's own comments. @internal */
-      commentsSource?: 'host';
-      host?: Document;
       stateVector?: Uint8Array;
       /** The editor peer's marked stories. @internal */
       stories?: readonly string[];
-    }
+    } & WorkerDocumentProjection)
   | { id: number; type: 'syncUpdate'; update: Uint8Array; stateVector: Uint8Array }
   | { id: number; type: 'revisionCount' }
   | { id: number; type: 'proposal'; operation: ResidentProposalOperation }
@@ -481,6 +512,7 @@ export type DocxEngineWorkerResponse = (
       peerMetadataReason?: string;
       /** @internal */
       saved?: ArrayBuffer;
+      saveReport?: Pick<DocxSavedDocument, 'keptUnchanged' | 'structureDropped'>;
       revisionCount?: number;
       /** @internal */
       proposals?: DocxProposalRegistryState;

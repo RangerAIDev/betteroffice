@@ -2,12 +2,15 @@
   "pages": [
     "index",
     "packages",
+    "fonts",
     "javascript",
     "migrating-to-0-5",
     "rust",
     "python",
     "agents",
+    "cli",
     "collaboration",
+    "collaboration-hosting",
     "wopi",
     "vsdx"
   ]

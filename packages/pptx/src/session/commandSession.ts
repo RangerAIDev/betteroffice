@@ -1,4 +1,5 @@
 import { getFontCdnConfiguration } from '../../../../shared/office-session/fontCdn';
+import { shouldSlicePresentationFonts } from '../../../../shared/office-session/render/pptxSlicedFonts';
 import { attachPptxWorkerRender, pptxWorkerRenderClients } from '../../../../shared/office-session/render/pptxWorkerRender';
 import { presentationCollaborationPipes } from './commandCollaboration';
 import { createWorkerTransport, type SessionTransport } from '../../../../shared/office-session/transport';
@@ -8,12 +9,13 @@ import { SessionFailure } from '../../../../shared/office-session/types';
 import { isWorkerEngineTrap } from '../../../../shared/office-session/trap';
 import { requestWasmCompile, supplyWasmFetch } from '../../../../shared/office-session/client';
 import { sessionWasmAssetUrl, shipsWasmAsset } from '../wasm/asset';
-import { takePresentationFontWorker } from './fontWorker';
+import { fontMode, takePreparedPresentationFontWorker } from './preparedFontWorkers';
 import type { OpenPresentationSessionOptions } from './client';
 import { createSharedPresentationCommandClient } from './commandClient';
 import { presentationSharedInputs } from './commandSharedInput';
 import { CommandOutcomeUnknown, PptxResourceLimitError } from './commandProtocol';
-import type { DefaultFontInstallation } from '../../../../shared/pptxDefaultFonts';
+import type { DefaultFontInstallation, FontFaceLoading, FontPolicyOption } from '../../../../shared/pptxDefaultFonts';
+import type { MissingFontPackReporting } from '../../../../shared/pptxMissingFontPack';
 import type {
   PresentationCommandClient, PresentationCommandFailure, PresentationCommandOpenResult,
 } from './commandProtocol';
@@ -55,28 +57,38 @@ export class PptxWorkerUnsupportedError extends Error {
   }
 }
 
+/** The engine URL against this page: Turbopack asset hrefs are bare paths. @internal */
+export function engineFetchUrl(href: string): URL {
+  return new URL(href, globalThis.location?.href);
+}
+
 /** @internal */
 export function createPptxWorkerSession(
   bytes: Uint8Array | ArrayBuffer, options: PptxWorkerSessionOptions = {},
 ): PptxWorkerSession {
   if (options.signal?.aborted) throw new PptxWorkerEditorDisposedError();
+  const { fontPolicy, appFontFaces } = options as PptxWorkerSessionOptions & FontPolicyOption;
+  const slicedFonts = !fontPolicy && shouldSlicePresentationFonts(options.slicedFonts);
   const cacheUrl = shipsWasmAsset && !options.worker && options.wasm === undefined ? sessionWasmAssetUrl().href : undefined;
   const wasm = options.wasm ?? (cacheUrl ? wasmModules.get(cacheUrl) : undefined);
-  const preparedWorker = options.worker ? undefined : takePresentationFontWorker(bytes);
+  const preparedWorker = options.worker ? undefined
+    : takePreparedPresentationFontWorker(bytes, fontMode(fontPolicy ? false : options.defaultFonts, slicedFonts));
   const transport = createWorkerTransport(options.worker ? options.worker() :
     preparedWorker ?? createSessionWorker());
   let stopEngineFetch = () => {};
   if (cacheUrl && !wasm && preparedWorker) requestWasmCompile(transport);
-  else if (cacheUrl && !wasm) stopEngineFetch = supplyWasmFetch(transport, new URL(cacheUrl));
-  const fontCdn = getFontCdnConfiguration();
+  else if (cacheUrl && !wasm) stopEngineFetch = supplyWasmFetch(transport, engineFetchUrl(cacheUrl));
+  const fontCdn = fontPolicy?.kind === 'host' ? undefined : getFontCdnConfiguration();
   const input = {
     ...(fontCdn ? { fontCdn } : {}),
+    ...(fontPolicy ? { fontPolicy } : {}),
+    ...(appFontFaces ? { appFontFaces } : {}),
     session: crypto.randomUUID(), incarnation: crypto.randomUUID(),
     clientId: options.collaboration?.clientId ?? options.clientId, collaboration: options.collaboration != null,
     fonts: options.fonts, fallbackFonts: options.fallbackFonts,
     initialUpdate: options.collaboration?.initialUpdate ?? options.initialUpdate, wasm,
     observeChanges: options.observeChanges, readOnly: options.readOnly, activeSlideIndex: options.activeSlideIndex,
-    defaultFonts: options.defaultFonts, ...(options.slicedFonts ? { slicedFonts: true } : {}),
+    defaultFonts: options.defaultFonts, ...(slicedFonts ? { slicedFonts } : {}),
   };
   const listeners = new Set<(error: PresentationCommandFailure) => void>();
   const connectionErrors = new Set<(error: unknown) => void>();
@@ -162,7 +174,10 @@ export function createPptxWorkerSession(
       transport.close();
     },
   };
-  Object.assign(input, { pptxDefaultFontInstaller: (options as PptxWorkerSessionOptions & DefaultFontInstallation).pptxDefaultFontInstaller });
+  const { pptxDefaultFontInstaller, pptxFontFaceLoader, pptxMissingFontPack } =
+    options as PptxWorkerSessionOptions & DefaultFontInstallation & FontFaceLoading & MissingFontPackReporting;
+  Object.assign(input, { pptxDefaultFontInstaller, ...(pptxFontFaceLoader ? { pptxFontFaceLoader } : {}),
+    ...(pptxMissingFontPack ? { pptxMissingFontPack } : {}) });
   const render = options.worker ? undefined : attachPptxWorkerRender(monitored);
   const opening = createSharedPresentationCommandClient(bytes, input, monitored).then((opened) => {
     client = opened;
@@ -174,13 +189,14 @@ export function createPptxWorkerSession(
       dispatch: (intent, basis) => perform(() => opened.dispatch(intent, basis)),
       flush: (seq) => perform(() => opened.flush(seq)),
       read: (request) => perform(() => opened.read(request)),
-      save: () => perform(() => opened.save()),
+      save: (options) => perform(() => opened.save(options)),
       renderPng: (target, options) => perform(() => opened.renderPng!(target, options)),
       access: (method, ...args) => perform(() => opened.access!(method, ...args)),
       takeRecoveryUpdate: () => opened.takeRecoveryUpdate?.(),
       pendingIntents: () => opened.pendingIntents?.() ?? [],
       checkpoint: (options) => perform(() => opened.checkpoint!(options)),
       preparePicture: (bytes) => perform(() => opened.preparePicture!(bytes)),
+      previewShapeRect: (frame, target, rect) => perform(() => opened.previewShapeRect(frame, target, rect)),
       thumbnail: (slideId, knownRevision) => perform(() => opened.thumbnail(slideId, knownRevision)),
       subscribe: (listener) => opened.subscribe(listener),
       subscribeFrame: (listener) => opened.subscribeFrame(listener),
@@ -196,10 +212,11 @@ export function createPptxWorkerSession(
     if (pipe) presentationCollaborationPipes.set(facade, pipe);
     const sharedInput = presentationSharedInputs.get(opened);
     if (sharedInput) presentationSharedInputs.set(facade, {
+      cancel: (ticket) => sharedInput.cancel?.(ticket) ?? false,
       subscribeSent: (listener) => sharedInput.subscribeSent(listener),
-      submit(intent, basis, after) {
+      submit(intent, basis, after, waitForAfter) {
         current();
-        const submission = sharedInput.submit(intent, basis, after);
+        const submission = sharedInput.submit(intent, basis, after, waitForAfter);
         return { ticket: submission.ticket, operation: perform(() => submission.operation) };
       },
     });

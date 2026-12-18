@@ -1,8 +1,9 @@
 import { expect, mock, spyOn, test } from 'bun:test';
-import { createPeerlessShellController, LEGACY_SYNC_API_PROP } from './shellController';
+import { createPeerlessShellController, DocxEditorNotReadyError, LEGACY_SYNC_API_PROP, WorkerReadSupersededError } from './shellController';
 import { createPeerlessViewStore, type PeerlessViewSnapshot } from './viewStore';
 import type { PeerlessEditSessionBinding } from '../hooks/usePeerlessEditSession';
 import { PLAIN_CONTEXT } from '../../../commands/testing';
+import type { DocxCommandResult } from '../../../commands/types';
 import { admitIntent, createInputAdmission } from './inputAdmission';
 import type { DocxWorkerEditSession } from '@betteroffice/docx/worker';
 import type { PeerlessEchoIntent, PeerlessEchoPainter } from './echoPainter';
@@ -41,6 +42,18 @@ function shellFixture() {
   base.controller.attach(binding);
   return { ...base, binding, present(next: PeerlessViewSnapshot) { view = next; for (const listener of listeners) listener(); } };
 }
+
+test('disposing a ready shell does not publish an empty document', () => {
+  const { controller, binding, viewStore } = fixture();
+  controller.attach(binding);
+  const view = controller.getSnapshot().view;
+  const published = mock(() => controller.getShellSnapshot().status);
+  controller.subscribeShell(published);
+  controller.dispose();
+  expect(published.mock.results.map(result => result.value)).toEqual(['ready']);
+  expect(controller.getSnapshot().view).toBe(view);
+  viewStore.dispose();
+});
 
 test('scoped plain-text paste starts reading before worker input admission', async () => {
   const { controller, binding } = fixture();
@@ -209,6 +222,8 @@ test('save includes navigation and typing deferred behind the first acknowledgem
   const { controller, binding, viewStore } = fixture();
   const order: string[] = [];
   const tickets: CommandTicket[] = [];
+  const onSave = mock(() => {});
+  const report = { keptUnchanged: { structure: 1, paragraphs: [] } };
   let release!: () => void;
   let text = '';
   const session = {
@@ -233,8 +248,12 @@ test('save includes navigation and typing deferred behind the first acknowledgem
   binding.session = session as DocxWorkerEditSession<PeerlessEchoIntent>;
   binding.admission = createInputAdmission({ session: binding.session, viewStore,
     echoPainter: { disable() {}, preview: () => undefined } as unknown as PeerlessEchoPainter });
-  controller.update({ read: async () => ({} as never), focus() {}, zoom: 1,
-    save: async () => { order.push('save'); return new TextEncoder().encode(text).buffer; } });
+  controller.update({ read: async () => ({} as never), focus() {}, zoom: 1, onSave,
+    save: async onSaveReport => {
+      order.push('save');
+      onSaveReport(report);
+      return new TextEncoder().encode(text).buffer;
+    } });
   controller.attach(binding);
   admitIntent(binding.admission, { kind: 'insertText', payload: { text: 'x' } });
   admitIntent(binding.admission, normalizeInputEvent({ eventId: 1, inputTime: 0,
@@ -245,7 +264,12 @@ test('save includes navigation and typing deferred behind the first acknowledgem
   const saved = controller.ref.save();
   await Promise.resolve();
   release();
-  expect(new TextDecoder().decode((await saved)!)).toBe('xy');
+  const buffer = await saved;
+  expect(new TextDecoder().decode(buffer!)).toBe('xy');
+  expect(onSave).toHaveBeenCalledWith(buffer, {
+    keptUnchanged: report.keptUnchanged,
+    structureDropped: undefined,
+  });
   expect(order).toEqual(['insertText', 'navigate', 'insertText', 'save']);
   binding.admission.dispose();
 });
@@ -340,6 +364,121 @@ test('worker highlightColor formats and clears through formatRange', async () =>
   }
 });
 
+function announceLikeTheEditor(controller: ReturnType<typeof fixture>['controller']) {
+  let seen: unknown = null;
+  controller.subscribeShell(() => {
+    const token = controller.getShellSnapshot().readyFor;
+    if (token === seen) return;
+    seen = token;
+    if (token) setTimeout(() => controller.announceReady(token));
+  });
+}
+
+const laterTurn = () => new Promise(resolve => setTimeout(resolve, 0));
+
+function paintFirstPage(viewStore: ReturnType<typeof fixture>['viewStore'], frameEpoch: number) {
+  viewStore.installFrameGeometry({ identity: viewStore.getSnapshot().identity, coversThroughSeq: 0,
+    frameEpoch, layoutRevision: frameEpoch, pages: [{ page: { pageId: '1', pageIndex: 0 },
+      bounds: { x: 0, y: 0, width: 600, height: 800 }, transform: [1, 0, 0, 1, 0, 0] }], caret: null, selectionRects: [] });
+}
+
+test('onReady receives the ref once, on a later turn after the first page paints', async () => {
+  const { controller, binding, viewStore } = fixture(-1);
+  const order: string[] = [];
+  const onReady = mock((_api: unknown) => { order.push('ready'); });
+  controller.update({ read: async () => ({} as never), focus() {}, zoom: 1, onReady,
+    onFirstPagePainted: () => { order.push('painted'); } } as Parameters<typeof controller.update>[0]);
+  announceLikeTheEditor(controller);
+  controller.opening();
+  controller.attach(binding);
+  await laterTurn();
+  expect(order).toEqual([]);
+  paintFirstPage(viewStore, 2);
+  expect(order).toEqual(['painted']);
+  expect(controller.getSnapshot().readyFor).toBe(binding);
+  await laterTurn();
+  expect(order).toEqual(['painted', 'ready']);
+  expect(onReady.mock.calls[0]![0]).toBe(controller.ref);
+  paintFirstPage(viewStore, 3);
+  controller.announceReady(binding);
+  await laterTurn();
+  expect(onReady).toHaveBeenCalledTimes(1);
+});
+
+test('onReady skips the preview paint and fires on a later turn once the opened document paints, when its reads resolve', async () => {
+  const { controller, binding, viewStore, read } = fixture(-1);
+  const order: string[] = [];
+  let identities!: Promise<unknown>;
+  const onReady = mock((api: typeof controller.ref) => { order.push('ready'); identities = api.getParagraphIdentities(); });
+  controller.update({ read: read as never, focus() {}, zoom: 1, onReady,
+    onFirstPagePainted: () => { order.push('painted'); } } as Parameters<typeof controller.update>[0]);
+  announceLikeTheEditor(controller);
+  controller.opening();
+  const preview = { frame: Uint8Array.of(1), documentPreview: true } as never;
+  controller.preview(preview);
+  controller.previewPresented(preview);
+  controller.painted();
+  expect(order).toEqual(['painted']);
+  expect(controller.getSnapshot().readyFor).toBeNull();
+  await laterTurn();
+  expect(order).toEqual(['painted']);
+  controller.attach(binding);
+  await laterTurn();
+  expect(order).toEqual(['painted']);
+  paintFirstPage(viewStore, 2);
+  expect(order).toEqual(['painted']);
+  await laterTurn();
+  expect(order).toEqual(['painted', 'ready']);
+  expect(onReady.mock.calls[0]![0]).toBe(controller.ref);
+  expect(await identities.then(() => 'resolved', (error: Error) => error.name)).toBe('resolved');
+  paintFirstPage(viewStore, 3);
+  await laterTurn();
+  expect(onReady).toHaveBeenCalledTimes(1);
+});
+
+test('onReady is not called when onFirstPagePainted closes the editor', async () => {
+  const { controller, binding, viewStore, read } = fixture(-1);
+  const onReady = mock((_api: unknown) => {});
+  const painted = mock(() => { controller.dispose(); });
+  controller.update({ read: read as never, focus() {}, zoom: 1, onReady,
+    onFirstPagePainted: painted } as Parameters<typeof controller.update>[0]);
+  announceLikeTheEditor(controller);
+  controller.opening();
+  controller.attach(binding);
+  paintFirstPage(viewStore, 2);
+  expect(painted).toHaveBeenCalledTimes(1);
+  await laterTurn();
+  expect(onReady).not.toHaveBeenCalled();
+});
+
+test('a document replaced inside onFirstPagePainted gets no onReady, and its replacement gets one on a later turn once it paints', async () => {
+  const first = fixture(-1);
+  const second = fixture(-1);
+  const { controller } = first;
+  const order: unknown[] = [];
+  let replace = true;
+  controller.update({ read: first.read as never, focus() {}, zoom: 1, onReady: (api: unknown) => { order.push(api); },
+    onFirstPagePainted: () => { order.push('painted'); if (replace) { replace = false; controller.opening({}); } } } as Parameters<typeof controller.update>[0]);
+  announceLikeTheEditor(controller);
+  controller.opening({});
+  controller.attach(first.binding);
+  paintFirstPage(first.viewStore, 2);
+  expect(replace).toBe(false);
+  await laterTurn();
+  expect(order).toEqual(['painted']);
+  expect(controller.getSnapshot().status).toBe('opening');
+  controller.attach(second.binding);
+  await laterTurn();
+  expect(order).toEqual(['painted']);
+  paintFirstPage(second.viewStore, 2);
+  expect(order).toEqual(['painted', 'painted']);
+  await laterTurn();
+  expect(order).toEqual(['painted', 'painted', controller.ref]);
+  paintFirstPage(second.viewStore, 3);
+  await laterTurn();
+  expect(order).toHaveLength(3);
+});
+
 test('worker insertBreak stays a loud sync-API failure', () => {
   const { controller } = toolbarFixture();
   expect(() => controller.ref.insertBreak({ paraId: 'p1', type: 'page' })).toThrow(LEGACY_SYNC_API_PROP);
@@ -387,6 +526,165 @@ test('sync model APIs fail loudly and async reads flush worker input', async () 
   expect(await controller.ref.readParagraphs({} as never)).toEqual({ version: '0', paragraphs: [] } as never);
   expect(flush).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledTimes(1);
+});
+
+test.each(['readRevisions', 'readReview'] as const)('%s flushes input and groups the sites at the reply version', async (kind) => {
+  const { controller, binding, flush, read } = fixture();
+  const range = { story: 'body', start: { paraId: 'p', offset: 6 }, end: { paraId: 'p', offset: 10 } };
+  const sites = [
+    { revisionId: '123:4', kind: 'deletion', author: 'Ann', date: '2026-09-29T12:00:00Z', story: 'body', preview: 'beta', range },
+    { revisionId: '123:4', kind: 'insertion', author: 'Ann', date: '2026-09-29T12:00:00Z', story: 'body', preview: 'BETA', range },
+  ];
+  const comments = [{ id: 1, parentId: null, author: 'Bea', date: null, text: 'Check', done: false, anchors: [range] }];
+  read.mockImplementation((async () => ({ status: 'ok', version: 'read-version',
+    value: kind === 'readReview' ? { revisions: sites, comments } : sites })) as never);
+  controller.attach(binding);
+  expect(await controller.ref[kind]()).toEqual({ version: 'read-version', revisions: [{ id: '123:4', kind: 'deletion', author: 'Ann',
+    date: '2026-09-29T12:00:00Z', preview: 'beta BETA',
+    sites: [{ kind: 'deletion', range, preview: 'beta' }, { kind: 'insertion', range, preview: 'BETA' }] }],
+    ...(kind === 'readReview' ? { comments } : {}) });
+  expect(flush).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledWith({ kind });
+});
+
+test('readReview reports a controlled comment list with the ranges the document holds', async () => {
+  const { controller, binding, read } = fixture();
+  const range = { story: 'body', start: { paraId: 'p', offset: 0 }, end: { paraId: 'p', offset: 3 } };
+  read.mockImplementation((async () => ({ status: 'ok', version: '0', value: { revisions: [], comments: [
+    { id: 1, parentId: null, author: 'File', date: null, text: 'File', done: false, anchors: [range] },
+    { id: 2, parentId: null, author: 'File', date: null, text: 'Dropped', done: false, anchors: [range] },
+  ] } })) as never);
+  controller.update({ read: read as never, focus() {}, zoom: 1, hostComments: [
+    { id: 1, author: 'Host', content: [], done: true }, { id: 9, parentId: 1, author: 'Host', content: [] },
+  ] });
+  controller.attach(binding);
+  expect((await controller.ref.readReview()).comments).toEqual([
+    { id: 1, parentId: null, author: 'Host', date: null, text: '', done: true, anchors: [range] },
+    { id: 9, parentId: 1, author: 'Host', date: null, text: '', done: false, anchors: [range] },
+  ]);
+});
+
+test('readReview rejects before the worker is ready', async () => {
+  const { controller, binding, read } = fixture(-1);
+  controller.opening();
+  controller.attach(binding);
+  await expect(controller.ref.readReview()).rejects.toBeInstanceOf(DocxEditorNotReadyError);
+  expect(read).not.toHaveBeenCalled();
+});
+
+test('readReview rejects a reply from a replaced document', async () => {
+  const { controller, binding, read } = fixture();
+  const next = fixture();
+  const started = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<{ version: string; value: { revisions: []; comments: [] } }>();
+  read.mockImplementationOnce((() => { started.resolve(); return reply.promise; }) as never);
+  controller.attach(binding);
+  const pending = controller.ref.readReview();
+  await started.promise;
+  controller.opening('replacement');
+  controller.attach(next.binding);
+  reply.resolve({ version: 'old', value: { revisions: [], comments: [] } });
+  await expect(pending).rejects.toBeInstanceOf(WorkerReadSupersededError);
+});
+
+test.each([
+  ['reviewAccept', 'readRevisions'], ['reviewReject', 'readRevisions'],
+  ['reviewAccept', 'readReview'], ['reviewReject', 'readReview'],
+] as const)('onReady can execute %s by an id returned by %s', async (command, kind) => {
+  const { controller, binding, viewStore, read } = fixture(-1);
+  const range = { story: 'body', start: { paraId: 'p', offset: 0 }, end: { paraId: 'p', offset: 3 } };
+  const sites = [{ revisionId: '123:4', kind: 'insertion', author: 'Ann', date: null, preview: 'New', range }];
+  read.mockImplementation((async () => ({ status: 'ok', version: '0',
+    value: kind === 'readReview' ? { revisions: sites, comments: [] } : sites })) as never);
+  const submit = mock(() => ({ status: 'submitted', ticket: { ack: Promise.resolve({ status: 'applied' }) } }));
+  binding.commands = { submit } as never;
+  let decision: Promise<DocxCommandResult> | undefined;
+  controller.update({ read: read as never, focus() {}, zoom: 1, onReady(api) {
+    decision = api[kind]().then(({ revisions }) => api.commands.execute(command, { revisionId: revisions[0]!.id }));
+  } });
+  announceLikeTheEditor(controller);
+  controller.opening();
+  controller.attach(binding);
+  paintFirstPage(viewStore, 2);
+  await laterTurn();
+  expect(controller.trackedChanges()).toBeNull();
+  expect(await decision).toEqual({ ok: true, status: 'executed' });
+  expect(submit).toHaveBeenCalledWith(
+    { kind: command === 'reviewAccept' ? 'acceptRevision' : 'rejectRevision', payload: { revisionId: '123:4' } },
+    { fence: true }
+  );
+});
+
+test('a revision id read from a previous document is refused after replacement', async () => {
+  const { controller, binding, read } = fixture();
+  const next = fixture();
+  const range = { story: 'body', start: { paraId: 'p', offset: 0 }, end: { paraId: 'p', offset: 3 } };
+  const sites = [{ revisionId: '123:4', kind: 'insertion', author: 'Ann', date: null, preview: 'New', range }];
+  read.mockImplementationOnce((async () => ({ status: 'ok', version: '0', value: sites })) as never);
+  const submit = mock(() => ({ status: 'submitted', ticket: { ack: Promise.resolve({ status: 'applied' }) } }));
+  next.binding.commands = { submit } as never;
+  controller.opening('first');
+  controller.attach(binding);
+  const { revisions: [revision] } = await controller.ref.readRevisions();
+  const args = { revisionId: revision!.id };
+  expect(controller.ref.commands.getState('reviewAccept', args)).toMatchObject({ enabled: true });
+
+  controller.opening('second');
+  controller.attach(next.binding);
+  expect(await controller.ref.commands.execute('reviewAccept', args))
+    .toMatchObject({ ok: false, failure: { code: 'revision-not-found' } });
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test('scrollToChange matches a string revision id exactly and reports unknown ids', async () => {
+  const { controller, binding } = fixture();
+  const known = new Set(['123:4', '7']);
+  const scrollToReviewTarget = mock(async (target: { kind: string; revisionId?: string }) =>
+    target.kind === 'revision' && known.has(target.revisionId ?? ''));
+  controller.update({ read: async () => ({} as never), focus() {}, zoom: 1, scrollToReviewTarget: scrollToReviewTarget as never });
+  controller.attach(binding);
+  expect(await controller.ref.scrollToChange('123:4')).toBe(true);
+  expect(scrollToReviewTarget).toHaveBeenCalledWith({ kind: 'revision', revisionId: '123:4' });
+  expect(await controller.ref.scrollToChange('unknown')).toBe(false);
+  expect(await controller.ref.scrollToChange(7)).toBe(true);
+});
+
+test('document change listeners fire once per applied version, not per frame', () => {
+  const { controller, binding, viewStore } = fixture();
+  controller.attach(binding);
+  const listener = mock((_change: { version: string }) => {});
+  controller.ref.onDocumentChange(listener);
+  const identity = viewStore.getSnapshot().identity;
+  for (const version of [1, 2]) {
+    viewStore.acceptWorkerState(identity, { ...viewStore.getSnapshot(), epoch: 1, version, throughSeq: version, selection: null });
+    viewStore.installFrameGeometry({ identity, coversThroughSeq: version, frameEpoch: version, layoutRevision: version, pages: [], caret: null, selectionRects: [] });
+  }
+  expect(listener.mock.calls).toEqual([[{ version: '1' }], [{ version: '2' }]]);
+});
+
+test('a multi-edit applyEdits batch fires one document change', async () => {
+  const { controller, binding, viewStore } = fixture();
+  let submitted!: () => void;
+  let ackBatch!: (outcome: { seq: number }) => void;
+  const started = new Promise<void>(resolve => { submitted = resolve; });
+  const ack = new Promise<{ seq: number }>(resolve => { ackBatch = resolve; });
+  binding.commands = { submit: () => { submitted(); return { status: 'submitted', ticket: { seq: 1, ack } }; } } as never;
+  controller.attach(binding);
+  const listener = mock((_change: { version: string }) => {});
+  controller.ref.onDocumentChange(listener);
+  const steps = [
+    { op: 'insertText', target: { kind: 'search', text: 'a' }, at: 'end', text: 'x' },
+    { op: 'insertText', target: { kind: 'search', text: 'b' }, at: 'end', text: 'y' },
+  ];
+  const pending = controller.ref.applyEdits({ expectVersion: '0', steps } as never);
+  await started;
+  const identity = viewStore.getSnapshot().identity;
+  viewStore.acceptWorkerState(identity, { ...viewStore.getSnapshot(), epoch: 1, version: 1, throughSeq: 1, selection: null,
+    editState: { ...viewStore.getSnapshot().editState!, batch: { seq: 1, result: { ok: true } as never } } });
+  ackBatch({ seq: 1 });
+  expect(await pending).toMatchObject({ ok: true });
+  expect(listener.mock.calls).toEqual([[{ version: '1' }]]);
 });
 
 test('replacement during a worker read rejects instead of returning the prior document', async () => {
@@ -816,6 +1114,66 @@ test('queries pin the native version and refuse commands after replacement', asy
   expect(await controller.applyQuery(query, { kind: 'setWatermark', payload: { watermark: null, expectVersion: query.version } }))
     .toMatchObject({ ok: false, failure: { code: 'document-replaced' } });
   expect(submit).toHaveBeenCalledTimes(1);
+});
+
+function versionedFixture() {
+  const base = fixture();
+  let native = 'native-0';
+  base.read.mockImplementation(async () => ({ status: 'ok', version: native, value: { version: native, paragraphs: [] } }));
+  const readAt = mock(async (_request: { kind: string }, version: string): Promise<{ status: 'ok'; version: string; value: unknown } | { status: 'superseded' }> =>
+    version === native ? { status: 'ok', version, value: { styles: [], fontFamilies: [] } } : { status: 'superseded' });
+  base.controller.update({ read: base.read as never, readAt: readAt as never, focus() {}, zoom: 1 });
+  base.controller.attach(base.binding);
+  const edit = (next: string) => {
+    native = next;
+    const view = base.viewStore.getSnapshot();
+    base.viewStore.acceptWorkerState(view.identity, { epoch: view.identity.epoch, version: view.version + 1, throughSeq: view.throughSeq + 1,
+      presentedThroughSeq: view.presentedThroughSeq, selection: null, editState: view.editState });
+  };
+  return { ...base, readAt, edit, moveWorker: (next: string) => { native = next; } };
+}
+
+test('queries at one document version share a single version probe', async () => {
+  const { controller, read, readAt, edit } = versionedFixture();
+  await Promise.all(Array.from({ length: 3 }, () => controller.query({ kind: 'toolbarMetadata' })));
+  for (let index = 0; index < 3; index++) await controller.query({ kind: 'toolbarMetadata' });
+  expect(readAt).toHaveBeenCalledTimes(6);
+  expect(read.mock.calls.length).toBeLessThanOrEqual(1);
+  edit('native-1');
+  for (let index = 0; index < 3; index++) expect((await controller.query({ kind: 'toolbarMetadata' })).version).toBe('native-1');
+  expect(readAt).toHaveBeenCalledTimes(9);
+  expect(read.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+test('a query whose document changes before the reply is refused, not applied to the newer document', async () => {
+  const { controller, readAt, edit } = versionedFixture();
+  await controller.query({ kind: 'toolbarMetadata' });
+  let reply!: () => void;
+  let asked!: () => void;
+  const reached = new Promise<void>(resolve => { asked = resolve; });
+  readAt.mockImplementationOnce((_request, version) => new Promise(resolve => {
+    asked();
+    reply = () => resolve({ status: 'ok', version, value: { styles: [], fontFamilies: [] } });
+  }));
+  const applied = mock((_query: unknown) => {});
+  const pending = controller.query({ kind: 'toolbarMetadata' }).then(applied);
+  await reached;
+  edit('native-1');
+  reply();
+  await expect(pending).rejects.toThrow('superseded');
+  expect(applied).not.toHaveBeenCalled();
+  const fresh = await controller.query({ kind: 'toolbarMetadata' });
+  expect(fresh.version).toBe('native-1');
+  expect(readAt.mock.calls.at(-1)![1]).toBe('native-1');
+});
+
+test('a query reads again at the worker version when the worker moved ahead of the view', async () => {
+  const { controller, readAt, moveWorker } = versionedFixture();
+  expect((await controller.query({ kind: 'toolbarMetadata' })).version).toBe('native-0');
+  moveWorker('native-1');
+  const query = await controller.query({ kind: 'toolbarMetadata' });
+  expect(query.version).toBe('native-1');
+  expect(readAt.mock.calls.at(-1)![1]).toBe('native-1');
 });
 
 test('part queries pin the native version and refuse commands after replacement', async () => {

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import JSZip from 'jszip';
 import * as xlsx from '@betteroffice/xlsx';
 import type { Translations } from '@betteroffice/xlsx-i18n';
+import { systemAutosaveTimers } from '../../../../shared/autosave/autosave';
 import { initWasm } from '../../../xlsx/src/wasm/loader';
 import { createTestWorkbookSession } from '../../../xlsx/src/session/testHelpers';
 import { XlsxWorkerEditor } from './XlsxWorkerEditor';
@@ -30,7 +31,7 @@ beforeEach(() => {
   const resize = globalThis.ResizeObserver;
   globalThis.requestAnimationFrame = (callback) => { const id = ++nextFrame; frames.set(id, callback); return id; };
   globalThis.cancelAnimationFrame = (id) => { frames.delete(id); };
-  globalThis.ResizeObserver = class { observe() {} disconnect() {} } as unknown as typeof ResizeObserver;
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   restorers.push(() => {
     globalThis.requestAnimationFrame = raf;
     globalThis.cancelAnimationFrame = cancel;
@@ -68,7 +69,7 @@ async function workbook(protectedSheet: boolean, formatCells = false) {
   zip.file('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>');
   zip.file('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
   zip.file('xl/styles.xml', '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font/></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf applyProtection="1"><protection locked="0"/></xf></cellXfs></styleSheet>');
-  zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" s="1"><v>2</v></c></row></sheetData>${protectedSheet ? `<sheetProtection sheet="1"${formatCells ? ' formatCells="0"' : ''}/>` : ''}</worksheet>`);
+  zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" s="1"><v>2</v></c><c r="C1" t="inlineStr"><is><t>one</t></is></c></row></sheetData>${protectedSheet ? `<sheetProtection sheet="1"${formatCells ? ' formatCells="0"' : ''}/>` : ''}</worksheet>`);
   return zip.generateAsync({ type: 'uint8array' });
 }
 
@@ -88,7 +89,7 @@ async function mount(protectedSheet: boolean, formatCells = false, i18n?: Transl
     });
     expect(ready).toHaveBeenCalledTimes(1);
   }, MOUNTED);
-  return { view, session, api: ready.mock.calls[0][0] };
+  return { view, session, api: ready.mock.calls[0][0], bytes, ready };
 }
 
 async function enter(view: ReturnType<typeof render>, value: string) {
@@ -98,6 +99,62 @@ async function enter(view: ReturnType<typeof render>, value: string) {
   fireEvent.change(input, { target: { value } });
   fireEvent.keyDown(input, { key: 'Enter' });
 }
+
+it('keeps an undelivered workbook dirty and autosaves once when onSave returns', async () => {
+  const { view, session, bytes, ready } = await mount(false);
+  const timer = spyOn(systemAutosaveTimers, 'setTimeout').mockReturnValue(undefined);
+  let finish!: (bytes: Uint8Array) => void;
+  const retryBytes = Uint8Array.of(2);
+  const save = spyOn(session, 'save').mockResolvedValue(retryBytes)
+    .mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finish = resolve; }));
+  restorers.push(() => timer.mockRestore(), () => save.mockRestore());
+  const states: string[] = [];
+  const onSave = mock((_bytes: Uint8Array) => {});
+  const editor = (online: boolean) => <XlsxWorkerEditor backend="peerless" file={bytes} onReady={ready}
+    autosave onSave={online ? onSave : undefined} onSaveState={state => states.push(state)} />;
+  view.rerender(editor(true));
+  await enter(view, 'edited');
+  await waitFor(() => expect(timer).toHaveBeenCalledTimes(1));
+  await act(async () => { timer.mock.calls[0]![0](); });
+  expect(save).toHaveBeenCalledTimes(1);
+  view.rerender(editor(false));
+  await act(async () => { finish(Uint8Array.of(1)); });
+  expect(states).toEqual(['idle', 'dirty', 'saving', 'dirty']);
+  expect(onSave).not.toHaveBeenCalled();
+  expect(timer).toHaveBeenCalledTimes(1);
+
+  view.rerender(editor(true));
+  expect(timer).toHaveBeenCalledTimes(2);
+  await act(async () => { timer.mock.calls[1]![0](); });
+  await waitFor(() => expect(states.slice(-2)).toEqual(['saving', 'saved']));
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(onSave).toHaveBeenCalledTimes(1);
+  expect(onSave).toHaveBeenCalledWith(retryBytes);
+});
+
+it('delivers an in-flight autosave to the current onSave when autosave is turned off before the bytes arrive', async () => {
+  const { view, session, bytes, ready } = await mount(false);
+  const timer = spyOn(systemAutosaveTimers, 'setTimeout').mockReturnValue(undefined);
+  let finish!: (bytes: Uint8Array) => void;
+  const save = spyOn(session, 'save')
+    .mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finish = resolve; }));
+  restorers.push(() => timer.mockRestore(), () => save.mockRestore());
+  const onSave = mock((_bytes: Uint8Array) => {});
+  const replaced = mock((_bytes: Uint8Array) => {});
+  const editor = (autosave: boolean) => <XlsxWorkerEditor backend="peerless" file={bytes} onReady={ready}
+    autosave={autosave || undefined} onSave={autosave ? onSave : replaced} />;
+  view.rerender(editor(true));
+  await enter(view, 'edited');
+  await waitFor(() => expect(timer).toHaveBeenCalledTimes(1));
+  await act(async () => { timer.mock.calls[0]![0](); });
+  expect(save).toHaveBeenCalledTimes(1);
+  view.rerender(editor(false));
+  const delivered = Uint8Array.of(1);
+  await act(async () => { finish(delivered); });
+  expect(onSave).not.toHaveBeenCalled();
+  expect(replaced).toHaveBeenCalledTimes(1);
+  expect(replaced).toHaveBeenCalledWith(delivered);
+});
 
 describe('peerless protected cell input', () => {
   for (const formatCells of [false, true]) {
@@ -142,5 +199,32 @@ describe('peerless protected cell input', () => {
     await waitFor(() => expect(view.getByTestId('xlsx-input-refusal').textContent).toBe('Diese Zelle liegt auf einem geschützten Blatt.'));
     expect(await api.commands.execute('save', null)).toMatchObject({ ok: false,
       failure: { code: 'sheet-protected', message: 'Diese Zelle liegt auf einem geschützten Blatt.' } });
+  });
+});
+
+describe('peerless replace dialog', () => {
+  it('opens from the keyboard and applies a replacement', async () => {
+    const { view, session } = await mount(false);
+    const name = view.getByTestId('xlsx-name-box');
+    fireEvent.change(name, { target: { value: 'C1' } });
+    fireEvent.keyDown(name, { key: 'Enter' });
+    await waitFor(() => expect(session.selection?.range).toMatchObject({ kind: 'rowCol', start: { row: 0, col: 2 } }));
+
+    const scroll = view.getByTestId('xlsx-scroll');
+    fireEvent.keyDown(scroll, { key: 'h', ...(navigator.platform.match(/Mac|iPod|iPhone|iPad/) ? { metaKey: true } : { ctrlKey: true }) });
+    const dialog = await waitFor(() => view.getByRole('dialog'));
+    expect(dialog.textContent).toContain('All sheets');
+    fireEvent.change(view.getByRole('textbox', { name: 'Find' }), { target: { value: 'one' } });
+    fireEvent.change(view.getByRole('textbox', { name: 'Replace with' }), { target: { value: 'two' } });
+    const apply = view.getByRole('button', { name: 'Replace all' }) as HTMLButtonElement;
+    fireEvent.click(apply);
+    await waitFor(async () => {
+      await act(async () => {
+        const callbacks = [...frames.values()];
+        frames.clear();
+        for (const callback of callbacks) callback(0);
+      });
+      expect((await session.call.cellInputs(0, 'C1')).cells[0][0].input).toBe('two');
+    });
   });
 });

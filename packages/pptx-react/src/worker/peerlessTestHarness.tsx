@@ -193,8 +193,8 @@ export async function open(options: Partial<PptxAsyncEditorProps> = {}, budget: 
   const bytes = await bounded(deck());
   const font = await readFile(new URL('../../../../crates/ooxml-text/tests/fonts/LiberationSans-Regular.ttf', import.meta.url));
   const fonts = [{ family: 'Liberation Sans', bytes: new Uint8Array(font) }];
-  const ui = (readOnly = options.readOnly, suspend = false) => <Suspense fallback={<div>Waiting</div>}>
-    <PptxEditor fonts={fonts} file={bytes} onReady={ready} {...options} readOnly={readOnly} />
+  const ui = (readOnly = options.readOnly, suspend = false, overrides?: Partial<PptxAsyncEditorProps>) => <Suspense fallback={<div>Waiting</div>}>
+    <PptxEditor fonts={fonts} file={bytes} onReady={ready} {...options} readOnly={readOnly} {...overrides} />
     <Suspend active={suspend} />
   </Suspense>;
   const mounted = render(ui());
@@ -207,8 +207,12 @@ export async function open(options: Partial<PptxAsyncEditorProps> = {}, budget: 
     right: list.width, bottom: list.height, width: list.width, height: list.height, toJSON: () => ({}) });
   restorers.push(() => bounds.mockRestore());
   const stage = view.getByRole('application');
-  Object.defineProperties(stage, { setPointerCapture: { configurable: true, value: mock(() => {}) },
-    releasePointerCapture: { configurable: true, value: mock(() => {}) } });
+  const capturedPointers = new Set<number>();
+  Object.defineProperties(stage, {
+    setPointerCapture: { configurable: true, value: mock((pointerId: number) => { capturedPointers.add(pointerId); }) },
+    releasePointerCapture: { configurable: true, value: mock((pointerId: number) => { capturedPointers.delete(pointerId); }) },
+    hasPointerCapture: { configurable: true, value: (pointerId: number) => capturedPointers.has(pointerId) },
+  });
   const point = (x = box.x + 1, y = box.y + box.h / 2) =>
     ({ clientX: x, clientY: y, pointerId: 7, isPrimary: true, button: 0, detail: 1 });
   const select = async () => {

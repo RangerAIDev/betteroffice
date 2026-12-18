@@ -11,7 +11,8 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { publishedPackageVersions, workspaceEntries } from './published-packages.mjs';
-import { NATIVE_PACKAGES } from './native-bindings.mjs';
+import { NATIVE_PACKAGES, platformPackageVersions } from './native-bindings.mjs';
+import { REQUEST_TIMEOUT_MS, attemptRegistry, backoffMs, fetchRegistry, sleep } from './registry-fetch.mjs';
 import { RUST_PUBLISH_CRATES } from './rust-crates.mjs';
 
 const require = createRequire(import.meta.url);
@@ -20,75 +21,18 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const NPM_REGISTRY = process.env.NPM_REGISTRY_URL ?? 'https://registry.npmjs.org';
 const CRATES_REGISTRY = process.env.CRATES_REGISTRY_URL ?? 'https://crates.io/api/v1/crates';
 const CDN_BASE = process.env.CDN_BASE_URL ?? 'https://cdn.jsdelivr.net/npm';
+const FONT_PACKAGES = new Set(['@betteroffice/fonts-latin', '@betteroffice/fonts-intl', '@betteroffice/fonts-cjk']);
 const VERIFY_WAIT_MS = 10 * 60_000;
-// crates.io rejects a request without one.
-const USER_AGENT = 'betteroffice-release (https://github.com/openooxml/betteroffice)';
-const ATTEMPTS = 5;
-const REQUEST_TIMEOUT_MS = Number(process.env.REGISTRY_TIMEOUT_MS ?? 15_000);
-// A registry may ask for an hour; a release gate waits a minute.
-const RETRY_AFTER_CAP_MS = 60_000;
+export const NATIVE_PROCESSING_WAIT_MS = 30 * 60_000;
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Half the backoff plus a random half, so parallel releases don't retry in lockstep. */
-function backoffMs(attempt) {
-  const base = 2 ** attempt * 500;
-  return base / 2 + Math.random() * (base / 2);
-}
-
-/** `Retry-After` in ms — seconds or an HTTP-date — or undefined if there is none. */
-function retryAfterMs(response) {
-  const header = response.headers.get('Retry-After');
-  if (!header) return undefined;
-  const seconds = Number(header);
-  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
-  if (!Number.isFinite(ms)) return undefined;
-  return Math.min(Math.max(ms, 0), RETRY_AFTER_CAP_MS);
-}
-
-/** The parsed body, `null` when the name is unclaimed, or a failure to weigh. */
-async function attemptRegistry(url, headers, timeoutMs, method = 'GET') {
-  const response = await fetch(url, {
-    method,
-    headers: { 'User-Agent': USER_AGENT, ...headers },
-    cache: 'no-store',
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (response.status === 404) return { body: null };
-  if (response.ok) return { body: method === 'HEAD' ? true : await response.json() };
-  const error = new Error(`${url} returned ${response.status}`);
-  const retry = response.status === 429 || response.status >= 500;
-  return { error, retry, wait: retry ? retryAfterMs(response) : undefined };
-}
-
-async function fetchRegistry(url, headers = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
-  let lastError;
-  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    let result;
-    try {
-      result = await attemptRegistry(url, headers, timeoutMs);
-    } catch (error) {
-      // A refused connection, a request past REQUEST_TIMEOUT_MS, or a body that stops mid-JSON.
-      result = { error, retry: true };
-    }
-    if (!result.error) return result.body;
-    if (!result.retry) throw result.error;
-    lastError = result.error;
-    if (attempt < ATTEMPTS - 1) await sleep(result.wait ?? backoffMs(attempt));
-  }
-  throw lastError;
-}
-
-function npmPackages(registry, timeoutMs) {
+/** Bodies by name; with `readBody` false, `true` for a name that exists and `null` for one that does not. */
+function npmPackages(registry, timeoutMs, readBody = true) {
   const cache = new Map();
   return (name) => {
     if (!cache.has(name)) {
       cache.set(name, fetchRegistry(
         `${registry.replace(/\/+$/, '')}/${encodeURIComponent(name)}`,
-        { Accept: 'application/vnd.npm.install-v1+json' },
-        timeoutMs
+        { headers: { Accept: 'application/vnd.npm.install-v1+json' }, timeoutMs, readBody }
       ));
     }
     return cache.get(name);
@@ -114,6 +58,11 @@ export async function auditNpmPackages(packages, registry = NPM_REGISTRY, timeou
   return auditPackages(packages, npmPackages(registry, timeoutMs));
 }
 
+/** Whether the release plan skipped native publishing. */
+function skipsNative(env = process.env) {
+  return env.RELEASE_SKIP_NATIVE?.toLowerCase() === 'true';
+}
+
 /** The native roots the release's native job publishes after this one, at their manifest versions. */
 export function nativeReleaseVersions(workspaces = workspaceEntries()) {
   const roots = new Set(NATIVE_PACKAGES.map((path) => resolve(ROOT, path)));
@@ -122,7 +71,7 @@ export function nativeReleaseVersions(workspaces = workspaceEntries()) {
     .map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
 }
 
-function releaseEntries(packages, workspaces) {
+export function releaseEntries(packages, workspaces) {
   const byName = new Map(workspaces.map((entry) => [entry.manifest.name, entry]));
   return packages.map(({ name, version }) => {
     const entry = byName.get(name);
@@ -151,6 +100,23 @@ function workspaceDependencies(packages, workspaces) {
     }
     return dependencies;
   });
+}
+
+function nativeDependencies(dependencies, natives) {
+  const byName = new Map(natives.map((native) => [native.name, native]));
+  return dependencies.flatMap(({ name, dependency }) => {
+    const native = byName.get(dependency);
+    return native ? [{ name, native }] : [];
+  });
+}
+
+async function missingNative({ name, version }, lookup) {
+  const root = await lookup(name, version);
+  if (!root) return [{ name, version }];
+  const platforms = Object.entries(root.optionalDependencies ?? {});
+  const missing = await Promise.all(platforms.map(async ([name, version]) =>
+    await lookup(name, version) ? null : { name, version }));
+  return missing.filter(Boolean);
 }
 
 function* sourceFiles(directory) {
@@ -202,7 +168,7 @@ export function repositoryScan(packages = publishedPackageVersions(), workspaces
 export async function auditCrates(names, registry = CRATES_REGISTRY, timeoutMs = REQUEST_TIMEOUT_MS) {
   const audit = [];
   for (const name of names) {
-    const body = await fetchRegistry(`${registry}/${encodeURIComponent(name)}`, {}, timeoutMs);
+    const body = await fetchRegistry(`${registry}/${encodeURIComponent(name)}`, { timeoutMs });
     audit.push({ name, state: body === null ? 'missing' : 'present' });
   }
   return audit;
@@ -214,7 +180,11 @@ export async function checkNpm({
   timeoutMs = REQUEST_TIMEOUT_MS,
   packages = publishedPackageVersions(),
   workspaces = workspaceEntries(),
-  later = process.env.RELEASE_SKIP_NATIVE === 'true' ? [] : nativeReleaseVersions(workspaces),
+  natives = nativeReleaseVersions(workspaces),
+  later = skipsNative() ? [] : natives,
+  platforms = skipsNative() ? [] : platformPackageVersions(),
+  holdNative = true,
+  onHeld = (_held) => {},
   references
 } = {}) {
   const fetchPackage = npmPackages(registry, timeoutMs);
@@ -234,7 +204,75 @@ export async function checkNpm({
     out.error('Publish each by hand first: RELEASING.md, "Initial npm release of a new package".');
   }
 
-  const releaseVersions = new Map([...later, ...packages].map(({ name, version }) => [name, version]));
+  const pending = audit.filter(({ state }) => state !== 'published').map(({ name, version }) => ({ name, version }));
+  const dependencies = workspaceDependencies(pending, workspaces);
+  const nativeDeps = holdNative ? nativeDependencies(dependencies, natives) : [];
+  const heldNames = new Set();
+  const unchecked = new Set([...later, ...platforms].map(({ name }) => name));
+  const packageExists = npmPackages(registry, timeoutMs, false);
+  const nativeMissing = [];
+  let lookupFailure;
+  async function lookup(name, version) {
+    if (lookupFailure) return;
+    try {
+      const body = await (version ? fetchPackage(name) : packageExists(name));
+      if (unchecked.delete(name) && body === null) nativeMissing.push(name);
+      return body?.versions?.[version];
+    } catch (error) {
+      lookupFailure ??= `${name} could not be looked up on npm: ${error.message}`;
+    }
+  }
+  for (const { name, native } of nativeDeps) {
+    if ((await missingNative(native, lookup)).length) heldNames.add(name);
+  }
+  for (const name of unchecked) await lookup(name);
+  if (nativeMissing.length > 0) {
+    failed = true;
+    for (const name of nativeMissing) out.error(`${name} is not on npm.`);
+    out.error(
+      "release.yml's native-npm job publishes these after this one, with OIDC Trusted Publishing, which cannot create a package. Publish each by hand first: RELEASING.md, \"Native packages\"."
+    );
+  }
+  if (lookupFailure) {
+    out.error(lookupFailure);
+    return 1;
+  }
+
+  const pendingVersions = new Map(pending.map(({ name, version }) => [name, version]));
+  const builtReferences = references ?? siblingReferences(packages, workspaces);
+  const onNpm = async (name, range) => Object.keys((await fetchPackage(name))?.versions ?? {}).some((version) => satisfies(version, range));
+  const releaseNeeds = [];
+  for (const entry of dependencies) {
+    const releaseVersion = pendingVersions.get(entry.dependency);
+    if (releaseVersion && satisfies(releaseVersion, entry.range) && !(await onNpm(entry.dependency, entry.range))) releaseNeeds.push(entry);
+  }
+  const needs = [
+    ...releaseNeeds,
+    ...builtReferences
+      .filter(({ name, version }) => pendingVersions.get(name) === version)
+      .map(({ dependent, name }) => ({ name: dependent, dependency: name }))
+  ].filter(({ name }) => pendingVersions.has(name));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const { name, dependency } of needs) {
+      if (heldNames.has(dependency) && !heldNames.has(name)) {
+        heldNames.add(name);
+        grew = true;
+      }
+    }
+  }
+  const { ordered: held, cycle } = dependencyFirst(pending.filter(({ name }) => heldNames.has(name)), needs);
+  if (cycle) {
+    out.error(`${cycle} and the packages it needs are held and need each other, so none can publish first`);
+    failed = true;
+  }
+  const heldVersions = new Map(held.map(({ name, version }) => [name, version]));
+  for (const { name, version } of held) out.log(`${name}@${version} is held for its native dependencies.`);
+  onHeld(held);
+
+  const immediate = packages.filter(({ name }) => !heldNames.has(name));
+  const releaseVersions = new Map(immediate.map(({ name, version }) => [name, version]));
+  const nativeVersions = new Map(natives.map(({ name, version }) => [name, version]));
   const available = async (name, range, exact = false) => {
     const matches = (version) => exact ? version === range : satisfies(version, range);
     const version = releaseVersions.get(name);
@@ -242,17 +280,54 @@ export async function checkNpm({
     const body = await fetchPackage(name);
     return Object.keys(body?.versions ?? {}).some(matches);
   };
-  for (const { name, version, dependency, range } of workspaceDependencies(packages, workspaces)) {
+  for (const { name, version, dependency, range } of dependencies) {
+    if (heldNames.has(name)) {
+      if (heldNames.has(dependency) && satisfies(heldVersions.get(dependency), range)) continue;
+      const nativeVersion = nativeVersions.get(dependency);
+      if (nativeVersion !== undefined) {
+        if (!satisfies(nativeVersion, range)) {
+          out.error(`${name}@${version} depends on ${dependency}@${range}, but the native manifest version ${nativeVersion} does not satisfy that range`);
+          failed = true;
+        }
+        continue;
+      }
+    }
     if (await available(dependency, range)) continue;
     out.error(`${name}@${version} depends on ${dependency}@${range}, which is neither in this release nor on npm`);
     failed = true;
   }
-  for (const { dependent, name, version, file, line } of references ?? siblingReferences(packages, workspaces)) {
+  for (const { dependent, name, version, file, line } of builtReferences) {
+    if (heldNames.has(dependent) && heldVersions.get(name) === version) continue;
     if (await available(name, version, true)) continue;
     out.error(`${dependent} builds references to ${name}@${version} (${file}:${line}), which is neither in this release nor on npm`);
     failed = true;
   }
   return failed ? 1 : 0;
+}
+
+function dependencyFirst(entries, dependencies) {
+  const byName = new Map(entries.map((entry) => [entry.name, entry]));
+  const ordered = [];
+  const placed = new Set();
+  const visiting = new Set();
+  let cycle;
+  const place = (entry) => {
+    if (visiting.has(entry.name)) cycle ??= entry.name;
+    if (placed.has(entry.name)) return;
+    placed.add(entry.name);
+    visiting.add(entry.name);
+    for (const { name, dependency } of dependencies) {
+      if (name === entry.name && byName.has(dependency)) place(byName.get(dependency));
+    }
+    visiting.delete(entry.name);
+    ordered.push(entry);
+  };
+  for (const entry of entries) place(entry);
+  return { ordered, cycle };
+}
+
+function npmVersionUrl(registry, name, version) {
+  return `${registry.replace(/\/+$/, '')}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
 }
 
 async function waitForPublished(url, method, timeoutMs, deadline) {
@@ -263,13 +338,47 @@ async function waitForPublished(url, method, timeoutMs, deadline) {
     } catch {
       result = { retry: true };
     }
-    if (result.body != null) return true;
+    if (result.body != null) return result.body;
     if (result.error && !result.retry) return false;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await sleep(Math.min(result.wait ?? backoffMs(Math.min(attempt, 7)), remaining));
   }
   return false;
+}
+
+function cdnPublishTargets(packages, workspaces, baseUrl) {
+  return releaseEntries(packages, workspaces).flatMap(({ name, version, directory }) => {
+    const tag = `${name}@${version}`;
+    const asset = FONT_PACKAGES.has(name)
+      ? JSON.parse(readFileSync(join(directory, 'assets', 'manifest.json'), 'utf8'))?.faces?.[0]?.file
+      : undefined;
+    if (FONT_PACKAGES.has(name) && (typeof asset !== 'string' || !asset.endsWith('.zst'))) throw new Error(`${tag} has no compressed assets in its manifest`);
+    return [
+      { label: tag, service: 'the CDN', method: 'HEAD', url: `${baseUrl}/${tag}/package.json` },
+      ...(asset ? [
+        { label: `${tag}/assets/${asset}`, service: 'the CDN', method: 'HEAD', url: `${baseUrl}/${tag}/assets/${asset}` }
+      ] : [])
+    ];
+  });
+}
+
+export async function missingHeldNatives(packages, {
+  registry = NPM_REGISTRY,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  maxWaitMs = NATIVE_PROCESSING_WAIT_MS,
+  workspaces = workspaceEntries(),
+  natives = nativeReleaseVersions(workspaces),
+  wait = false
+} = {}) {
+  const dependencies = workspaceDependencies(packages, workspaces);
+  const required = [...new Set(nativeDependencies(dependencies, natives).map(({ native }) => native))];
+  const deadline = Date.now() + maxWaitMs;
+  const lookup = (name, version) => {
+    const url = npmVersionUrl(registry, name, version);
+    return wait ? waitForPublished(url, 'GET', timeoutMs, deadline) : fetchRegistry(url, { timeoutMs });
+  };
+  return (await Promise.all(required.map((root) => missingNative(root, lookup)))).flat();
 }
 
 export async function verifyPublished({
@@ -280,38 +389,40 @@ export async function verifyPublished({
   maxWaitMs = VERIFY_WAIT_MS,
   packages = publishedPackageVersions(),
   workspaces = workspaceEntries(),
+  held = [],
   annotate = false,
   summary
 } = {}) {
+  const heldVersions = new Set(held.map(({ name, version }) => `${name}@${version}`));
+  for (const tag of heldVersions) out.log(`${tag} is held for its native dependencies.`);
+  const immediate = packages.filter(({ name, version }) => !heldVersions.has(`${name}@${version}`));
   const cdnPackages = new Map();
-  for (const { name, version } of [...packages, ...siblingReferences(packages, workspaces)]) {
-    cdnPackages.set(`${name}@${version}`, { name, version });
+  for (const { name, version } of [...immediate, ...siblingReferences(immediate, workspaces)]) {
+    const tag = `${name}@${version}`;
+    if (!heldVersions.has(tag)) cdnPackages.set(tag, { name, version });
   }
   const targets = [
-    ...packages.map(({ name, version }) => ({
-      name, version, service: 'npm', method: 'GET',
-      url: `${registry.replace(/\/+$/, '')}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`
+    ...immediate.map(({ name, version }) => ({
+      label: `${name}@${version}`, service: 'npm', method: 'GET',
+      url: npmVersionUrl(registry, name, version)
     })),
-    ...[...cdnPackages.values()].map(({ name, version }) => ({
-      name, version, service: 'the CDN', method: 'HEAD',
-      url: `${cdnBase.replace(/\/+$/, '')}/${name}@${version}/package.json`
-    }))
+    ...cdnPublishTargets([...cdnPackages.values()], workspaces, cdnBase.replace(/\/+$/, ''))
   ];
   const deadline = Date.now() + Math.min(maxWaitMs, VERIFY_WAIT_MS);
   const results = await Promise.all(targets.map(async (target) => ({
     ...target,
     found: await waitForPublished(target.url, target.method, timeoutMs, deadline)
   })));
-  for (const { name, version, service, found } of results) {
-    const message = `${name}@${version} is ${found ? '' : 'not '}on ${service} after publishing.`;
+  for (const { label, service, found } of results) {
+    const message = `${label} is ${found ? '' : 'not '}on ${service} after publishing.`;
     if (found) out.log(message);
     else out.error(message);
   }
   const missing = results.filter(({ found }) => !found);
   if (missing.length === 0) return 0;
   if (annotate) {
-    for (const { name, version, service } of missing) {
-      out.error(`::error title=Release incomplete::${name}@${version} is not on ${service} after publishing`);
+    for (const { label, service } of missing) {
+      out.error(`::error title=Release incomplete::${label} is not on ${service} after publishing`);
     }
   }
   if (summary) {
@@ -320,7 +431,7 @@ export async function verifyPublished({
       '',
       'These versions were not found after publishing. If the publish step succeeded, the registry or CDN is still propagating: check them again later. If it failed, publish what is missing (RELEASING.md); native packages and the deploy are dispatched with publish-native.yml and deploy.yml.',
       '',
-      ...missing.map(({ name, version, service }) => `- \`${name}@${version}\` on ${service}`),
+      ...missing.map(({ label, service }) => `- \`${label}\` on ${service}`),
       ''
     ].join('\n'));
   }
@@ -402,8 +513,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error('check-publish-targets.mjs: expected exactly one of --npm, --crates, --verify-published or --plan');
     process.exit(2);
   }
-  const options = mode === '--verify-published'
-    ? { annotate: process.env.GITHUB_ACTIONS === 'true', summary: process.env.GITHUB_STEP_SUMMARY || undefined }
-    : undefined;
+  let options;
+  if (mode === '--npm' && process.env.GITHUB_OUTPUT) {
+    options = { onHeld: (held) => appendFileSync(process.env.GITHUB_OUTPUT, `held=${JSON.stringify(held)}\n`) };
+  }
+  if (mode === '--verify-published') {
+    options = {
+      annotate: process.env.GITHUB_ACTIONS === 'true',
+      summary: process.env.GITHUB_STEP_SUMMARY || undefined,
+      held: JSON.parse(process.env.HELD_NPM_PACKAGES || '[]')
+    };
+  }
   process.exit(await modes[mode](options));
 }

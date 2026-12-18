@@ -1,6 +1,7 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
 import { afterAll, afterEach, beforeAll, expect, mock, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { getPageRemoteFontProvider, setPageRemoteFontProvider } from '../../../../shared/office-session/fontCdnRuntime';
 
 type CjkAddon = { CJK_FONT_ASSET_URLS?: Record<string, () => URL> };
 const missingCjkAddon = (): CjkAddon => {
@@ -23,8 +24,8 @@ const ownsDom = !GlobalRegistrator.isRegistered;
 if (ownsDom) GlobalRegistrator.register();
 const fontManager = await import('@betteroffice/fonts');
 const { configureDefaultFonts } = await import('../layout/measure/defaultFontProvider');
-const { isFontLoaded, isGoogleFontsEnabled, loadFontWithMapping, setGoogleFontsEnabled } = await import('./fontLoader');
-const googleFontsEnabled = isGoogleFontsEnabled();
+const { isFontLoaded, loadFontWithMapping, setGoogleFontsEnabled } = await import('./fontLoader');
+let previousProvider: ReturnType<typeof getPageRemoteFontProvider>;
 const fontFace = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
 const fontSet = Object.getOwnPropertyDescriptor(document, 'fonts');
 const getContext = HTMLCanvasElement.prototype.getContext;
@@ -67,6 +68,7 @@ class FakeFontFace {
 }
 
 beforeAll(() => {
+  previousProvider = getPageRemoteFontProvider();
   setGoogleFontsEnabled(true);
   Object.assign(globalThis, { FontFace: FakeFontFace });
   Object.defineProperty(document, 'fonts', {
@@ -105,7 +107,7 @@ afterEach(() => {
 afterAll(() => {
   append.mockRestore();
   fetchSpy.mockRestore();
-  setGoogleFontsEnabled(googleFontsEnabled);
+  setPageRemoteFontProvider(previousProvider);
   if (fontFace) Object.defineProperty(globalThis, 'FontFace', fontFace);
   else Reflect.deleteProperty(globalThis, 'FontFace');
   if (fontSet) Object.defineProperty(document, 'fonts', fontSet);
@@ -114,24 +116,20 @@ afterAll(() => {
   if (ownsDom) GlobalRegistrator.unregister();
 });
 
-test('a missing CJK module leaves SimSun to Google without registering or caching Latin substitutes', async () => {
+test('a missing CJK module leaves SimSun on its fallback without a remote request or cached Latin substitutes', async () => {
   expect(await loadFontWithMapping('SimSun')).toBe(false);
   expect(importCjk).toHaveBeenCalled();
-  expect(google.map((url) => new URL(url).searchParams.get('family'))).toEqual([
-    'Noto Serif SC:ital,wght@0,400;0,700;1,400;1,700',
-  ]);
+  expect(google).toEqual([]);
   expect(added).toEqual([]);
   expect(isFontLoaded('SimSun')).toBe(false);
   expect(isFontLoaded('Noto Serif SC')).toBe(false);
   expect(await loadFontWithMapping('SimSun')).toBe(false);
-  expect(google).toHaveLength(1);
+  expect(google).toEqual([]);
 });
 
-test('a script family whose pack is not installed uses Google without a managed substitute', async () => {
+test('a script family whose pack is not installed stays on its fallback without a managed substitute', async () => {
   expect(await loadFontWithMapping('Noto Sans Devanagari')).toBe(false);
-  expect(google.map((url) => new URL(url).searchParams.get('family'))).toEqual([
-    'Noto Sans Devanagari:ital,wght@0,400;0,700;1,400;1,700',
-  ]);
+  expect(google).toEqual([]);
   expect(added).toEqual([]);
   expect(isFontLoaded('Noto Sans Devanagari')).toBe(false);
 });
@@ -161,11 +159,11 @@ test('missing CJK remains absent when Google is disabled', async () => {
   expect(isFontLoaded('PMingLiU')).toBe(false);
 });
 
-test('a CJK module that fails to load leaves its family to Google', async () => {
+test('a CJK module that fails to load leaves its family on its fallback', async () => {
   importCjk.mockImplementation(() => { throw new TypeError('CJK chunk unavailable'); });
   try {
     expect(await loadFontWithMapping('Batang')).toBe(false);
-    expect(google.length).toBeGreaterThan(0);
+    expect(google).toEqual([]);
     expect(added).toEqual([]);
     expect(isFontLoaded('Batang')).toBe(false);
   } finally { importCjk.mockImplementation(missingCjkAddon); }

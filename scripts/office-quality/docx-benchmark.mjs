@@ -5,13 +5,14 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchAsset } from './asset-cache.mjs';
 import { download } from './download.mjs';
+import { validateFirstDivergenceRow } from './first-divergence.mjs';
 import { mapPool, validatePlan } from './plan.mjs';
 import { validateComparison } from './results.mjs';
 import { corpusOrigin } from './samples.mjs';
 
 export const CHANNELS = ['published', 'commit', 'libreoffice'];
 export const TRIALS = 5;
-export const METHOD = 'docx-cli-page1-v1';
+export const METHOD = 'docx-cli-page1-v2';
 export const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export function docxShards(plan) {
@@ -69,7 +70,7 @@ export function mergeDocxBenchmarks(plan, report, inputs, planHash) {
     const config = part.benchmark;
     if (config?.method !== METHOD || config.trials !== TRIALS || config.dpi !== 96 ||
         !/^\d+(?:\.\d+){2,3}$/.test(config.libreoffice_version ?? '') ||
-        !/^[a-f0-9]{64}$/.test(config.fonts_sha256 ?? '') ||
+        !/^[a-f0-9]{64}$/.test(config.libreoffice_fonts_sha256 ?? '') || 'fonts_sha256' in config ||
         config.published_version !== plan.versions.docx ||
         !config.builds || Object.keys(config.builds).length !== 2 ||
         config.builds?.published?.source_sha !== plan.docx_published_source_sha ||
@@ -93,6 +94,18 @@ export function mergeDocxBenchmarks(plan, report, inputs, planHash) {
         fail('duplicate, unexpected, or misplaced sample');
       const sample = plan.samples.find((sample) => sample.id === row.id);
       if (row.source_sha256 !== sample.metadata.source.sha256) fail('source hash mismatch');
+      if (Object.hasOwn(row, 'first_divergence') || Object.hasOwn(row, 'native_pages')) {
+        const divergence = validateFirstDivergenceRow(row.first_divergence);
+        const count = row.native_pages;
+        if (divergence.status === 3 || (divergence.status === 5 ? count !== null :
+          !Number.isSafeInteger(count) || count < 1 ||
+          (divergence.page !== null && divergence.page >= Math.max(count, sample.metadata.reference.pages))))
+          fail('invalid native probe page count');
+      }
+      for (const channel of CHANNELS.slice(0, 2)) {
+        if (row.timings?.[channel]?.status === 'ok' && !/^[a-f0-9]{64}$/.test(row.timings[channel].fonts_sha256 ?? ''))
+          fail('native timing without the hash of its replayed fonts');
+      }
       const result = row.libreoffice;
       if (result?.channel !== 'libreoffice' || result.version !== config.libreoffice_version)
         fail('LibreOffice comparison identity mismatch');
@@ -114,11 +127,20 @@ export function mergeDocxBenchmarks(plan, report, inputs, planHash) {
     if (sample.format !== 'docx') return sample;
     const row = results.get(sample.id);
     if (!row) fail('missing sample');
-    return { ...sample, comparisons: [...sample.comparisons, row.libreoffice], native_timings: row.timings };
+    const merged = { ...sample, comparisons: [...sample.comparisons, row.libreoffice], native_timings: row.timings };
+    if (row.first_divergence) {
+      const scored = sample.comparisons.find((result) =>
+        result.channel === 'commit' && result.renderer_source_commit === plan.commit && result.status !== 'failed');
+      merged.first_divergence = row.native_pages !== null && Number.isSafeInteger(scored?.actual_pages) &&
+        row.native_pages !== scored.actual_pages ? { ...row.first_divergence, status: 3 } : row.first_divergence;
+    }
+    return merged;
   });
   timingSummary(samples);
-  return { ...report, samples, docx_benchmark: JSON.parse(identity),
-    docx_runners: inputs.map((part) => ({ shard: part.shard, ...part.runner })) };
+  const benchmark = JSON.parse(identity);
+  delete benchmark.font_paths;
+  return { ...report, samples, docx_benchmark: benchmark,
+    docx_runners: inputs.map((part) => ({ shard: part.shard, processors: part.runner?.processors })) };
 }
 
 export async function stageDocx(planPath, shard, output, cacheDir) {

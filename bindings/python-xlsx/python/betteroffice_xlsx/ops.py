@@ -22,6 +22,7 @@ BorderStyle = Literal["solid", "dashed", "dotted", "double"]
 StyleProperty = Literal[
     "bold",
     "italic",
+    "underline",
     "strikethrough",
     "fontFamily",
     "fontSize",
@@ -135,6 +136,7 @@ class StylePatch(TypedDict, total=False):
 
     bold: bool
     italic: bool
+    underline: bool
     strikethrough: bool
     fontFamily: str
     fontSize: float
@@ -225,7 +227,11 @@ class _SetColWidthOp(TypedDict):
 
 
 class SetColWidthOp(_SetColWidthOp, total=False):
-    """A missing or ``None`` width resets the column to the default."""
+    """A missing or ``None`` width resets the column to the default.
+
+    The width is the stored column width in the format's character units,
+    padding included, not the number of characters shown.
+    """
 
     width: Optional[float]
 

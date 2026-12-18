@@ -16,8 +16,8 @@ use betteroffice_xlsx::{
     CalculationOptions, CalculationResult, CapturedFormat, CellAddress, CellInput, CellRange,
     CellRef, CellValue, ChartMutation, Error as CoreError, HorizontalAlignment,
     MAX_COLLABORATION_BYTES, MAX_COLLABORATION_CLIENT_ID, MutationResult, NumberFormatMutation, Op,
-    Proposal, ProposalEditInput, ProposalRequest, RenderOptions, SheetId, StylePatch, TextWrapping,
-    VerticalAlignment, Workbook as CoreWorkbook,
+    Proposal, ProposalEditInput, ProposalPreview, ProposalRequest, ProtectedSheets, RenderOptions,
+    SheetId, StylePatch, TextWrapping, VerticalAlignment, Workbook as CoreWorkbook,
 };
 use pyo3::types::PyDict;
 
@@ -177,6 +177,30 @@ fn map_error(error: CoreError) -> PyErr {
         | CoreError::Raster(_) => RenderError::new_err(message),
         _ => XlsxError::new_err(message),
     }
+}
+
+/// The `protected_sheets` keyword of a direct write: absent means refuse, and a supplied value
+/// other than the strings `"refuse"` and `"allow"`, `None` included, is an invalid request.
+fn protected_sheets(options: Option<&Bound<'_, PyDict>>) -> PyResult<ProtectedSheets> {
+    let Some(options) = options else {
+        return Ok(ProtectedSheets::Refuse);
+    };
+    for (key, _) in options.iter() {
+        let key = key.extract::<String>()?;
+        if key != "protected_sheets" {
+            return Err(PyTypeError::new_err(format!(
+                "unexpected keyword argument {key:?}"
+            )));
+        }
+    }
+    let Some(value) = options.get_item("protected_sheets")? else {
+        return Ok(ProtectedSheets::Refuse);
+    };
+    match value.extract::<String>() {
+        Ok(value) => ProtectedSheets::parse(&value),
+        Err(_) => ProtectedSheets::parse(""),
+    }
+    .map_err(map_error)
 }
 
 fn map_style_error(error: CoreError) -> PyErr {
@@ -463,7 +487,13 @@ impl PyHistory {
 }
 
 /// A staged edit set awaiting a human decision.
-#[pyclass(module = "betteroffice_xlsx", name = "Proposal", frozen)]
+#[pyclass(
+    module = "betteroffice_xlsx",
+    name = "Proposal",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
 pub struct PyProposal {
     #[pyo3(get)]
     id: String,
@@ -547,12 +577,159 @@ impl PyProposedEdit {
     }
 }
 
+/// What accepting a proposal would change, without changing the workbook.
+#[pyclass(module = "betteroffice_xlsx", name = "ProposalPreview", frozen)]
+pub struct PyProposalPreview {
+    #[pyo3(get)]
+    proposal: PyProposal,
+    #[pyo3(get)]
+    cells: Vec<PyPreviewedCell>,
+    #[pyo3(get)]
+    recalculated: Vec<PyPreviewedCell>,
+}
+
+impl PyProposalPreview {
+    fn from_core(workbook: &CoreWorkbook, preview: ProposalPreview) -> Self {
+        let cell = |sheet: SheetId,
+                    address: String,
+                    inputs: Option<(String, String)>,
+                    before: CellValue,
+                    after: CellValue| {
+            let (input_before, input_after) = inputs.unzip();
+            PyPreviewedCell {
+                sheet: sheet.0 as usize,
+                address,
+                input_before,
+                input_after,
+                before,
+                after,
+            }
+        };
+        Self {
+            proposal: PyProposal::from_core(workbook, &preview.proposal),
+            cells: preview
+                .cells
+                .into_iter()
+                .map(|change| {
+                    cell(
+                        change.address.sheet,
+                        change.a1,
+                        Some((change.input_before, change.input_after)),
+                        change.value_before,
+                        change.value_after,
+                    )
+                })
+                .collect(),
+            recalculated: preview
+                .recalculated
+                .into_iter()
+                .map(|change| {
+                    cell(
+                        change.address.sheet,
+                        change.a1,
+                        None,
+                        change.value_before,
+                        change.value_after,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyProposalPreview {
+    fn __repr__(&self) -> String {
+        format!(
+            "ProposalPreview(cells={}, recalculated={})",
+            self.cells.len(),
+            self.recalculated.len()
+        )
+    }
+}
+
+/// One cell a proposal changes; the inputs are `None` for a cell only recalculation changes.
+#[pyclass(
+    module = "betteroffice_xlsx",
+    name = "PreviewedCell",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyPreviewedCell {
+    #[pyo3(get)]
+    sheet: usize,
+    #[pyo3(get)]
+    address: String,
+    #[pyo3(get)]
+    input_before: Option<String>,
+    #[pyo3(get)]
+    input_after: Option<String>,
+    before: CellValue,
+    after: CellValue,
+}
+
+#[pymethods]
+impl PyPreviewedCell {
+    #[getter]
+    fn before(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        py_cell_value(py, &self.before)
+    }
+
+    #[getter]
+    fn after(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        py_cell_value(py, &self.after)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PreviewedCell({} on sheet {})", self.address, self.sheet)
+    }
+}
+
+fn py_cell_value(py: Python<'_>, value: &CellValue) -> PyResult<Py<PyAny>> {
+    match value {
+        CellValue::Empty => Ok(py.None()),
+        CellValue::Number { value } => Ok(value.into_pyobject(py)?.unbind().into_any()),
+        CellValue::Text { value } => Ok(value.into_pyobject(py)?.unbind().into_any()),
+        CellValue::Bool { value } => Ok(value
+            .into_pyobject(py)
+            .map(|bound| bound.to_owned())?
+            .unbind()
+            .into_any()),
+        CellValue::Error { value } => Ok(Py::new(
+            py,
+            PyCellError {
+                code: value.as_str().to_string(),
+            },
+        )?
+        .into_any()),
+    }
+}
+
 #[pyclass(module = "betteroffice_xlsx", name = "Workbook")]
 pub struct PyWorkbook {
     inner: CoreWorkbook,
 }
 
 impl PyWorkbook {
+    fn proposal_error(&self, error: CoreError) -> PyErr {
+        match error {
+            CoreError::StaleProposal(cells) => {
+                let sheet_ids = self
+                    .inner
+                    .sheet_info()
+                    .map(|info| info.sheet_ids)
+                    .unwrap_or_default();
+                stale_proposal_error(
+                    CoreError::StaleProposal(cells.clone()).to_string(),
+                    cells,
+                    &sheet_ids,
+                )
+            }
+            other => map_error(other),
+        }
+    }
+
     /// Copies first: a borrow of a Python buffer cannot cross `detach`.
     fn open_bytes(
         py: Python<'_>,
@@ -637,6 +814,11 @@ impl PyWorkbook {
         self.inner.sheet_count()
     }
 
+    #[getter]
+    fn sheet_ids(&self) -> Vec<String> {
+        self.inner.sheet_ids()
+    }
+
     fn sheet_index(&self, sheet: &Bound<'_, PyAny>) -> PyResult<usize> {
         self.resolve_sheet(sheet).map(|sheet| sheet.0 as usize)
     }
@@ -662,25 +844,9 @@ impl PyWorkbook {
         let sheet = self.resolve_sheet(sheet)?;
         let cell = parse_cell(address)?;
         let sheet = self.inner.sheet(sheet).map_err(map_error)?;
-        let Some(found) = sheet.cell(cell) else {
-            return Ok(py.None());
-        };
-        match &found.value {
-            CellValue::Empty => Ok(py.None()),
-            CellValue::Number { value } => Ok(value.into_pyobject(py)?.unbind().into_any()),
-            CellValue::Text { value } => Ok(value.into_pyobject(py)?.unbind().into_any()),
-            CellValue::Bool { value } => Ok(value
-                .into_pyobject(py)
-                .map(|bound| bound.to_owned())?
-                .unbind()
-                .into_any()),
-            CellValue::Error { value } => Ok(Py::new(
-                py,
-                PyCellError {
-                    code: value.as_str().to_string(),
-                },
-            )?
-            .into_any()),
+        match sheet.cell(cell) {
+            Some(found) => py_cell_value(py, &found.value),
+            None => Ok(py.None()),
         }
     }
 
@@ -699,19 +865,27 @@ impl PyWorkbook {
     }
 
     /// Takes what a user would type; returns whether anything changed.
-    #[pyo3(signature = (sheet, address, value, *, now_serial = None))]
+    #[pyo3(signature = (sheet, address, value, *, now_serial = None, **options))]
     fn set(
         &mut self,
         sheet: &Bound<'_, PyAny>,
         address: &str,
         value: &str,
         now_serial: Option<f64>,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyMutation> {
+        let protection = protected_sheets(options)?;
         let sheet = self.resolve_sheet(sheet)?;
         let cell = parse_cell(address)?;
         let result = self
             .inner
-            .edit_cell(sheet, cell, value, CalculationOptions { now_serial })
+            .edit_cell_with_protection(
+                sheet,
+                cell,
+                value,
+                CalculationOptions { now_serial },
+                protection,
+            )
             .map_err(map_error)?;
         Ok(PyMutation::from_core(&self.inner, &result))
     }
@@ -769,10 +943,11 @@ impl PyWorkbook {
             _ => return Err(invalid()),
         };
         let options = RenderOptions {
+            range: None,
             scale,
             max_width,
             max_height,
-            ..Default::default()
+            fonts: betteroffice_xlsx::FontPolicy::Strict,
         };
         let rendered = py
             .detach(|| self.inner.render_png(target, &options))
@@ -801,6 +976,7 @@ impl PyWorkbook {
             scale,
             max_width,
             max_height,
+            fonts: betteroffice_xlsx::FontPolicy::Strict,
         };
         let rendered = py
             .detach(|| self.inner.render_sheet(sheet, &options))
@@ -960,13 +1136,15 @@ impl PyWorkbook {
     }
 
     /// Write many cells as one undo step.
-    #[pyo3(signature = (sheet, edits, *, now_serial = None))]
+    #[pyo3(signature = (sheet, edits, *, now_serial = None, **options))]
     fn set_many(
         &mut self,
         sheet: &Bound<'_, PyAny>,
         edits: Vec<(String, String)>,
         now_serial: Option<f64>,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyMutation> {
+        let protection = protected_sheets(options)?;
         let sheet = self.resolve_sheet(sheet)?;
         let inputs = edits
             .into_iter()
@@ -974,7 +1152,12 @@ impl PyWorkbook {
             .collect::<PyResult<Vec<_>>>()?;
         let result = self
             .inner
-            .edit_cells(sheet, &inputs, CalculationOptions { now_serial })
+            .edit_cells_with_protection(
+                sheet,
+                &inputs,
+                CalculationOptions { now_serial },
+                protection,
+            )
             .map_err(map_error)?;
         Ok(PyMutation::from_core(&self.inner, &result))
     }
@@ -1145,22 +1328,63 @@ impl PyWorkbook {
         let acceptance = self
             .inner
             .accept_proposal(proposal_id, force, CalculationOptions { now_serial })
-            .map_err(|error| match error {
-                CoreError::StaleProposal(cells) => {
-                    let sheet_ids = self
-                        .inner
-                        .sheet_info()
-                        .map(|info| info.sheet_ids)
-                        .unwrap_or_default();
-                    stale_proposal_error(
-                        CoreError::StaleProposal(cells.clone()).to_string(),
-                        cells,
-                        &sheet_ids,
-                    )
-                }
-                other => map_error(other),
-            })?;
+            .map_err(|error| self.proposal_error(error))?;
         Ok(PyMutation::from_core(&self.inner, &acceptance.mutation))
+    }
+
+    #[pyo3(signature = (proposal_id, *, now_serial = None))]
+    fn preview_proposal(
+        &self,
+        py: Python<'_>,
+        proposal_id: &str,
+        now_serial: Option<f64>,
+    ) -> PyResult<PyProposalPreview> {
+        let preview = py
+            .detach(|| {
+                self.inner
+                    .preview_proposal(proposal_id, CalculationOptions { now_serial })
+            })
+            .map_err(|error| self.proposal_error(error))?;
+        Ok(PyProposalPreview::from_core(&self.inner, preview))
+    }
+
+    #[pyo3(signature = (proposal_id, sheet, *, scale = 1.0, range = None, max_width = None, max_height = None, now_serial = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_proposal(
+        &self,
+        py: Python<'_>,
+        proposal_id: &str,
+        sheet: &Bound<'_, PyAny>,
+        scale: f32,
+        range: Option<&str>,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        now_serial: Option<f64>,
+    ) -> PyResult<PyPng> {
+        let sheet = self.resolve_sheet(sheet)?;
+        let range = range.map(parse_range).transpose()?;
+        let options = RenderOptions {
+            range,
+            scale,
+            max_width,
+            max_height,
+            fonts: betteroffice_xlsx::FontPolicy::Strict,
+        };
+        let rendered = py
+            .detach(|| {
+                self.inner.render_proposal(
+                    proposal_id,
+                    sheet,
+                    &options,
+                    CalculationOptions { now_serial },
+                )
+            })
+            .map_err(|error| self.proposal_error(error))?;
+        Ok(PyPng {
+            data: rendered.bytes,
+            width: rendered.width,
+            height: rendered.height,
+        })
     }
 
     fn version(&self) -> String {
@@ -1315,14 +1539,16 @@ impl PyWorkbook {
 
     /// Set a number format over a range. `format` is one of automatic, text,
     /// number, percent, scientific, currency, date, time, or a custom pattern.
-    #[pyo3(signature = (sheet, range, format, *, now_serial = None))]
+    #[pyo3(signature = (sheet, range, format, *, now_serial = None, **options))]
     fn set_number_format(
         &mut self,
         sheet: &Bound<'_, PyAny>,
         range: &str,
         format: &str,
         now_serial: Option<f64>,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyMutation> {
+        let protection = protected_sheets(options)?;
         let sheet = self.resolve_sheet(sheet)?;
         let range = parse_range(range)?;
         let format = match format.to_ascii_lowercase().as_str() {
@@ -1340,7 +1566,13 @@ impl PyWorkbook {
         };
         let result = self
             .inner
-            .set_range_number_format(sheet, range, format, CalculationOptions { now_serial })
+            .set_range_number_format_with_protection(
+                sheet,
+                range,
+                format,
+                CalculationOptions { now_serial },
+                protection,
+            )
             .map_err(map_error)?;
         Ok(PyMutation::from_core(&self.inner, &result))
     }
@@ -1349,11 +1581,11 @@ impl PyWorkbook {
     /// left as they are.
     #[pyo3(signature = (
         sheet, range, *,
-        bold = None, italic = None, strikethrough = None,
+        bold = None, italic = None, underline = None, strikethrough = None,
         font_family = None, font_size = None,
         text_color = None, fill_color = None,
         horizontal_alignment = None, vertical_alignment = None, text_wrapping = None,
-        now_serial = None
+        now_serial = None, **options
     ))]
     #[allow(clippy::too_many_arguments)]
     fn set_style(
@@ -1362,6 +1594,7 @@ impl PyWorkbook {
         range: &str,
         bold: Option<bool>,
         italic: Option<bool>,
+        underline: Option<bool>,
         strikethrough: Option<bool>,
         font_family: Option<String>,
         font_size: Option<f64>,
@@ -1371,7 +1604,9 @@ impl PyWorkbook {
         vertical_alignment: Option<String>,
         text_wrapping: Option<String>,
         now_serial: Option<f64>,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyMutation> {
+        let protection = protected_sheets(options)?;
         let sheet = self.resolve_sheet(sheet)?;
         let range = parse_range(range)?;
 
@@ -1412,6 +1647,7 @@ impl PyWorkbook {
         let patch = StylePatch {
             bold,
             italic,
+            underline,
             strikethrough,
             font_family,
             font_size,
@@ -1425,7 +1661,13 @@ impl PyWorkbook {
         };
         let result = self
             .inner
-            .patch_range_style(sheet, range, patch, CalculationOptions { now_serial })
+            .patch_range_style_with_protection(
+                sheet,
+                range,
+                patch,
+                CalculationOptions { now_serial },
+                protection,
+            )
             .map_err(map_style_error)?;
         Ok(PyMutation::from_core(&self.inner, &result))
     }
@@ -1466,6 +1708,7 @@ fn render_xlsx_markdown_json(py: Python<'_>, content: &str, options: &str) -> Py
 #[pymodule]
 fn _betteroffice_xlsx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(python_common::decode_font_face, module)?)?;
+    module.add_function(wrap_pyfunction!(python_common::font_substitute, module)?)?;
     module.add_function(wrap_pyfunction!(python_common::font_packs, module)?)?;
     let py = module.py();
     python_common::install_font_packs(py)?;
@@ -1478,6 +1721,8 @@ fn _betteroffice_xlsx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyHistory>()?;
     module.add_class::<PyProposal>()?;
     module.add_class::<PyProposedEdit>()?;
+    module.add_class::<PyProposalPreview>()?;
+    module.add_class::<PyPreviewedCell>()?;
     module.add("XlsxError", py.get_type::<XlsxError>())?;
     module.add("ParseError", py.get_type::<ParseError>())?;
     module.add("RangeError", py.get_type::<RangeError>())?;

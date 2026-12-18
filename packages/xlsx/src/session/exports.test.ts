@@ -1,9 +1,12 @@
-import { beforeAll, expect, spyOn, test } from 'bun:test';
+import { beforeAll, expect, mock, spyOn, test } from 'bun:test';
 import { readFile } from 'node:fs/promises';
+import * as fonts from '@betteroffice/fonts';
 import JSZip from 'jszip';
 import { createInProcessPair } from '../../../../shared/office-session/testing/inProcessTransport';
 import { isHostMessage } from '../../../../shared/office-session/protocol';
+import { xlsxSessionPaint, xlsxSessionPaintOf } from '../../../../shared/office-session/xlsxSessionPaint';
 import type { XlsxExportResult } from '../exports';
+import { engineKind } from '../wasm/engine';
 import * as wasm from '../wasm/loader';
 import { createWorkbookSession } from './client';
 import { createWorkbookSessionHost } from './host';
@@ -42,6 +45,149 @@ async function opened() {
   const session = await createWorkbookSession(bytes, {}, pair.client);
   return { session, transferred };
 }
+
+test('session paint keeps retained frames and per-paint pixels, yields to edits and isolates export families', async () => {
+  const family = 'Synthetic Workbook Typeface';
+  const workbook = wasm.openWorkbook(bytes);
+  let source: Uint8Array;
+  try {
+    workbook.editCell(0, 0, 0, 'AliasProbe');
+    workbook.patchRangeStyle(0, 'A1', { fontFamily: family });
+    source = workbook.save();
+  } finally { workbook.dispose(); }
+  const pair = createInProcessPair();
+  const faces = new Set<FontFace>();
+  const aliases: string[] = [];
+  const paintFonts = {
+    add(face: FontFace) {
+      faces.add(face);
+      aliases.push(face.family);
+      return this as unknown as FontFaceSet;
+    },
+    delete(face: FontFace) { return faces.delete(face); },
+  };
+  createWorkbookSessionHost(pair.host, { paintFonts });
+  const options = { png: true, [xlsxSessionPaint]: true };
+  const session = await createWorkbookSession(source, options, pair.client);
+  const originalFace = globalThis.FontFace;
+  const originalCanvas = globalThis.OffscreenCanvas;
+  const drawn = new Map<number, string>();
+  let startFont!: () => void;
+  let releaseFont!: () => void;
+  const fontStarted = new Promise<void>((resolve) => { startFont = resolve; });
+  const fontReleased = new Promise<void>((resolve) => { releaseFont = resolve; });
+  let first = true;
+  class TestFace {
+    constructor(readonly family: string) {}
+    async load() {
+      if (first) {
+        first = false;
+        startFont();
+        await fontReleased;
+      }
+      return this;
+    }
+  }
+  class TestCanvas {
+    private texts: string[] = [];
+    constructor(readonly width: number, readonly height: number) {}
+    getContext() {
+      const noop = () => {};
+      const { texts, width } = this;
+      let font = '';
+      return {
+        get font() { return font; },
+        set font(value) { font = value; },
+        canvas: this,
+        save: noop, restore: noop, beginPath: noop, setTransform: noop, rect: noop, clip: noop,
+        clearRect: noop, fillRect: noop, setLineDash: noop, moveTo: noop, lineTo: noop, stroke: noop,
+        measureText: (text: string) => ({ width: text.length * 5 }),
+        getImageData: () => ({ data: new Uint8ClampedArray(this.width * this.height * 4) }),
+        fillText(text: string) {
+          if (text === 'AliasProbe') drawn.set(width, this.font);
+          texts.push(text, this.font);
+        },
+      };
+    }
+    convertToBlob() { return Promise.resolve(new Blob(this.texts, { type: 'image/png' })); }
+  }
+  globalThis.FontFace = TestFace as unknown as typeof FontFace;
+  globalThis.OffscreenCanvas = TestCanvas as unknown as typeof OffscreenCanvas;
+  try {
+    const print = () => session.call.printDisplayList(0, 'A1:B1', metrics, true);
+    const pngFonts = () => session.call.renderPngFonts({ sheet: 0, range: 'A1:B1' });
+    const png = () => session.call.renderPng({ sheet: 0, range: 'A1:B1' }, { fonts: [] });
+    const frame = await session.call.frame(viewport);
+    for (let i = 0; i < 13; i++) await session.call.frame(viewport);
+    const beforePng = await png();
+    expect(beforePng.byteLength).toBeGreaterThan(0);
+    const paint = xlsxSessionPaintOf(session)!;
+    const readers = [1, 2].map((id) => {
+      const data = new Uint8Array([id]).buffer;
+      const painting = paint.paint(frame.displayList, { width: 120 + id, height: 48, scale: 1, attributes: {}, faces: [id],
+        addedFaces: [[id, { family: ' Synthetic   Workbook Typeface ', bytes: data, descriptors: {} }]],
+        scriptFamilies: [], textStyles: [], images: [],
+      }, [data]);
+      void painting.catch(() => {});
+      expect(data.byteLength).toBe(0);
+      return painting;
+    });
+    await fontStarted;
+    const edit = session.submit({ ...session.commandIdentity, basis: session.confirmedBasis, seq: 1,
+      kind: 'editCell', payload: { args: [1, 0, 0, '17'] } });
+    const wait = setTimeout(releaseFont, 1_000);
+    const outputs = () => Promise.all([session.call.exportStructured(), session.call.exportMarkdown(), print(), pngFonts()]);
+    let before: Awaited<ReturnType<typeof outputs>> | undefined;
+    try {
+      expect(await Promise.race([edit, fontReleased])).toMatchObject({ status: 'applied' });
+      before = await outputs();
+    } finally {
+      clearTimeout(wait);
+      releaseFont();
+    }
+    const [firstPixels, secondPixels] = await Promise.all(readers);
+    expect(firstPixels).toMatchObject({ width: 121, height: 48, fontBytes: 1 });
+    expect(secondPixels).toMatchObject({ width: 122, height: 48, fontBytes: 1 });
+    expect(aliases).toHaveLength(2);
+    for (const [index, alias] of aliases.entries()) {
+      expect(alias).toMatch(/^bo-xlsx-worker-font-[a-f0-9]+-v\d+$/);
+      expect(drawn.get(121 + index)).toContain(`"${alias}"`);
+    }
+    expect(new Set(aliases).size).toBe(2);
+    expect(faces.size).toBe(1);
+    expect(await png()).toEqual(beforePng);
+    expect(JSON.stringify((await session.call.frame(viewport)).displayList)).not.toContain('bo-xlsx-worker-font-');
+    const after = await outputs();
+    expect(after).toEqual(before);
+    expect(JSON.stringify(after)).not.toContain('bo-xlsx-worker-font-');
+    const saved = await JSZip.loadAsync(await session.save());
+    expect(await saved.file('xl/styles.xml')!.async('string')).toContain(family);
+    for (const part of saved.file(/\.(xml|rels)$/)) expect(await part.async('string')).not.toContain('bo-xlsx-worker-font-');
+  } finally {
+    releaseFont();
+    globalThis.FontFace = originalFace;
+    globalThis.OffscreenCanvas = originalCanvas;
+    await session.dispose();
+  }
+});
+
+test('a default workbook session has no worker paint method', async () => {
+  const pair = createInProcessPair();
+  const paintFonts = mock(() => undefined);
+  createWorkbookSessionHost(pair.host, { get paintFonts() { return paintFonts(); } });
+  const session = await createWorkbookSession(bytes, {}, pair.client);
+  try {
+    expect(xlsxSessionPaintOf(session)).toBeUndefined();
+    const reply = new Promise((resolve) => {
+      pair.client.listen((message) => {
+        if (isHostMessage(message) && message.kind === 'reply' && message.id === 99) resolve(message);
+      });
+    });
+    pair.client.post({ protocol: 1, kind: 'call', id: 99, method: 'paintSessionFrame', args: [] });
+    expect(await reply).toMatchObject({ ok: false, error: { message: 'Unknown session method: paintSessionFrame' } });
+    expect(paintFonts).not.toHaveBeenCalled();
+  } finally { await session.dispose(); }
+});
 
 test('structured and Markdown exports match stored results, anchors and limits after edits', async () => {
   const { session } = await opened();
@@ -203,6 +349,55 @@ test('PNG and print exports use the requested sheet after edits without navigati
     expect((await session.call.frame(viewport)).sheet).toBe(before.activeSheet);
     expect(session.failure).toBeUndefined();
   } finally { main.dispose(); await session.dispose(); }
+});
+
+test.skipIf(engineKind === 'native')('workbook range PNG rejects an unavailable default face and paints with a supplied face', async () => {
+  const handle = wasm.openWorkbook(bytes);
+  const unavailable = spyOn(fonts, 'loadBundledFontBytes').mockRejectedValue(new Error('offline'));
+  const painted: Array<{ text: string; bytes?: Uint8Array }> = [];
+  class Face {
+    constructor(public family: string, public source: ArrayBuffer) {}
+    load() { return Promise.resolve(this); }
+  }
+  const held = new Set<Face>();
+  const matchingFaces = (font: string) => [...held].filter(({ family }) => font.includes(`"${family}"`));
+  class Canvas {
+    getContext() {
+      return new Proxy({} as Record<string, unknown>, {
+        get(target, property) {
+          if (property === 'measureText') return (text: string) => ({ width: text.length });
+          if (property === 'fillText') return (text: string) => {
+            const [face] = matchingFaces(String(target.font));
+            painted.push({ text, bytes: face && new Uint8Array(face.source) });
+          };
+          return target[property as string] ?? (() => {});
+        },
+      });
+    }
+    convertToBlob() { return Promise.resolve(new Blob(['png'], { type: 'image/png' })); }
+  }
+  const scope = globalThis as Record<string, unknown>;
+  const saved = { document: scope.document, OffscreenCanvas: scope.OffscreenCanvas, FontFace: scope.FontFace, fonts: scope.fonts };
+  Object.assign(scope, { document: undefined, OffscreenCanvas: Canvas, FontFace: Face,
+    fonts: { add: held.add.bind(held), delete: held.delete.bind(held), load: async (font: string) => matchingFaces(font) } });
+  try {
+    handle.editCell(0, 0, 0, 'Total');
+    handle.patchRangeStyle(0, 'A1', { fontFamily: 'Calibri' });
+    const target = { sheet: 0, range: 'A1' };
+    await expect(handle.renderPng(target)).rejects.toMatchObject({
+      name: 'PngExportError', code: 'font-unavailable', message: expect.stringContaining('for Calibri could not load: offline'),
+    });
+    expect(painted).toEqual([]);
+    unavailable.mockClear();
+    const face = { family: 'Calibri', bytes: new Uint8Array([1, 2, 3]) };
+    await expect(handle.renderPng(target, { fonts: [face] })).resolves.toEqual(new TextEncoder().encode('png'));
+    expect(painted).toContainEqual({ text: 'Total', bytes: face.bytes });
+    expect(unavailable).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(scope, saved);
+    unavailable.mockRestore();
+    handle.dispose();
+  }
 });
 
 test('PNG unavailability is typed and leaves the session usable', async () => {

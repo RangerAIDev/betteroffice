@@ -28,7 +28,9 @@ const bytes = () => new Uint8Array(fixture);
 const normalized = (json: string): unknown => JSON.parse(json.replace(/[0-9a-f]{16}-\d+/g, '<version>'));
 
 type Snapshot = {
-  slides: { id: string; shapes: { textStories: { id: string }[] }[] }[];
+  slides: { id: string; shapes: {
+    id: string; x: number; y: number; width: number; height: number; textStories: { id: string }[];
+  }[] }[];
 };
 
 let wasmMemory: WebAssembly.Memory;
@@ -125,6 +127,12 @@ function runScript(engine: Engine) {
     const story = doc.storyJson(JSON.stringify({ storyId: id }));
     const withKeys = renderer.snapshotWithLayoutKeysJson(doc);
     const slides = (JSON.parse(snapshot) as Snapshot).slides;
+    const shape = slides[0]!.shapes[0]!;
+    const preview = renderer.previewShapeRectJson(doc, {
+      slideId: slides[0]!.id, shapeId: shape.id,
+      x: shape.x + 1000, y: shape.y + 2000, width: shape.width + 3000, height: shape.height + 4000,
+    });
+    expect(normalized(doc.snapshotJson())).toEqual(normalized(snapshot));
     const layouts = slides.map((slide, index) => {
       const layout = renderer.layoutSlideJson(doc, index);
       const hit = renderer.hitTestJson(40.5, 40.25);
@@ -160,7 +168,7 @@ function runScript(engine: Engine) {
     return {
       json: {
         snapshot: normalized(snapshot), metadata: normalized(metadata), content: normalized(content),
-        story: normalized(story), withKeys: normalized(withKeys), layouts,
+        story: normalized(story), withKeys: normalized(withKeys), preview: normalized(preview), layouts,
         anchor: normalized(anchor), resolved: normalized(resolved), movedAnchor: normalized(movedAnchor),
         edited: normalized(edited), applied: normalized(applied),
         structured: normalized(structured), markdown: normalized(markdown), undone: normalized(undone),
@@ -309,6 +317,37 @@ describe('pptx native engine parity', () => {
       }
     };
     expect(run(native)).toEqual(run(wasm));
+  });
+
+  test('text typed at the end of a run with explicit default formatting stays in that run on native and wasm', async () => {
+    const zip = new JSZip();
+    const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const ns = `xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${rel}"`;
+    zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>');
+    zip.file('_rels/.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="ppt/presentation.xml"/></Relationships>`);
+    zip.file('ppt/presentation.xml', `<p:presentation ${ns}><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>`);
+    zip.file('ppt/_rels/presentation.xml.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/slide" Target="slides/slide1.xml"/></Relationships>`);
+    const paragraph = '<a:p><a:r><a:rPr lang="en-US" sz="1800" b="0" i="0" u="none" strike="noStrike" baseline="0" dirty="0"><a:latin typeface="Arial"/></a:rPr><a:t>Hello</a:t></a:r><a:endParaRPr lang="en-GB" dirty="0"/></a:p>';
+    const slide = `<p:sld ${ns}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Text"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="6000000" cy="1200000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>${paragraph}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
+    zip.file('ppt/slides/slide1.xml', slide);
+    const input = await zip.generateAsync({ type: 'uint8array' });
+    type Story = { id: string; paragraphs: { runs: { text: string; style: unknown }[] }[] };
+    const run = (engine: Engine) => {
+      const doc = engine.PptxDocument.openCollaborative(input.slice(), 7);
+      try {
+        const snapshot = JSON.parse(doc.snapshotJson()) as { slides: { shapes: { textStories: Story[] }[] }[] };
+        const story = snapshot.slides[0]!.shapes.flatMap((shape) => shape.textStories)[0]!;
+        expect(story.paragraphs.map((entry) => entry.runs.map((item) => item.text))).toEqual([['Hello']]);
+        doc.insertTextJson(JSON.stringify({ storyId: story.id, index: 5, text: '_X_', style: story.paragraphs[0]!.runs[0]!.style }));
+        return doc.saveBytes();
+      } finally {
+        doc.free();
+      }
+    };
+    const savedSlide = async (zipped: Uint8Array) => (await JSZip.loadAsync(zipped)).file('ppt/slides/slide1.xml')!.async('string');
+    const expected = slide.replace('<a:t>Hello</a:t>', '<a:t>Hello_X_</a:t>');
+    expect(await savedSlide(run(wasm))).toBe(expected);
+    expect(await savedSlide(run(native))).toBe(expected);
   });
 
   test('browser coverage fallback is opt-in and toggles equally in native and wasm', () => {
@@ -860,4 +899,126 @@ test('standalone font preflight has native and wasm parity on synthetic bytes', 
   expect(JSON.parse(nativePreflight(bytes, 0))).toEqual(expected);
   const invalid = new Uint8Array([1, 2, 3]);
   expectThrownParity(() => wasmFontPreflight(invalid, 0), () => nativePreflight(invalid, 0));
+});
+
+test('native and wasm decode standard WOFF2 to the reference font', () => {
+  const bytes = new Uint8Array(readFileSync(new URL('../../crates/betteroffice-fonts/tests/fixtures/Synthetic-Regular.woff2', import.meta.url)));
+  for (const engine of [wasm, native]) {
+    const { font, payload } = engine.decodeFontFace(bytes, 'woff2');
+    expect(new Bun.CryptoHasher('sha256').update(font).digest('hex')).toBe('82f68c00d05d85acb6393df3a6ced1b89cd44bb879b505b69eff507236209cd0');
+    expect(payload).toBeUndefined();
+  }
+});
+
+describe('host WOFF2 faces', () => {
+  const face = (name: string) => new Uint8Array(readFileSync(new URL(
+    `../../crates/betteroffice-fonts/tests/fixtures/${name}`, import.meta.url,
+  )));
+
+  test('oversized WOFF2 is rejected with a resource limit error', () => {
+    const renderer = new native.PptxRenderer();
+    try {
+      const oversized = new Uint8Array(64 * 1024 * 1024 + 1);
+      oversized.set(new TextEncoder().encode('wOF2'));
+      for (const register of ['registerFont', 'registerFallbackFont'] as const) {
+        const failure = caughtValue(() => renderer[register]('Synthetic Host', false, false, oversized));
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).name).toBe('PptxResourceLimitError');
+        expect((failure as Error).message).toBe('render resource limit exceeded: font exceeds 67108864 bytes');
+      }
+    } finally {
+      renderer.free();
+    }
+  });
+
+  test('corrupt WOFF2 is rejected and the renderer can still register a TTF', () => {
+    const renderer = new native.PptxRenderer();
+    try {
+      const corrupt = face('Synthetic-Regular.woff2').subarray(0, 64);
+      for (const register of ['registerFont', 'registerFallbackFont'] as const) {
+        const error = caughtValue(() => renderer[register]('Synthetic Host', false, false, corrupt));
+        expect(error).toBe('font error: font parse error: Invalid sfnt version 0x774F4632');
+      }
+      const ttf = face('Synthetic-Regular.ttf');
+      expect(renderer.registerFont('Synthetic Host', false, false, ttf)).toBeGreaterThanOrEqual(0);
+    } finally {
+      renderer.free();
+    }
+  });
+
+  function overExpandingWoff2(bytes: Uint8Array): Uint8Array {
+    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    expect(header.getUint32(28)).toBe(0);
+    expect(header.getUint32(40)).toBe(0);
+    let offset = 48;
+    for (let table = 0; table < header.getUint16(12); table++) {
+      const flags = bytes[offset++]!;
+      const tag = flags & 0x3f;
+      const version = flags >>> 6;
+      if (tag === 63) offset += 4;
+      const start = offset;
+      while ((bytes[offset++]! & 0x80) !== 0) {}
+      if (tag === 10 && version === 0) {
+        const origLength64MiBPlusOne = [0xa0, 0x80, 0x80, 0x01];
+        const patched = new Uint8Array(bytes.length + origLength64MiBPlusOne.length - (offset - start));
+        patched.set(bytes.subarray(0, start));
+        patched.set(origLength64MiBPlusOne, start);
+        patched.set(bytes.subarray(offset), start + origLength64MiBPlusOne.length);
+        new DataView(patched.buffer).setUint32(8, patched.length);
+        return patched;
+      }
+      if ((tag === 11 && version === 0) || (tag === 3 && version === 1)) {
+        while ((bytes[offset++]! & 0x80) !== 0) {}
+      }
+    }
+    throw new Error('Expected transformed glyf in the synthetic WOFF2 fixture');
+  }
+
+  test('over-expanding WOFF2 is rejected and the renderer can still register a TTF', () => {
+    const overExpanding = overExpandingWoff2(face('Synthetic-Regular.woff2'));
+    expect(overExpanding.length).toBeLessThan(64 * 1024 * 1024);
+    expect(() => native.decodeFontFace(overExpanding, 'woff2'))
+      .toThrow(/^font face WOFF2 reconstruction failed$/);
+    const renderer = new native.PptxRenderer();
+    try {
+      const ttf = face('Synthetic-Regular.ttf');
+      for (const register of ['registerFont', 'registerFallbackFont'] as const) {
+        const error = caughtValue(() => renderer[register]('Synthetic Host', false, false, overExpanding));
+        expect(error).toBe('font error: font parse error: Invalid sfnt version 0x774F4632');
+        expect(renderer[register]('Synthetic Host', false, false, ttf)).toBeGreaterThanOrEqual(0);
+      }
+    } finally {
+      renderer.free();
+    }
+  });
+
+  const layoutWith = (engine: Engine, register: 'registerFont' | 'registerFallbackFont', font: Uint8Array) => {
+    const doc = engine.PptxDocument.openCollaborative(bytes(), 7);
+    const renderer = new engine.PptxRenderer();
+    try {
+      const slideId = (JSON.parse(doc.snapshotJson()) as Snapshot).slides[0].id;
+      const { shapeId } = JSON.parse(doc.addTextBoxJson(JSON.stringify({ slideId, draft: {
+        name: 'Host face', rect: { x: 100000, y: 100000, width: 3000000, height: 1000000 },
+        text: 'ABC CBA', style: { fontFamily: 'Synthetic Host', fontSizePt: 18, color: '#000000' },
+      } }))) as { shapeId: string };
+      const fontId = renderer[register]('Synthetic Host', false, false, font);
+      const list = JSON.parse(renderer.layoutSlideJson(doc, 0)) as SlideDisplayList;
+      const runs = list.primitives.filter((primitive) => primitive.kind === 'textBox' && primitive.shapeId === shapeId)
+        .flatMap((box) => box.kind === 'textBox' ? box.lines.flatMap((line) => line.runs) : []);
+      return { fontId, runs };
+    } finally {
+      renderer.free();
+      doc.free();
+    }
+  };
+
+  for (const register of ['registerFont', 'registerFallbackFont'] as const) {
+    test(`${register} takes a WOFF2 face and lays it out like the decoded face in wasm`, () => {
+      const reference = layoutWith(wasm, register, face('Synthetic-Regular.ttf'));
+      const nativeWoff2 = layoutWith(native, register, face('Synthetic-Regular.woff2'));
+      expect(reference.runs.length).toBeGreaterThan(0);
+      expect(reference.runs.every((run) => run.fontId === reference.fontId)).toBe(true);
+      expect(nativeWoff2.runs).toEqual(reference.runs);
+    });
+  }
 });

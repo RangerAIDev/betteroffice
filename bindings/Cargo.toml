@@ -1,5 +1,5 @@
 [workspace]
-members = ["*-native", "python-*"]
+members = ["*-native", "python-common", "python-docx", "python-pptx", "python-vsdx", "python-xlsx"]
 resolver = "3"
 
 [profile.release]
@@ -7,6 +7,10 @@ opt-level = 3
 lto = true
 
 [profile.hooks]
+inherits = "release"
+lto = false
+
+[profile.gate]
 inherits = "release"
 lto = false
 

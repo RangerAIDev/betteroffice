@@ -6,7 +6,7 @@ use crate::block::BlockContent;
 use crate::borders::{Borders, parse_border_spec};
 use crate::formatting::{
     CellMargins, ConditionalFormatStyle, FloatingTableProperties, TableCellFormatting,
-    TableFormatting, TableLook, TableMeasurement, TableRowFormatting,
+    TableFormatting, TableLook, TableMeasurement, TableRowFormatting, boolean_child,
 };
 use crate::inline::{InlineNode, RunContent};
 use crate::paragraph::{ParagraphContent, RawAttribute, TrackedChangeInfo};
@@ -230,12 +230,22 @@ pub fn parse_document_shading(element: Option<&XmlElement>) -> Option<ShadingPro
 pub fn parse_document_table_look(element: Option<&XmlElement>) -> Option<TableLook> {
     let element = element?;
     let mut look = TableLook::default();
+    let named = [
+        "firstRow",
+        "lastRow",
+        "firstColumn",
+        "lastColumn",
+        "noHBand",
+        "noVBand",
+    ]
+    .into_iter()
+    .any(|attribute| element.attribute(Some("w"), attribute).is_some());
     if let Some(raw) = element
         .attribute(Some("w"), "val")
         .filter(|value| !value.is_empty())
     {
         look.value = Some(raw.chars().take(8).collect());
-        if let Some(bits) = parse_javascript_hex_prefix(raw) {
+        if let Some(bits) = parse_javascript_hex_prefix(raw).filter(|_| !named) {
             look.first_row = Some(bits & 0x0020 != 0);
             look.last_row = Some(bits & 0x0040 != 0);
             look.first_column = Some(bits & 0x0080 != 0);
@@ -477,8 +487,8 @@ pub fn parse_document_table_row_properties(
             .filter(|value| matches!(*value, "auto" | "atLeast" | "exact"))
             .map(str::to_owned);
     }
-    formatting.header = true_child(element, "tblHeader");
-    formatting.cant_split = true_child(element, "cantSplit");
+    formatting.header = boolean_child(element, "tblHeader");
+    formatting.cant_split = boolean_child(element, "cantSplit");
     formatting.justification =
         child_attribute_in(element, "jc", "val", &["left", "center", "right"]);
     formatting.hidden = true_child(element, "hidden");
@@ -1099,7 +1109,7 @@ mod tests {
         assert_eq!(borders.tl2br.unwrap().style, "dashed");
         let look = parsed.look.unwrap();
         assert_eq!(look.first_row, Some(false));
-        assert_eq!(look.no_v_band, Some(true));
+        assert_eq!(look.no_v_band, None);
         let fill = parsed.shading.unwrap().fill.unwrap();
         assert_eq!(fill.rgb, None);
         assert_eq!(fill.theme_color.as_deref(), Some("accent1"));
@@ -1137,6 +1147,26 @@ mod tests {
         let structural = parse_table_cell_structural_change(Some(&cell)).unwrap();
         assert_eq!(structural.v_merge.as_deref(), Some("rest"));
         assert_eq!(structural.v_merge_orig, None);
+    }
+
+    #[test]
+    fn row_header_and_cant_split_read_every_on_off_spelling() {
+        for (attribute, expected) in [
+            (r#" w:val="0""#, false),
+            (r#" w:val="false""#, false),
+            (r#" w:val="off""#, false),
+            (r#" w:val="1""#, true),
+            (r#" w:val="true""#, true),
+            (r#" w:val="on""#, true),
+            ("", true),
+        ] {
+            let row = root(&format!(
+                r#"<w:trPr xmlns:w="w"><w:cantSplit{attribute}/><w:tblHeader{attribute}/></w:trPr>"#
+            ));
+            let parsed = parse_document_table_row_properties(Some(&row)).unwrap_or_default();
+            assert_eq!(parsed.header, Some(expected), "{attribute}");
+            assert_eq!(parsed.cant_split, Some(expected), "{attribute}");
+        }
     }
 
     #[test]

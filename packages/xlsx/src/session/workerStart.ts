@@ -6,7 +6,12 @@ import { engineKind } from '../wasm/engine';
 import { initWasm } from '../wasm/loader';
 import { createWorkbookSessionHost } from './host';
 
+const WORKER_STARTED = Symbol.for('betteroffice.xlsx.worker.started');
+
 export function startSessionWorker(scope: SessionScope): void {
+  const flags = scope as unknown as Record<symbol, unknown>;
+  if (flags[WORKER_STARTED]) return;
+  flags[WORKER_STARTED] = true;
   const transport = createScopeTransport(scope);
   let module: WebAssembly.Module | undefined;
   let retainedHydration = false;
@@ -38,6 +43,10 @@ export function startSessionWorker(scope: SessionScope): void {
       return initializeLean(input);
     },
     wasmModule: () => module,
+    get paintFonts() {
+      return typeof OffscreenCanvas === 'function' && typeof FontFace === 'function'
+        ? (scope as SessionScope & { fonts?: FontFaceSet }).fonts : undefined;
+    },
   });
   Object.assign(globalThis, { __betterofficeEngineProgress: () => host.progress() });
 }

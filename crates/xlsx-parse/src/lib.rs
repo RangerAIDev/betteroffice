@@ -11,9 +11,12 @@ mod header_footer;
 #[cfg(test)]
 mod header_footer_tests;
 mod inventory;
+mod merges;
 mod package;
 mod package_facts;
+mod page_setup;
 mod patch;
+mod pictures;
 mod read;
 mod reference;
 mod rich_text;
@@ -22,6 +25,8 @@ mod rich_text_tests;
 #[cfg(any(test, feature = "test-oracle"))]
 mod save_oracle;
 mod styles;
+mod table_style;
+mod table_style_presets;
 mod tree;
 mod write;
 mod xml;
@@ -29,13 +34,15 @@ mod xml;
 pub use axis::SheetAxes;
 pub use chart::{
     ChartMetadata, ChartRefresh, ChartRefreshPlan, ChartSeriesInfo, agreed_chart_bytes,
-    chart_bytes, chart_metadata, chart_references, chart_space, conflicting_drawing_anchor,
-    edit_chart, edited_chart_space, is_unwritable_chart_reference, preserved_chart_space,
+    chart_bytes, chart_metadata, chart_references, chart_space, chart_user_shapes,
+    conflicting_drawing_anchor, edit_chart, edited_chart_space, is_unwritable_chart_reference,
+    preserved_chart_space,
 };
 #[cfg(feature = "test-counters")]
 pub use chart::{chart_counters, chart_save_counters, reset_chart_counters};
 pub use drawing_anchors::{
-    GridShift, relationship_part_of, sheet_drawing_targets, sheet_drawings_may_move,
+    GridShift, followed_anchor, relationship_part_of, sheet_drawing_targets,
+    sheet_drawings_may_move,
 };
 pub use facts_codec::{PackageFactsBuilder, PackageFactsEncoder, SNAPSHOT_RECORD_MAX_BYTES};
 pub use formula::translate_formula;
@@ -49,14 +56,21 @@ pub use header_footer::{
 pub use inventory::{
     DrawingObject, DrawingObjectKind, InspectionBudget, SheetInventory, SourceObject,
 };
-pub use package::{PreservedPackage, SheetVisibility, SourceSheetKind};
+pub use package::{
+    PreservedPackage, SheetVisibility, SourceSheetKind, worksheet_has_alternate_content,
+};
 pub use package_facts::{PackageFacts, PackageFactsView};
+pub use page_setup::{
+    PageBreak, PageMargins, PageOrder, PageOrientation, SheetPageSetup, SheetPrintRanges,
+    parse_page_setup, parse_print_ranges,
+};
 pub use patch::{keeps_source, keeps_source_conditional_formats};
+pub use pictures::sheet_pictures;
 #[doc(hidden)]
 pub use read::styles_part_name;
 pub use read::{
-    LegacySheetDimensions, SharedStringCells, SourceCellFacts, parse_workbook,
-    workbook_full_precision,
+    LegacySheetDimensions, SharedStringCells, SourceCellFacts, cf_rule_attribute, parse_workbook,
+    workbook_calculation_settings, workbook_full_precision, workbook_iterate,
 };
 pub use reference::UnpatchableReference;
 pub use rich_text::{MAX_RICH_TEXT_RUNS, MAX_RICH_TEXT_RUNS_PER_ITEM, MAX_RICH_TEXT_STYLE_BYTES};
@@ -68,7 +82,11 @@ pub use styles::legacy_style_reads;
 #[doc(hidden)]
 pub use styles::source_style_xml_markers;
 #[doc(hidden)]
-pub use write::{FragmentFailure, FragmentFailureReason, FragmentKind, PreservedFragmentFailure};
+pub use write::{
+    AlternateContentSources, FragmentFailure, FragmentFailureReason, FragmentKind,
+    PreservedFragmentFailure, serialize_workbook_with_package_and_axes, validate_alternate_content,
+    validate_defined_name_edits_from_workbook_xml,
+};
 pub use write::{
     SaveEdits, SerializedParts, serialize_workbook, serialize_workbook_with_active_sheet,
     serialize_workbook_with_package_and_origins_after_edits,
@@ -111,16 +129,8 @@ pub fn parse_workbook_with_package(
 pub fn parse_workbook_with_owned_package(
     parts: Vec<(String, Vec<u8>)>,
 ) -> Result<ParsedWorkbook, ParseError> {
-    let parsed = read::parse_workbook_indexed(&parts)?;
-    let package = PreservedPackage::capture(
-        parts,
-        &parsed.workbook,
-        parsed.active_sheet,
-        &parsed.shared_string_cells,
-        &parsed.declined_parts,
-        parsed.rich_shared_strings,
-        parsed.cell_facts,
-    )?;
+    let mut parsed = read::parse_workbook_indexed(&parts)?;
+    let package = PreservedPackage::capture(parts, &mut parsed)?;
     Ok(ParsedWorkbook {
         workbook: parsed.workbook,
         active_sheet: parsed.active_sheet,

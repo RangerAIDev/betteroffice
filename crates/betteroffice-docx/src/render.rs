@@ -1,14 +1,24 @@
 //! Server-side rasterization of a display list.
 
+#[cfg(feature = "render-path-counter")]
+use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
 
+use betteroffice_fonts::{FontPolicy, FontSubstitution};
 use docx_layout::display_list::DisplayList;
 use docx_raster::{
     ImageCache, ImageMap, ImageScope, RenderResources, RenderedPage, scoped_image_key,
 };
 use serde_json::Number;
 
+use crate::font::BackstopFonts;
+use crate::render_layout::display_font_chains;
 use crate::{Document, Error, Result};
+
+#[cfg(feature = "render-path-counter")]
+std::thread_local! {
+    static MODEL_RENDERS: Cell<usize> = const { Cell::new(0) };
+}
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGES: usize = 256;
@@ -23,11 +33,15 @@ pub struct PngTarget {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderOptions {
     pub scale: f32,
+    pub fonts: FontPolicy,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { scale: 1.0 }
+        Self {
+            scale: 1.0,
+            fonts: FontPolicy::default(),
+        }
     }
 }
 
@@ -36,7 +50,7 @@ impl Default for RenderOptions {
 /// leaves for the next — behind a `Mutex` so the document stays `Send + Sync`.
 #[derive(Default)]
 pub(crate) struct ImageRegistry {
-    entries: ImageMap,
+    pub(crate) entries: ImageMap,
     cache: Mutex<ImageCache>,
 }
 
@@ -89,70 +103,73 @@ fn page_pixels(number: &Number, scale: f32) -> Option<u32> {
     Some(value.ceil().min(f64::from(u32::MAX)) as u32)
 }
 
+fn validate_scale(options: &RenderOptions) -> Result<()> {
+    if !options.scale.is_finite() || options.scale <= 0.0 {
+        return Err(Error::Render("scale must be finite and positive".into()));
+    }
+    Ok(())
+}
+
 impl Document {
     pub fn render_png(&self, target: PngTarget, options: &RenderOptions) -> Result<RenderedPage> {
-        if !options.scale.is_finite() || options.scale <= 0.0 {
-            return Err(Error::Render("scale must be finite and positive".into()));
+        docx_parse::nesting::with_nesting_stack(self.nesting_depth, || {
+            if !self.renders_from_model() {
+                return self.render_png_saved(target, options);
+            }
+            validate_scale(options)?;
+            let Some(rendered) = self.render_png_from_model(target, options).transpose() else {
+                return self.render_png_saved(target, options);
+            };
+            #[cfg(feature = "render-path-counter")]
+            MODEL_RENDERS.with(|renders| renders.set(renders.get() + 1));
+            rendered
+        })
+    }
+
+    /// The page laid out from the model, or `None` when its conversion failed or omitted content.
+    fn render_png_from_model(
+        &self,
+        target: PngTarget,
+        options: &RenderOptions,
+    ) -> Result<Option<RenderedPage>> {
+        let (converted, aliases, report) =
+            self.model_display_list(options.fonts, &|page| page == target.page)?;
+        let Some((display_list, unreadable)) = converted else {
+            return Ok(None);
+        };
+        if !unreadable.is_empty() {
+            return Ok(None);
         }
-        let bytes = self.save()?;
-        let package = docx_parse::parse_docx_s9_wire(
-            &bytes,
-            docx_parse::S9ParseOptions {
-                detect_variables: false,
-                ..Default::default()
-            },
-        )?
-        .document
-        .package;
-        let engine = docx_edit::EngineSession::new(1);
-        docx_edit::seed_from_docx(engine.doc(), &bytes).map_err(Error::Render)?;
-        let package =
-            serde_json::to_value(package).map_err(|error| Error::Render(error.to_string()))?;
-        let mut request = docx_edit::layout_request::region_layout_request(&package, 24.0);
-        request["measurement"] = docx_edit::layout_request::measurement(&package);
-        let mut fonts = self.fonts.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(feature = "fonts")]
-        {
-            let requirements = engine
-                .layout_font_requirements_json(&request.to_string())
-                .map_err(Error::Render)?;
-            let requirements: Vec<serde_json::Value> = serde_json::from_str(&requirements)
-                .map_err(|error| Error::Render(error.to_string()))?;
-            let requirements: Vec<_> = requirements
-                .iter()
-                .map(|value| docx_layout::measure_blocks::FontRequirement {
-                    key: value["key"].as_str().unwrap_or_default().to_owned(),
-                    family: value["family"].as_str().unwrap_or("Calibri").to_owned(),
-                    bold: value["bold"].as_bool().unwrap_or(false),
-                    italic: value["italic"].as_bool().unwrap_or(false),
-                    scripts: value["scripts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|script| script.as_str().map(str::to_owned))
-                        .collect(),
-                    characters: Default::default(),
-                })
-                .collect();
-            fonts.resolve(&self.font_manager, &requirements)?;
-        }
-        let chains: std::collections::BTreeMap<_, Vec<_>> = fonts
-            .chains
-            .iter()
-            .map(|(key, ids)| (key.clone(), ids.iter().map(|id| id.to_u32()).collect()))
-            .collect();
-        request["measurement"]["fontChains"] = serde_json::json!(chains);
-        let display_list = docx_layout::with_measure_font_store(&mut fonts.store, || {
-            let output = engine
-                .layout_document_with_regions_json(&request.to_string())
-                .map_err(Error::Render)?;
-            let mut output: serde_json::Value =
-                serde_json::from_str(&output).map_err(|error| Error::Render(error.to_string()))?;
-            output["fontChains"] = serde_json::json!(chains);
-            docx_layout::build_display_list_value(&output.to_string()).map_err(Error::Render)
-        })?;
-        drop(fonts);
-        self.render_display_list_scaled(&display_list, target.page, options.scale)
+        self.render_display_list_scaled(&display_list, target.page, options, aliases, Some(report))
+            .map(Some)
+    }
+
+    /// [`Document::render_png`] through a save and a parse of the saved bytes, in every state.
+    // Test hook; not part of the stable API.
+    #[doc(hidden)]
+    pub fn render_png_saved(
+        &self,
+        target: PngTarget,
+        options: &RenderOptions,
+    ) -> Result<RenderedPage> {
+        validate_scale(options)?;
+        self.with_saved_display_list(options.fonts, |display_list, aliases, report| {
+            self.render_display_list_scaled(
+                display_list,
+                target.page,
+                options,
+                aliases,
+                Some(report),
+            )
+        })
+    }
+
+    /// How many [`Document::render_png`] calls on this thread laid out from the model.
+    // Test hook; not part of the stable API.
+    #[cfg(feature = "render-path-counter")]
+    #[doc(hidden)]
+    pub fn model_renders() -> usize {
+        MODEL_RENDERS.with(Cell::get)
     }
 
     /// Supplies bytes for one relationship id the display list left
@@ -179,15 +196,42 @@ impl Document {
         display_list: &DisplayList,
         page_ordinal: usize,
     ) -> Result<RenderedPage> {
-        self.render_display_list_scaled(display_list, page_ordinal, 1.0)
+        self.render_display_list_png_with_options(
+            display_list,
+            page_ordinal,
+            &RenderOptions::default(),
+        )
+    }
+
+    /// [`Document::render_display_list_png`] under `options`, whose `scale` and
+    /// `fonts` apply; the substitutions count the page's text runs.
+    pub fn render_display_list_png_with_options(
+        &self,
+        display_list: &DisplayList,
+        page_ordinal: usize,
+        options: &RenderOptions,
+    ) -> Result<RenderedPage> {
+        validate_scale(options)?;
+        docx_parse::nesting::with_nesting_stack(self.nesting_depth, || {
+            self.render_display_list_scaled(
+                display_list,
+                page_ordinal,
+                options,
+                BackstopFonts::new(),
+                None,
+            )
+        })
     }
 
     fn render_display_list_scaled(
         &self,
         display_list: &DisplayList,
         page_ordinal: usize,
-        scale: f32,
+        options: &RenderOptions,
+        mut aliases: BackstopFonts,
+        report: Option<Vec<FontSubstitution>>,
     ) -> Result<RenderedPage> {
+        let scale = options.scale;
         if let Some(page) = display_list.pages.get(page_ordinal)
             && let (Some(width), Some(height)) = (
                 page_pixels(&page.width, scale),
@@ -196,9 +240,15 @@ impl Document {
         {
             validate_render_size(width, height)?;
         }
-        #[cfg(feature = "fonts")]
-        self.prepare_display_fonts(display_list, page_ordinal)?;
         let mut fonts = self.fonts.lock().unwrap_or_else(PoisonError::into_inner);
+        let page_report = self.prepare_display_fonts(
+            &mut fonts,
+            display_list,
+            page_ordinal,
+            options.fonts,
+            report.is_none(),
+            &mut aliases,
+        )?;
         let mut images = self
             .images
             .cache
@@ -210,8 +260,9 @@ impl Document {
             glyphs,
             ..
         } = &mut *fonts;
-        let resources = RenderResources::new(store, chains, &self.images.entries);
-        docx_raster::render_page_cached_scaled(
+        let chains = display_font_chains(chains, aliases);
+        let resources = RenderResources::new(store, &chains, &self.images.entries);
+        let mut rendered = docx_raster::render_page_cached_scaled(
             display_list,
             page_ordinal,
             &resources,
@@ -219,6 +270,8 @@ impl Document {
             &mut images,
             scale,
         )
-        .map_err(Error::Render)
+        .map_err(Error::Render)?;
+        rendered.substitutions = report.unwrap_or(page_report);
+        Ok(rendered)
     }
 }

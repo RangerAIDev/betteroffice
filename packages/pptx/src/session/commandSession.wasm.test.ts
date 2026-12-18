@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { engineKind } from '../wasm/engine';
 import { sessionWasmFactory, type WasmTestWorker } from '../../../../shared/office-session/testing/wasmWorker';
 import type { ClientMessage } from '../../../../shared/office-session/protocol';
+import type { FontPolicy } from '../../../../shared/pptxDefaultFonts';
 import type { PresentationCommandOpenOptions } from './commandProtocol';
 
 type Client = typeof import('./commandSession');
@@ -22,6 +23,43 @@ function input(worker: WasmTestWorker) {
 function compileRequests(worker: WasmTestWorker) {
   return worker.requests.filter((message) => message.kind === 'wasm-compile');
 }
+
+test.each([
+  ['by default', undefined, () => {}, true],
+  ['with missing page capabilities', true, undefined, false],
+] as const)('the session sends the resolved sliced-font mode %s', async (_, slicedFonts, createImageBitmap, expected) => {
+  const globals = { navigator: { userAgent: 'Chrome/149.0' }, OffscreenCanvas: class {}, createImageBitmap,
+    HTMLCanvasElement: class { transferControlToOffscreen() {} } };
+  const originals = Object.entries(globals).map(([key, value]) => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    return [key, original] as const;
+  });
+  const h = factory();
+  const session = h.client.createPptxWorkerSession(new Uint8Array(), { defaultFonts: false, slicedFonts });
+  try {
+    await session.ready;
+    expect(input(h.workers[0]!)).not.toHaveProperty('fontPolicy');
+    expect(input(h.workers[0]!).slicedFonts === true).toBe(expected);
+  } finally {
+    await session.dispose();
+    for (const [key, original] of originals) {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test('the session carries a bundled font policy in its open request', async () => {
+  const h = factory();
+  const fontPolicy: FontPolicy = { kind: 'bundled', packs: ['latin'], baseUrl: 'https://fonts.example.test/' };
+  const session = h.client.createPptxWorkerSession(new Uint8Array(), Object.assign({ slicedFonts: true }, { fontPolicy }));
+  try {
+    await session.ready;
+    expect(input(h.workers[0]!)).toHaveProperty('fontPolicy', fontPolicy);
+    expect(input(h.workers[0]!)).not.toHaveProperty('slicedFonts');
+  } finally { await session.dispose(); }
+});
 
 describe.skipIf(engineKind === 'native')('peerless session wasm reuse', () => {
   test('compiles before payload copying and open, then reuses the advertised module after disposal', async () => {

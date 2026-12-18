@@ -49,6 +49,7 @@ fn proposal_shape_changes(proposal: &Proposal, slide_id: &str) -> Vec<ProposalSh
             edit,
             ProposalEdit::AddTextBox { .. }
                 | ProposalEdit::AddShape { .. }
+                | ProposalEdit::AddLine { .. }
                 | ProposalEdit::AddPicture { .. }
                 | ProposalEdit::RemoveShape { .. }
                 | ProposalEdit::ReorderShape { .. }
@@ -152,6 +153,7 @@ impl DeckSession {
                     | ProposalEdit::MoveSlide { .. }
                     | ProposalEdit::AddTextBox { .. }
                     | ProposalEdit::AddShape { .. }
+                    | ProposalEdit::AddLine { .. }
                     | ProposalEdit::AddPicture { .. }
                     | ProposalEdit::RemoveShape { .. }
                     | ProposalEdit::ReorderShape { .. }
@@ -436,6 +438,11 @@ fn scoped_capture<T: ReadTxn>(
                 source_part_path.as_deref(),
                 layout_part_path.as_deref(),
             );
+            let context = SlideContext::new(
+                package,
+                source_part_path.as_deref(),
+                layout_part_path.as_deref(),
+            );
             let mut shape = snapshot_shape(
                 &required_map(txn, SHAPES)?,
                 &required_map(txn, crate::STORIES)?,
@@ -443,15 +450,9 @@ fn scoped_capture<T: ReadTxn>(
                 shape_id,
                 &mut HashSet::new(),
                 Some(&theme),
+                &context.source_nodes_by_id(),
             )?;
-            record_inherited(
-                std::slice::from_mut(&mut shape),
-                &SlideContext::new(
-                    package,
-                    source_part_path.as_deref(),
-                    layout_part_path.as_deref(),
-                ),
-            );
+            record_inherited(std::slice::from_mut(&mut shape), &context);
             let text = shape_text(&shape);
             Ok((Some(shape), text))
         }
@@ -479,7 +480,10 @@ fn scoped_stale_targets<T: ReadTxn>(
 
 /// The first (slide_id, shape_id) owning `story_id`, walking each slide's
 /// shape tree in document order like `find_story_shape` over a snapshot.
-fn story_owner<T: ReadTxn>(txn: &T, story_id: &str) -> EditResult<Option<(String, String)>> {
+pub(crate) fn story_owner<T: ReadTxn>(
+    txn: &T,
+    story_id: &str,
+) -> EditResult<Option<(String, String)>> {
     let slides = required_map(txn, SLIDES)?;
     let shapes = required_map(txn, SHAPES)?;
     for slide_id in live_slide_ids(txn)? {
