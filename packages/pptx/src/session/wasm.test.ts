@@ -6,6 +6,7 @@ import {
   createSourceFile, forEachChild, isIdentifier, isNewExpression, isObjectLiteralExpression,
   isPropertyAssignment, isStringLiteral, ScriptTarget, type Node,
 } from 'typescript';
+import { withBrowserFontGlobals } from '../../../fonts/src/fontAssets.test-support';
 import { engineKind } from '../wasm/engine';
 import { isClientMessage } from '../../../../shared/office-session/protocol';
 import { getFontCdnConfiguration, setFontCdnConfiguration } from '../../../../shared/office-session/fontCdn';
@@ -58,24 +59,44 @@ test('keeps worker URLs and options statically evaluable', () => {
   expect(workers).toEqual([{ type: 'module' }]);
 });
 
-describe.skipIf(engineKind === 'native')('presentation session wasm reuse', () => {
-  test('session opens forward only configured font CDN state', async () => {
-    const previous = getFontCdnConfiguration();
-    try {
-      for (const configured of [undefined, { baseUrl: 'https://session-fonts.example/', timeoutMs: 3456 },
-        { baseUrl: false, timeoutMs: 4567 }] as const) {
-        setFontCdnConfiguration(undefined);
-        if (configured) configureFontCdn(configured);
-        const h = factory();
+test('session opens forward only configured font CDN state', async () => {
+  const previous = getFontCdnConfiguration();
+  try {
+    for (const configured of [undefined, { baseUrl: 'https://session-fonts.example/', timeoutMs: 3456 },
+      { baseUrl: false, timeoutMs: 4567 }] as const) {
+      setFontCdnConfiguration(undefined);
+      if (configured) configureFontCdn(configured);
+      const h = factory();
+      const session = await h.client.openPresentationSession(new Uint8Array(), { wasm: h.module });
+      try {
+        if (configured) expect(input(h.workers[0])).toMatchObject({ fontCdn: configured });
+        else expect(input(h.workers[0])).not.toHaveProperty('fontCdn');
+      } finally { await session.dispose(); }
+    }
+  } finally { setFontCdnConfiguration(previous); }
+});
+
+test('PPTX open sends the page default and omits it for a Node host', async () => {
+  const previous = getFontCdnConfiguration();
+  setFontCdnConfiguration(undefined);
+  try {
+    for (const page of [false, true]) {
+      const h = factory();
+      const restore = page ? withBrowserFontGlobals() : () => {};
+      try {
         const session = await h.client.openPresentationSession(new Uint8Array(), { wasm: h.module });
         try {
-          if (configured) expect(input(h.workers[0])).toMatchObject({ fontCdn: configured });
+          if (page) expect(input(h.workers[0])).toMatchObject({
+            fontCdn: { baseUrl: 'https://cdn.jsdelivr.net/npm/', implicit: true },
+          });
           else expect(input(h.workers[0])).not.toHaveProperty('fontCdn');
         } finally { await session.dispose(); }
-      }
-    } finally { setFontCdnConfiguration(previous); }
-  });
+      } finally { restore(); }
+    }
+  } finally { setFontCdnConfiguration(previous); }
+});
 
+describe.skipIf(engineKind === 'native')('presentation session wasm reuse', () => {
   test('starts before open delivery and reuses the first worker module after disposal', async () => {
     const h = factory();
     const spies = mainThreadWasmSpies();

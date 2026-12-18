@@ -1,12 +1,21 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
 import type { AwarenessPeer, CollaborationAwareness, CollaborationReplica } from '@betteroffice/xlsx/collaboration';
 import { createAsyncCollaborationReplica } from '@betteroffice/xlsx/collaboration';
-import { Profiler, StrictMode } from 'react';
+import { Profiler, startTransition, StrictMode, Suspense } from 'react';
 import { flushSync } from 'react-dom';
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import * as xlsx from '@betteroffice/xlsx';
 import * as xlsxWorker from '@betteroffice/xlsx/worker';
-import type { DisplayList, EditResult, WorkbookHandle, WorkbookSession, XlsxEditRequest } from '@betteroffice/xlsx';
+import * as fontCore from '@betteroffice/fonts';
+import { configureFonts, FontOptionsError, type FontProvider } from '@betteroffice/fonts/options';
+import { version as intlPackVersion } from '../../../fonts-intl/assets/manifest.json';
+import { version as latinPackVersion } from '../../../fonts-latin/assets/manifest.json';
+import { spyOnFontFetch } from '../../../fonts/src/fontFetch.test-support';
+import { createFontRuntime } from '../../../fonts/src/fontRuntime';
+import * as fontAssets from '../../../fonts/src/index';
+import { fontAssetResponse } from '../../../fonts/src/test-assets';
+import { XLSX_MAX_COLUMNS, XLSX_MAX_ROWS } from '@betteroffice/xlsx/collaboration';
+import type { DisplayList, EditResult, Selection, WorkbookHandle, WorkbookSession, XlsxEditRequest } from '@betteroffice/xlsx';
 import type { RenderResult } from '@testing-library/react';
 import type { WorkbookEditPeer } from '@betteroffice/xlsx/worker';
 import { SessionFailure } from '../../../../shared/office-session';
@@ -29,16 +38,23 @@ import { defineXlsxPlugin } from '../plugins/defineXlsxPlugin';
 import type { XlsxAnchorGeometryResult, XlsxPluginEvent, XlsxPluginContext, XlsxPluginGeometry, XlsxPluginSelection } from '../plugins/types';
 import { workbookSessionOpener } from '../viewer/useSessionWorkbook';
 import { defaultFontPainterModule } from '../useDefaultFonts';
+import { xlsxDefaultFontManager } from '../defaultFonts';
+import { engineKind, renderPng as engineRenderPng } from '../../../xlsx/src/wasm/enginePng';
+import { resolvePngTarget } from '../../../xlsx/src/wasm/pngResolve';
+import { paintDisplayList as canvasPaint } from '../../../xlsx/src/render/canvas2d';
 import { XlsxWorkerEditorCollaborationError, type XlsxWorkerEditorApi } from './createWorkerEditorApi';
 import { XlsxWorkerEditor, xlsxPeerlessEditorLoader } from './XlsxWorkerEditor';
 import { editableWorkbookSessionBackend } from './useEditableSessionWorkbook';
-import { selectionWindow } from '../../../../e2e/browser/plugin-host/selection-clock';
+import { MOUNTED } from '../__fixtures__/mounted';
+import { selectionClock, selectionWindow } from '../../../../e2e/browser/plugin-host/selection-clock';
 
 const ownsDom = !GlobalRegistrator.isRegistered;
 if (ownsDom) GlobalRegistrator.register();
 const { act, cleanup, fireEvent, getConfig, render, waitFor, within } = await import('@testing-library/react');
+const paintDisplayList = xlsx.paintDisplayList;
 const restorers: (() => void)[] = [];
 const file = new Uint8Array([1, 2, 3]);
+const paintWorkbookCanvas = canvasPaint;
 let animationFrames: Map<number, FrameRequestCallback>;
 let frameRequests: (() => void)[];
 let nextAnimation = 0;
@@ -71,6 +87,7 @@ function harness(realFacade = false, normalizeInput = false) {
   const cells = new Map<string, string>([['0:0:0', 'initial']]);
   const workerCells = new Map(cells);
   const charts: xlsx.ChartRegion[] = [];
+  const hidden = { rows: [] as [number, number][], cols: [] as [number, number][] };
   const updates = new Set<() => void>();
   let active = 0;
   let sequence = 0;
@@ -87,7 +104,8 @@ function harness(realFacade = false, normalizeInput = false) {
       return { op: 'text' as const, text: `${source}:${text}`, x: col * 96 + 8, y: row * 24 + 18,
         fontSize: 11, color: '#000000', clip: { x: col * 96, y: row * 24, w: 96, h: 24 } };
     }),
-    grid: { startRow: 0, startCol: 0, rowOffsets: [0, 24, 48, 72, 96], colOffsets: [0, 96, 192, 288] },
+    grid: { startRow: 0, startCol: 0, rowOffsets: [0, 24, 48, 72, 96], colOffsets: [0, 96, 192, 288],
+      hiddenRowSpans: hidden.rows, hiddenColSpans: hidden.cols },
     charts,
   });
   const result = (): EditResult => ({ applied: true, sheetInfo: info() });
@@ -162,6 +180,16 @@ function harness(realFacade = false, normalizeInput = false) {
       version += 1;
       return result();
     }),
+    resizeChart: mock((_sheet: number, id: string, edges: xlsx.ChartResizeEdges) => {
+      if (!realFacade) throw new Error('Direct peer chart mutation forbidden');
+      const chart = charts.find((entry) => entry.id === id)!;
+      chart.rect = { ...chart.rect, x: chart.rect.x + edges.left,
+        w: chart.rect.w + edges.right - edges.left, h: chart.rect.h + edges.bottom - edges.top,
+        y: chart.rect.y + edges.top };
+      log.push(`recover:resize:${id}:${edges.left}:${edges.top}:${edges.right}:${edges.bottom}`);
+      version += 1;
+      return result();
+    }),
     save: mock(() => {
       if (realFacade) return new TextEncoder().encode(JSON.stringify([...cells]));
       throw new Error('Full peer save forbidden');
@@ -192,6 +220,10 @@ function harness(realFacade = false, normalizeInput = false) {
     setActiveSheet: mock((sheet: number) => { active = sheet; sequence += 1; log.push(`sheet:${sheet}`); }),
     moveChart: mock((_sheet: number, id: string, dx: number, dy: number) => {
       sequence += 1; log.push(`chart:${id}:${dx}:${dy}`); return result();
+    }),
+    resizeChart: mock((_sheet: number, id: string, edges: xlsx.ChartResizeEdges) => {
+      sequence += 1; log.push(`resize:${id}:${edges.left}:${edges.top}:${edges.right}:${edges.bottom}`);
+      return result();
     }),
     undo: mock(() => { sequence += 1; log.push('undo'); return result(); }),
     flush: mock(async () => {}), save: mock(async () => new Uint8Array([8, 9]).buffer),
@@ -259,6 +291,7 @@ function harness(realFacade = false, normalizeInput = false) {
       mergedRanges: [], displayList: display('preview', values) };
   });
   workbookSessionInternals.set(session, { replay, editPeerAttached: false, preview,
+    readProposals: async () => ({ ok: true, version: `v${version}`, proposals: [] }),
     cellInput: async (sheet, row, col) => workerCells.get(`${sheet}:${row}:${col}`) ?? '' });
   if (!realFacade) workbookEditPeerInternals.set(edits, {
     fail: () => {},
@@ -268,12 +301,14 @@ function harness(realFacade = false, normalizeInput = false) {
       if (op.method === 'editCell') return editMethods.editCell(...op.args);
       if (op.method === 'editCells') return editMethods.editCells(...op.args);
       if (op.method === 'fillRange') return editMethods.fillRange(...op.args);
+      if (op.method === 'resizeChart') return editMethods.resizeChart(...op.args);
       throw new Error('Unexpected mock operation');
     },
     applyRecoveryOp: (op) => {
       if (op.method === 'editCell') return xlsxWorker.createWorkbookRecoveryMutators(edits).editCell(...op.args);
       if (op.method === 'editCells') return peerMethods.editCells(...op.args);
       if (op.method === 'fillRange') return editMethods.fillRange(...op.args);
+      if (op.method === 'resizeChart') return peerMethods.resizeChart(...op.args);
       throw new Error('Unexpected mock recovery operation');
     },
   });
@@ -283,7 +318,7 @@ function harness(realFacade = false, normalizeInput = false) {
     return attached;
   });
   restorers.push(() => open.mockRestore(), () => hydrate.mockRestore(), () => attach.mockRestore());
-  return { log, cells, charts, peer, peerMethods, edits, editMethods, session, sessionSave, sessionMethods, open, hydrate, replay, preview,
+  return { log, cells, charts, hidden, peer, peerMethods, edits, editMethods, session, sessionSave, sessionMethods, open, hydrate, replay, preview,
     get attached() { return attached; },
     fail(error = new SessionFailure('crash', 'Worker stopped')) {
       failure = error;
@@ -387,6 +422,7 @@ beforeEach(() => {
     disconnect = mock(() => {});
     constructor() { observers.push(this); }
     observe() {}
+    unobserve() {}
   } as unknown as typeof ResizeObserver;
   restorers.push(() => {
     globalThis.requestAnimationFrame = originalRaf; globalThis.cancelAnimationFrame = originalCancel;
@@ -611,6 +647,1190 @@ function peerlessHarness(toolbarCommands = false, workerCommands = false, defaul
   return { mount, replace, asyncEditor, setReadOnly, fail, ready, open, sent, commandAt, ack, push, session, frame, sheetView, cellInputs, cellGeometry, selectionData, hydrate, attach, cells, charts, hidden,
     renderCount, commands: () => commands };
 }
+
+describe('worker editor font props', () => {
+  const regular = { family: 'Calibri', bold: false, italic: false };
+  const bold = { ...regular, bold: true };
+  const cjk = { family: 'MS Gothic', bold: false, italic: false };
+  const bytes = Uint8Array.of(9, 8, 7);
+  const png = new TextEncoder().encode('png');
+  const pngTarget = { sheet: 0, range: 'A1' } as const;
+  const lastPaint = () => painted[painted.length - 1]!;
+
+  function fakeFontBrowser(load: (face: { bytes: ArrayBuffer }) => Promise<void> = async () => {}) {
+    class Face {
+      constructor(readonly family: string, readonly bytes: ArrayBuffer, readonly descriptors: FontFaceDescriptors) {}
+      get weight() { return this.descriptors.weight; }
+      get style() { return this.descriptors.style; }
+      async load() { await load(this); return this; }
+    }
+    const installed = new Set<Face>();
+    const fontSet = Object.assign(installed, {
+      load: async (font: string) => [...installed].filter(({ family }) => font.includes(`"${family}"`)),
+    });
+    const textPaints: { text: string; font: string }[] = [];
+    const context = new Proxy({ font: '' }, {
+      get: (target, key) => key === 'measureText' ? (value: string) => ({ width: value.length })
+        : key === 'fillText' ? (text: string) => textPaints.push({ text, font: target.font })
+          : Reflect.get(target, key) ?? (() => {}),
+    });
+    const canvasContext = spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as CanvasRenderingContext2D);
+    restorers.push(() => canvasContext.mockRestore());
+    class Canvas {
+      getContext() { return context; }
+      async convertToBlob() { return new Blob(['png'], { type: 'image/png' }); }
+    }
+    for (const [target, key, value] of [
+      [document, 'fonts', fontSet], [globalThis, 'FontFace', Face], [globalThis, 'OffscreenCanvas', Canvas],
+    ] as const) {
+      const property = Object.getOwnPropertyDescriptor(target, key);
+      Object.defineProperty(target, key, { configurable: true, value });
+      restorers.push(() => {
+        if (property) Object.defineProperty(target, key, property);
+        else Reflect.deleteProperty(target, key);
+      });
+    }
+    const fetch = spyOnFontFetch(async (url) => {
+      throw new Error(`Unexpected font fetch: ${String(url)}`);
+    });
+    restorers.push(() => fetch.mockRestore());
+    return { fetch, installed, textPaints };
+  }
+
+  function workbookFonts(host: ReturnType<typeof peerlessHarness>, requests = [regular]) {
+    const list: DisplayList = { width: 120, height: 48, commands: requests.map((font, index) => ({
+      op: 'text' as const, text: 'Example', x: 8, y: 12 + index * 12, fontSize: 11, color: '#000000',
+      fontFamily: font.family, bold: font.bold, italic: font.italic,
+    })) };
+    const frame = host.frame.getMockImplementation()!;
+    host.frame.mockImplementation(async (...args) => ({ ...await frame(...args), displayList: list }));
+    const renderPng = mock<WorkbookSession['call']['renderPng']>(async () => png);
+    const renderPngFonts = mock<WorkbookSession['call']['renderPngFonts']>(async () => requests);
+    Object.assign(host.session.call, {
+      decodeFontFace: mock(async () => { throw new Error('Unexpected font pack decode'); }),
+      renderPngFonts, renderPng,
+    });
+    return { list, renderPng, renderPngFonts };
+  }
+
+  function bundledFonts(cjkAlias?: string) {
+    const normal = { family: 'Carlito', weight: 400, style: 'normal', file: 'Carlito-Regular.ttf.zst', byteLength: 3 } as const;
+    const heavy = { ...normal, weight: 700, file: 'Carlito-Bold.ttf.zst' } as const;
+    const japanese = { ...normal, family: 'Noto Sans JP', file: 'NotoSansJP-Regular.otf.zst', script: 'cjk-jp' } as const;
+    const load = mock(async () => bytes.slice().buffer);
+    const resolve = mock((family: string, _bold?: boolean, _italic?: boolean) =>
+      family === 'Calibri' || family === 'MS Gothic' || family === cjkAlias ? load : undefined);
+    const create = mock((_options?: unknown): FontProvider => ({
+      resolve, resolveFamily: () => undefined, resolveScriptFallback: () => undefined, resolveLastResort: () => load,
+    }));
+    const preload = mock<typeof fontCore.loadBundledFontBytes>(async () => load());
+    const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue({
+      ...fontCore, BUNDLED_FONTS: [normal, heavy, japanese],
+      createFontProvider: create, loadBundledFontBytes: preload,
+      resolveMetricCompatFace: (family, isBold) => family === 'Calibri' ? isBold ? heavy : normal
+        : family === 'MS Gothic' || family === cjkAlias ? japanese : undefined,
+      resolveBundledFamilyFace: () => undefined,
+      resolveScriptFallbackFace: () => undefined,
+    });
+    restorers.push(() => module.mockRestore());
+    return { create, resolve, preload };
+  }
+
+  function realCanvas() {
+    const painter = spyOn(xlsx, 'paintDisplayList').mockImplementation((...args) => {
+      painted.push(args[1]);
+      paintWorkbookCanvas(...args);
+    });
+    restorers.push(() => painter.mockRestore());
+  }
+
+  function renderWithEngine(list: DisplayList, renderPng: ReturnType<typeof workbookFonts>['renderPng']) {
+    const doc = { pngDisplayListJson: () => JSON.stringify(list), rangePngDisplayListJson: () => JSON.stringify(list) };
+    renderPng.mockImplementation((target, options = {}) =>
+      engineRenderPng({ doc, onSheet: (_, read) => read() }, resolvePngTarget(target, options, ['First']), options));
+  }
+
+  function providerFor(resolve: FontProvider['resolve'],
+    resolveScriptFallback: FontProvider['resolveScriptFallback'] = () => undefined): FontProvider {
+    return { resolve, resolveScriptFallback, resolveFamily: () => undefined,
+      resolveLastResort: () => async () => { throw new Error('No last-resort face in fixture'); } };
+  }
+
+  async function readyEditor(host: ReturnType<typeof peerlessHarness>, props: Partial<XlsxAsyncEditorProps>) {
+    const ready = mock((_api: XlsxAsyncEditorApi) => {});
+    render(host.asyncEditor({ ...props, onReady: ready }));
+    await opened();
+    await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
+    return ready.mock.calls[0]![0];
+  }
+
+  it('lets explicit bundled aliases beat configured defaults and yields to fontSource with one warning', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const source = bundledFonts();
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    configureFonts({ fontSource: 'backstop' });
+    restorers.push(() => warn.mockRestore(), () => configureFonts({ fontSource: 'bundled' }));
+    const { renderPng } = workbookFonts(host);
+    const api = await readyEditor(host, { defaultFonts: true, fontSource: 'backstop' });
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([]);
+    cleanup();
+    const bundledApi = await readyEditor(host, { defaultFonts: true });
+    await bundledApi.renderPng(pngTarget);
+    expect(renderPng.mock.calls[1]?.[1]?.fonts).toEqual([{ ...regular, bytes }]);
+    expect(source.resolve).toHaveBeenCalledWith(regular.family, false, false);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('defaultFonts'))).toEqual([
+      [expect.stringContaining('fontSource wins')],
+    ]);
+  });
+
+  for (const implicit of [false, true]) {
+    it.skipIf(engineKind === 'native')(`paints and exports without a font request after selecting backstop (${implicit ? 'alias with font options' : 'explicit'})`, async () => {
+      const host = peerlessHarness();
+      const browser = fakeFontBrowser();
+      realCanvas();
+      const { list, renderPng, renderPngFonts } = workbookFonts(host);
+      renderPngFonts.mockResolvedValue(implicit ? [regular] : []);
+      const defaultLoad = spyOn(fontCore, 'loadBundledFontBytes').mockImplementation(async () => {
+        await fetch('https://fonts.example/bundled.ttf');
+        return bytes.slice().buffer;
+      });
+      const installed = spyOn(fontCore, 'bundledFaceInstalled').mockResolvedValue(true);
+      restorers.push(() => defaultLoad.mockRestore(), () => installed.mockRestore());
+      renderWithEngine(list, renderPng);
+      const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+      render(host.asyncEditor(implicit ? { defaultFonts: false, fonts: [], onReady } : { fontSource: 'backstop', onReady }));
+      await opened();
+      await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+      expect(host.open).toHaveBeenCalledTimes(1);
+      expect(lastPaint().commands).toEqual(list.commands);
+      expect(browser.textPaints.map(({ text }) => text)).toContain('Example');
+      const before = browser.textPaints.length;
+      await expect(onReady.mock.calls[0]![0].renderPng(pngTarget)).resolves.toEqual(png);
+      expect(browser.textPaints.slice(before).map(({ text }) => text)).toContain('Example');
+      expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([]);
+      expect(browser.fetch).not.toHaveBeenCalled();
+      expect(browser.installed.size).toBe(0);
+    });
+  }
+
+  for (const props of [
+    { fontSource: 'bundled' },
+    { defaultFonts: true },
+    { fontSource: { bundled: { packs: ['latin'], baseUrl: 'https://fonts.example/packs/' } } },
+  ] satisfies Partial<XlsxAsyncEditorProps>[]) {
+    it(`selects the bundled faces for ${JSON.stringify(props)}`, async () => {
+      fakeFontBrowser();
+      const source = bundledFonts();
+      const host = peerlessHarness();
+      const { renderPng } = workbookFonts(host, [regular, cjk]);
+      const api = await readyEditor(host, props);
+      await expect(api.renderPng({ sheet: 0, range: 'A1' })).resolves.toEqual(png);
+      const limited = typeof props.fontSource === 'object';
+      expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual(
+        (limited ? [regular] : [regular, cjk]).map((font) => ({ ...font, bytes })),
+      );
+      expect(source.create).toHaveBeenCalled();
+      if (limited) expect(source.create.mock.calls[0]?.[0]).toEqual({
+        fontSource: { bundled: { baseUrl: 'https://fonts.example/packs/' } },
+      });
+      expect(source.preload).not.toHaveBeenCalled();
+    });
+  }
+
+  it('uses Google for canvas and leaves PNG faces to the worker', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const source = bundledFonts();
+    const { list, renderPng, renderPngFonts } = workbookFonts(host);
+    (list.commands[0] as xlsx.TextCmd).text = 'Example ภาษาไทย';
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const remoteFontSlices = mock<typeof import('@betteroffice/fonts/remote')['remoteFontSlices']>(async () => [{
+      family: 'Google fixture', weight: '400', style: 'normal', unicodeRange: 'U+0-7F', sources: [],
+    }]);
+    const fetchRemoteFontSlices = mock(async () => [bytes.slice().buffer]);
+    const remote = spyOn(xlsxDefaultFontManager, 'loadRemote').mockResolvedValue({
+      ...await import('@betteroffice/fonts/remote'), remoteFontSlices, fetchRemoteFontSlices,
+    });
+    restorers.push(() => warn.mockRestore(), () => remote.mockRestore());
+    const api = await readyEditor(host, { fontSource: 'google', remoteFonts: 'off' });
+    await waitFor(() => expect(remoteFontSlices.mock.calls[0]?.[2]).toMatchObject({ provider: 'google' }));
+    await waitFor(() => expect(browser.installed.size).toBe(1));
+    await advance();
+    expect(lastPaint().commands[0]).toMatchObject({ cssFontFamily: expect.stringContaining([...browser.installed][0]!.family) });
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toBeUndefined();
+    renderPngFonts.mockResolvedValue([]);
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[1]?.[1]?.fonts).toBeUndefined();
+    expect(fetchRemoteFontSlices).toHaveBeenCalledTimes(1);
+    expect(source.create).not.toHaveBeenCalled();
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('remoteFonts'))).toHaveLength(1);
+  });
+
+  it('exports only the requested app face with the Google source, as before', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const source = bundledFonts('fangsong');
+    const arial = { ...regular, family: 'Arial' };
+    const appBytes = Uint8Array.of(1, 2, 3);
+    const { renderPng, renderPngFonts } = workbookFonts(host, [arial, regular, { ...regular, family: 'fangsong' }]);
+    const remote = spyOn(xlsxDefaultFontManager, 'loadRemote').mockResolvedValue({
+      ...await import('@betteroffice/fonts/remote'), remoteFontSlices: async () => [],
+    });
+    restorers.push(() => remote.mockRestore());
+    const api = await readyEditor(host, { fontSource: 'google', fonts: [{ family: arial.family, data: appBytes }] });
+
+    await expect(api.renderPng(pngTarget)).resolves.toEqual(png);
+    expect(renderPng.mock.lastCall?.[1]?.fonts).toEqual([{ ...arial, bytes: appBytes }]);
+    expect(source.resolve).not.toHaveBeenCalled();
+
+    renderPngFonts.mockResolvedValue([regular]);
+    await expect(api.renderPng(pngTarget)).resolves.toEqual(png);
+    expect(renderPng.mock.lastCall?.[1]?.fonts).toBeUndefined();
+  });
+
+  it('resolves a custom provider on the host for both canvas and PNG', async () => {
+    const browser = fakeFontBrowser();
+    const host = peerlessHarness();
+    const { renderPng } = workbookFonts(host);
+    const load = mock(async () => bytes.slice().buffer);
+    const provider: FontProvider = {
+      resolve: mock(() => load), resolveFamily: () => undefined, resolveScriptFallback: () => undefined,
+      resolveLastResort: () => load,
+    };
+    const api = await readyEditor(host, { fontSource: provider });
+    await waitFor(() => expect(browser.installed.size).toBe(1));
+    await expect(api.renderPng({ sheet: 0, range: 'A1' })).resolves.toEqual(png);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([{ ...regular, bytes }]);
+    expect(provider.resolve).toHaveBeenCalledWith('Calibri', false, false);
+    const { signal: _signal, ...openOptions } = host.open.mock.calls[0]?.[1] ?? {};
+    expect(() => structuredClone(openOptions)).not.toThrow();
+    expect(() => structuredClone(renderPng.mock.calls[0]?.[1])).not.toThrow();
+    expect(browser.fetch).not.toHaveBeenCalled();
+  });
+
+  it('awaits both app registrations before painting and supplies their bytes alongside the source Bold in PNG', async () => {
+    const gate = deferred<void>();
+    const loading = mock(async ({ bytes: contents }: { bytes: ArrayBuffer }) => {
+      if (new Uint8Array(contents)[0] === 2) await gate.promise;
+    });
+    const browser = fakeFontBrowser(loading);
+    browser.fetch.mockResolvedValue(new Response(Uint8Array.of(2)));
+    const source = bundledFonts();
+    const host = peerlessHarness();
+    const italic = { family: 'Brand Serif', bold: false, italic: true };
+    const { renderPng } = workbookFonts(host, [regular, bold, italic]);
+    const ready = mock((_api: XlsxAsyncEditorApi) => {});
+    const data = Uint8Array.of(0, 1, 0).subarray(1, 2);
+    render(host.asyncEditor({ onReady: ready, fonts: [
+      { family: ' calibri ', data },
+      { family: italic.family, style: 'italic', src: new URL('https://fonts.example/brand.ttf') },
+    ] }));
+    try {
+      await waitFor(() => expect(loading).toHaveBeenCalledTimes(2));
+      expect(painted).toHaveLength(0);
+      expect(ready).not.toHaveBeenCalled();
+      data[0] = 4;
+      await act(async () => gate.resolve());
+      await opened();
+      await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
+      const [paintedRegular, paintedBold, paintedItalic] = painted[0]!.commands as (xlsx.TextCmd & { cssFontFamily?: string })[];
+      expect(paintedRegular.cssFontFamily).toContain([...browser.installed].find((face) => new Uint8Array(face.bytes)[0] === 1)!.family);
+      expect(paintedBold.cssFontFamily).toBeUndefined();
+      expect(paintedItalic.cssFontFamily).toContain([...browser.installed].find((face) => new Uint8Array(face.bytes)[0] === 2)!.family);
+      const api = ready.mock.calls[0]![0];
+      await expect(api.renderPng({ sheet: 0, range: 'A1' })).resolves.toEqual(png);
+      const fonts = renderPng.mock.calls[0]?.[1]?.fonts;
+      expect(fonts).toHaveLength(3);
+      expect(fonts).toEqual(expect.arrayContaining([
+        { ...regular, bytes: Uint8Array.of(1) }, { ...italic, bytes: Uint8Array.of(2) }, { ...bold, bytes },
+      ]));
+      expect(source.resolve).toHaveBeenCalledWith('Calibri', true, false);
+      expect(source.resolve).not.toHaveBeenCalledWith('Calibri', false, false);
+      expect(browser.fetch).toHaveBeenCalledTimes(1);
+    } finally { gate.resolve(); }
+  });
+
+  for (const fontLoading of ['on-demand', 'preload'] as const) {
+    it(`uses ${fontLoading} for the selected packs and waits for app faces`, async () => {
+      const browser = fakeFontBrowser();
+      const source = bundledFonts();
+      const host = peerlessHarness();
+      workbookFonts(host, [regular]);
+      const gate = deferred<void>();
+      const ready = mock((_api: XlsxAsyncEditorApi) => {});
+      source.preload.mockImplementation(async () => { await gate.promise; return bytes.slice().buffer; });
+      render(host.asyncEditor({
+        fontSource: { bundled: { packs: ['latin'] } }, fontLoading, onReady: ready,
+        fonts: [{ family: 'Calibri', data: Uint8Array.of(1) }],
+      }));
+      try {
+        if (fontLoading === 'preload') {
+          await waitFor(() => expect(source.preload).toHaveBeenCalledTimes(1));
+          expect(ready).not.toHaveBeenCalled();
+          expect(painted).toHaveLength(0);
+        }
+        await act(async () => gate.resolve());
+        await opened();
+        await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
+        expect(source.preload.mock.calls.map(([face]) => face.file)).toEqual(fontLoading === 'preload'
+          ? ['Carlito-Regular.ttf.zst', 'Carlito-Bold.ttf.zst'] : []);
+        expect([...browser.installed].some((face) => new Uint8Array(face.bytes)[0] === 1)).toBe(true);
+      } finally { gate.resolve(); }
+    });
+  }
+
+  it('uses explicit fonts for conflicts and warns once for the legacy hook', async () => {
+    fakeFontBrowser();
+    const source = bundledFonts();
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    restorers.push(() => warn.mockRestore());
+    const loadFontFace = mock(async () => bytes.slice().buffer);
+    for (let index = 0; index < 2; index++) {
+      const host = peerlessHarness();
+      const { renderPng } = workbookFonts(host);
+      const api = await readyEditor(host, {
+        fontSource: 'bundled', defaultFonts: false, fonts: [{ family: 'Different Family', data: bytes }], loadFontFace,
+      });
+      await api.renderPng({ sheet: 0, range: 'A1' });
+      expect(renderPng.mock.calls[0]?.[1]?.fonts).toContainEqual({ ...regular, bytes });
+      cleanup();
+    }
+    expect(loadFontFace).not.toHaveBeenCalled();
+    expect(source.resolve).toHaveBeenCalledWith('Calibri', false, false);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('loadFontFace'))).toHaveLength(1);
+  });
+
+  it('uses configured defaults with an explicit prop override', async () => {
+    fakeFontBrowser();
+    configureFonts({ fontSource: 'backstop', fonts: [{ family: 'Calibri', data: bytes }] });
+    restorers.push(() => configureFonts({ fontSource: 'bundled', fontLoading: 'on-demand', fonts: [] }));
+    const host = peerlessHarness();
+    const { renderPng } = workbookFonts(host);
+    const api = await readyEditor(host, { fonts: [] });
+    await api.renderPng({ sheet: 0, range: 'A1' });
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([]);
+  });
+
+  it('opens once across 50 parent rerenders with an inline font loader and configured defaults', async () => {
+    configureFonts({ fontSource: 'backstop' });
+    restorers.push(() => configureFonts({ fontSource: 'bundled' }));
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    workbookFonts(host);
+    const backend = deferred<WorkbookSession>();
+    host.open.mockReturnValue(backend.promise);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    function Parent() {
+      return host.asyncEditor({ loadFontFace: async () => null, onReady });
+    }
+    const view = render(<Parent />);
+    await waitFor(() => expect(host.open).toHaveBeenCalledTimes(1));
+    for (let index = 0; index < 50; index++) view.rerender(<Parent />);
+    expect(host.open).toHaveBeenCalledTimes(1);
+    await act(async () => backend.resolve(host.session));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+    expect(host.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the opening font props after ready and warns once without refetching', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    restorers.push(() => warn.mockRestore());
+    browser.fetch.mockResolvedValueOnce(new Response(bytes));
+    const { renderPng } = workbookFonts(host);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const source = providerFor(() => undefined);
+    const view = render(host.asyncEditor({ fontSource: source, fonts: [{ family: regular.family, src: './first.ttf' }], onReady }));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+    const installed = [...browser.installed];
+    view.rerender(host.asyncEditor({ fontSource: source, fonts: [{ family: regular.family, src: './second.ttf' }], onReady }));
+    expect(warn).toHaveBeenCalledTimes(1);
+    for (let index = 0; index < 4; index++) {
+      view.rerender(host.asyncEditor({ fontSource: source, fonts: [{ family: regular.family, src: `./changed-${index}.ttf` }], onReady }));
+      expect(warn).toHaveBeenCalledTimes(1);
+    }
+    await advance();
+    await onReady.mock.calls[0]![0].renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([{ ...regular, bytes }]);
+    expect(browser.fetch.mock.calls.map(([url]) => url)).toEqual(['./first.ttf']);
+    expect([...browser.installed]).toEqual(installed);
+    expect(warn.mock.calls).toEqual([['font props are read when the workbook opens; reopen to change them']]);
+    expect(host.open).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates legacy defaultFonts, remoteFonts and an inline loadFontFace after open without warning', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    bundledFonts();
+    workbookFonts(host);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const module = await import('../defaultFonts');
+    const createDefaultFontPainter = mock(module.createDefaultFontPainter);
+    const load = spyOn(defaultFontPainterModule, 'load').mockResolvedValue({ ...module, createDefaultFontPainter });
+    restorers.push(() => warn.mockRestore(), () => load.mockRestore());
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const view = render(host.asyncEditor({ defaultFonts: false, remoteFonts: 'off', onReady }));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+
+    view.rerender(host.asyncEditor({ defaultFonts: true, remoteFonts: 'off', onReady }));
+    await waitFor(() => expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('off'));
+    view.rerender(host.asyncEditor({ defaultFonts: false, remoteFonts: 'off', onReady }));
+    expect(warn).not.toHaveBeenCalled();
+
+    const loadFontFace = mock(async (_request: { family: string }) => bytes.slice().buffer);
+    view.rerender(host.asyncEditor({ defaultFonts: true, remoteFonts: 'google', loadFontFace: (request) => loadFontFace(request), onReady }));
+    await waitFor(() => expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('google'));
+    await createDefaultFontPainter.mock.lastCall?.[2]?.loadFontFace?.(regular);
+    expect(loadFontFace).toHaveBeenCalledWith(regular);
+    expect(warn).not.toHaveBeenCalled();
+    expect(host.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the deprecated font props at open when combined with the new font props or configureFonts', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    bundledFonts();
+    workbookFonts(host);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const module = await import('../defaultFonts');
+    const createDefaultFontPainter = mock(module.createDefaultFontPainter);
+    const load = spyOn(defaultFontPainterModule, 'load').mockResolvedValue({ ...module, createDefaultFontPainter });
+    restorers.push(() => warn.mockRestore(), () => load.mockRestore());
+
+    for (const fontLoading of ['on-demand', undefined] as const) {
+      if (fontLoading === undefined) {
+        configureFonts({ fontSource: 'backstop' });
+        restorers.push(() => configureFonts({ fontSource: 'bundled', fontLoading: 'on-demand', fonts: [] }));
+      }
+      host.open.mockClear();
+      createDefaultFontPainter.mockClear();
+      const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+      const props: Pick<XlsxAsyncEditorProps, 'fontLoading' | 'onReady'> =
+        fontLoading === undefined ? { onReady } : { fontLoading, onReady };
+      const view = render(host.asyncEditor({ ...props, remoteFonts: 'google' }));
+      await opened();
+      await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+      expect(createDefaultFontPainter).toHaveBeenCalledTimes(1);
+      expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('google');
+
+      view.rerender(host.asyncEditor({ ...props, remoteFonts: 'off' }));
+      await advance();
+      expect(host.open).toHaveBeenCalledTimes(1);
+      expect(createDefaultFontPainter).toHaveBeenCalledTimes(1);
+      expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('google');
+      expect(warn).not.toHaveBeenCalled();
+
+      const secondFile = new Uint8Array([4]);
+      view.rerender(host.asyncEditor({ ...props, file: secondFile, remoteFonts: 'off' }));
+      await waitFor(async () => { await tick(); expect(onReady).toHaveBeenCalledTimes(2); });
+      expect(host.open).toHaveBeenCalledTimes(2);
+      expect(host.open.mock.calls[1]?.[0]).toBe(secondFile);
+      expect(createDefaultFontPainter).toHaveBeenCalledTimes(2);
+      expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('off');
+      expect(warn).not.toHaveBeenCalled();
+      view.unmount();
+    }
+  });
+
+  it('does not warn when configured defaults change after open', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    bundledFonts();
+    workbookFonts(host);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    restorers.push(() => warn.mockRestore());
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const view = render(host.asyncEditor({ onReady, fonts: [] }));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+
+    configureFonts({ fontSource: 'backstop' });
+    restorers.push(() => configureFonts({ fontSource: 'bundled', fontLoading: 'on-demand', fonts: [] }));
+    for (const readOnly of [true, false, true]) view.rerender(host.asyncEditor({ onReady, fonts: [], readOnly }));
+    await advance();
+    expect(warn).not.toHaveBeenCalled();
+    expect(host.open).toHaveBeenCalledTimes(1);
+  });
+
+  for (const production of [false, true]) {
+    it(production ? 'does not warn about changed font props in production'
+      : 'warns once per mounted editor when font props change without requesting more fonts', async () => {
+      const host = peerlessHarness();
+      const browser = fakeFontBrowser();
+      const source = bundledFonts();
+      workbookFonts(host);
+      const decodeFontFace = spyOn(host.session.call, 'decodeFontFace').mockResolvedValue({
+        font: bytes.slice().buffer, payload: bytes.slice().buffer,
+      });
+      browser.fetch.mockImplementation((async () => new Response(bytes)) as unknown as typeof fetch);
+      source.resolve.mockReturnValue(mock(async () => {
+        const response = await fetch('./Carlito-Regular.ttf.zst');
+        const { font } = await host.session.call.decodeFontFace(await response.arrayBuffer(), { codec: 'zstd' });
+        return font;
+      }));
+      const warn = spyOn(console, 'warn').mockImplementation(() => {});
+      restorers.push(() => warn.mockRestore(), () => decodeFontFace.mockRestore());
+      const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+      const props = { fontSource: 'bundled', onReady } as const;
+      const view = render(host.asyncEditor({ ...props, fontLoading: 'on-demand' }));
+      await opened();
+      await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(browser.installed.size).toBe(1));
+      const fontRequests = () => ({
+        fetches: browser.fetch.mock.calls.length,
+        decodes: decodeFontFace.mock.calls.length,
+        preloads: source.preload.mock.calls.length,
+      });
+      const openingFontRequests = fontRequests();
+      expect(openingFontRequests).toEqual({ fetches: 1, decodes: 1, preloads: 0 });
+      expect(warn).not.toHaveBeenCalled();
+
+      if (production) {
+        const previous = process.env.NODE_ENV;
+        process.env.NODE_ENV = 'production';
+        restorers.push(() => {
+          if (previous === undefined) delete process.env.NODE_ENV;
+          else process.env.NODE_ENV = previous;
+        });
+      }
+      view.rerender(host.asyncEditor({ ...props, fontLoading: 'preload' }));
+      await advance();
+      expect(warn).toHaveBeenCalledTimes(production ? 0 : 1);
+      expect(fontRequests()).toEqual(openingFontRequests);
+      expect(host.open).toHaveBeenCalledTimes(1);
+
+      const secondFile = new Uint8Array([4]);
+      view.rerender(host.asyncEditor({ ...props, file: secondFile, fontLoading: 'preload' }));
+      await waitFor(async () => { await tick(); expect(onReady).toHaveBeenCalledTimes(2); });
+      expect(host.open.mock.calls[1]?.[0]).toBe(secondFile);
+      expect(source.preload).toHaveBeenCalledTimes(3);
+      view.rerender(host.asyncEditor({ ...props, file: secondFile, fontLoading: 'preload', fonts: [{ family: regular.family, data: bytes }] }));
+      await advance();
+      expect(warn.mock.calls).toEqual(production ? [] : [['font props are read when the workbook opens; reopen to change them']]);
+      expect(host.open).toHaveBeenCalledTimes(2);
+    });
+  }
+
+  it('keeps main’s first paint, font requests and PNG faces without font options', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const source = bundledFonts();
+    const { list, renderPng, renderPngFonts } = workbookFonts(host);
+    const command = list.commands[0] as xlsx.TextCmd;
+    command.runs = [{ start: 0, end: 3, fontFamily: cjk.family }];
+    const module = await import('../defaultFonts');
+    const gate = deferred<typeof module>();
+    const load = spyOn(defaultFontPainterModule, 'load').mockReturnValue(gate.promise);
+    restorers.push(() => load.mockRestore());
+    try {
+      const api = await readyEditor(host, {});
+      expect(painted).toHaveLength(1);
+      expect(lastPaint().commands).toEqual(list.commands);
+      expect(source.create).not.toHaveBeenCalled();
+      await act(async () => gate.resolve(module));
+      await waitFor(() => expect(source.resolve).toHaveBeenCalledTimes(1));
+      await advance();
+      expect(source.resolve.mock.calls).toEqual([[regular.family, false, false]]);
+      await api.renderPng(pngTarget);
+      expect(renderPngFonts).toHaveBeenCalledTimes(1);
+      expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual([{ ...regular, bytes }]);
+      renderPngFonts.mockResolvedValue([]);
+      await api.renderPng(pngTarget);
+      expect(renderPng.mock.calls[1]?.[1]?.fonts).toBeUndefined();
+      expect(source.resolve.mock.calls).toEqual([[regular.family, false, false], [regular.family, false, false]]);
+      expect(browser.fetch).not.toHaveBeenCalled();
+    } finally { gate.resolve(module); }
+  });
+
+  it('requests rich runs only through the host hook on the legacy route and through an explicit source', async () => {
+    for (const explicit of [false, true]) {
+      const host = peerlessHarness();
+      fakeFontBrowser();
+      const { list } = workbookFonts(host);
+      (list.commands[0] as xlsx.TextCmd).runs = [{ start: 0, end: 3, fontFamily: cjk.family }];
+      const loadFontFace = mock(async (_request: { family: string }) => bytes.slice().buffer);
+      const resolve = mock(() => async () => bytes.slice().buffer);
+      await readyEditor(host, explicit ? { fontSource: providerFor(resolve) } : { loadFontFace });
+      if (explicit) await waitFor(() => expect(resolve).toHaveBeenCalledWith(cjk.family, false, false));
+      else await waitFor(() => expect(loadFontFace).toHaveBeenCalledWith(cjk));
+      cleanup();
+    }
+  });
+
+  it('keeps main’s PNG handoff for a host using only defaultFonts={false}', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const source = bundledFonts();
+    const { renderPng } = workbookFonts(host);
+    const api = await readyEditor(host, { defaultFonts: false });
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toBeUndefined();
+    expect(source.create).not.toHaveBeenCalled();
+  });
+
+  it('opens with legacy remoteFonts that serialize through toJSON', async () => {
+    const host = peerlessHarness();
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const onError = mock((_error: Error) => {});
+    const cssUrl = 'https://fonts.example.test/x.css';
+    const remoteFonts = {
+      cssUrl,
+      toJSON() { return { cssUrl }; },
+      get unexpected() { throw new Error('Unexpected remoteFonts getter'); },
+    } as unknown as XlsxAsyncEditorProps['remoteFonts'];
+    const view = render(host.asyncEditor({ remoteFonts, onReady, onError }));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1), MOUNTED);
+    expect(onError).not.toHaveBeenCalled();
+    expect(view.queryByTestId('xlsx-error')).toBeNull();
+  });
+
+  it('finishes the first open with its original fonts when a transition suspends', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const source = bundledFonts();
+    workbookFonts(host);
+    const backend = deferred<WorkbookSession>();
+    host.open.mockReturnValue(backend.promise);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const suspension = deferred<void>();
+    const rendered = mock((_loading: 'on-demand' | 'preload') => {});
+    const suspended = mock(() => {});
+    function Loading({ fontLoading }: { fontLoading: 'on-demand' | 'preload' }) {
+      rendered(fontLoading);
+      return <span>{fontLoading}</span>;
+    }
+    function Suspend(): never {
+      suspended();
+      throw suspension.promise;
+    }
+    const editor = (fontLoading: 'on-demand' | 'preload', suspend = false) => (
+      <Suspense fallback={<span>Suspended editor</span>}>
+        {host.asyncEditor({ fontLoading, onReady, loadingIndicator: <Loading fontLoading={fontLoading} /> })}
+        {suspend && <Suspend />}
+      </Suspense>
+    );
+    const view = render(editor('on-demand'));
+    await waitFor(() => expect(host.open).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      startTransition(() => { view.rerender(editor('preload', true)); });
+    });
+    expect(rendered).toHaveBeenCalledWith('preload');
+    expect(suspended).toHaveBeenCalled();
+    expect(view.queryByText('preload')).toBeNull();
+    expect(onReady).not.toHaveBeenCalled();
+    await act(async () => backend.resolve(host.session));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1), MOUNTED);
+    expect(view.queryByText('Suspended editor')).toBeNull();
+    expect(host.open).toHaveBeenCalledTimes(1);
+    expect(host.session.markPresented).toHaveBeenCalled();
+    expect(source.preload).not.toHaveBeenCalled();
+  });
+
+  it('applies legacy defaultFonts, remoteFonts and loadFontFace changes without reopening', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const source = bundledFonts();
+    const { renderPng } = workbookFonts(host);
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    restorers.push(() => warn.mockRestore());
+    const loadFontFace = mock(async (_request: { family: string }) => bytes.slice().buffer);
+    const replacement = mock(async (_request: { family: string }) => null);
+    const module = await import('../defaultFonts');
+    const createDefaultFontPainter = mock(module.createDefaultFontPainter);
+    const load = spyOn(defaultFontPainterModule, 'load').mockResolvedValue({ ...module, createDefaultFontPainter });
+    restorers.push(() => load.mockRestore());
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const view = render(host.asyncEditor({ defaultFonts: false, onReady }));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+    const api = onReady.mock.calls[0]![0];
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toBeUndefined();
+    view.rerender(host.asyncEditor({ defaultFonts: true, remoteFonts: 'off', loadFontFace, onReady }));
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[1]?.[1]?.fonts).toEqual([{ ...regular, bytes }]);
+    const scroll = view.getByTestId('xlsx-scroll');
+    scroll.scrollTop = 24;
+    fireEvent.scroll(scroll);
+    await waitFor(async () => { await tick(); expect(loadFontFace).toHaveBeenCalledWith(regular); });
+    expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('off');
+    view.rerender(host.asyncEditor({ defaultFonts: true, remoteFonts: 'google', loadFontFace: replacement, onReady }));
+    await waitFor(() => expect(createDefaultFontPainter.mock.lastCall?.[2]?.remoteFonts).toBe('google'));
+    await createDefaultFontPainter.mock.lastCall?.[2]?.loadFontFace?.(regular);
+    expect(replacement).toHaveBeenCalledWith(regular);
+    view.rerender(host.asyncEditor({ defaultFonts: false, onReady }));
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[2]?.[1]?.fonts).toBeUndefined();
+    expect(source.resolve).toHaveBeenCalledTimes(1);
+    expect(host.open).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps main’s font lookup and worker handoff before rejecting an already-aborted PNG', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    bundledFonts();
+    const { renderPngFonts, renderPng } = workbookFonts(host);
+    renderPng.mockImplementation(async (_, options) => { options?.signal?.throwIfAborted(); return png; });
+    const api = await readyEditor(host, {});
+    const controller = new AbortController();
+    controller.abort();
+    await expect(api.renderPng(pngTarget, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(renderPngFonts).toHaveBeenCalledTimes(1);
+    expect(renderPng.mock.calls[0]?.[1]).toEqual({ signal: controller.signal, fonts: [{ ...regular, bytes }] });
+  });
+
+  it('keeps opening for structurally equal inline packs, URL strings and face data', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const backend = deferred<WorkbookSession>();
+    host.open.mockReturnValue(backend.promise);
+    browser.fetch.mockResolvedValueOnce(new Response(Uint8Array.of(1)));
+    workbookFonts(host);
+    const url = 'https://fonts.example/fonts/';
+    const data = Uint8Array.of(5, 6);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const props = (asUrl: boolean): Partial<XlsxAsyncEditorProps> => ({
+      onReady,
+      fontSource: { bundled: { packs: ['latin'], baseUrl: asUrl ? new URL(url) : url } },
+      fonts: [
+        { family: regular.family, src: asUrl ? new URL('regular.ttf', url) : url + 'regular.ttf' },
+        { family: 'Unused', data },
+      ],
+    });
+    const view = render(host.asyncEditor(props(true)));
+    await waitFor(() => expect(host.open).toHaveBeenCalledTimes(1));
+    view.rerender(host.asyncEditor(props(false)));
+    await act(async () => backend.resolve(host.session));
+    await opened();
+    await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+    expect(browser.fetch).toHaveBeenCalledTimes(1);
+    expect(host.open).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes a pending face request after font props change during open', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    workbookFonts(host);
+    const response = deferred<Response>();
+    browser.fetch.mockReturnValue(response.promise);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const view = render(host.asyncEditor({ fontSource: 'bundled', onReady, fonts: [{ family: regular.family, src: './slow.ttf' }] }));
+    try {
+      await waitFor(() => expect(browser.fetch).toHaveBeenCalledTimes(1));
+      const signal = browser.fetch.mock.calls[0]?.[1]?.signal;
+      expect(painted).toHaveLength(0);
+      view.rerender(host.asyncEditor({ fontSource: 'backstop', onReady }));
+      expect(signal?.aborted).toBe(false);
+      expect(onReady).not.toHaveBeenCalled();
+      await act(async () => response.resolve(new Response(bytes)));
+      await waitFor(async () => { await tick(); expect(onReady).toHaveBeenCalledTimes(1); });
+      expect(browser.fetch.mock.calls.map(([url]) => url)).toEqual(['./slow.ttf']);
+      expect(browser.installed.size).toBe(1);
+      expect(host.open).toHaveBeenCalledTimes(1);
+    } finally { response.resolve(new Response(bytes)); }
+  });
+
+  it('reports a worker failure while font preparation is still pending', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const response = deferred<Response>();
+    browser.fetch.mockReturnValue(response.promise);
+    workbookFonts(host);
+    const onError = mock((_error: Error) => {});
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    render(host.asyncEditor({ onError, onReady, fonts: [{ family: regular.family, src: './slow.ttf' }] }));
+    try {
+      await waitFor(() => expect(browser.fetch).toHaveBeenCalledTimes(1));
+      await act(async () => host.fail(new SessionFailure('crash', 'Worker stopped during font preparation')));
+      expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: 'worker-session-failed' });
+      expect(browser.fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(onReady).not.toHaveBeenCalled();
+      expect(painted).toHaveLength(0);
+    } finally { response.resolve(new Response(bytes)); }
+  });
+
+  for (const failure of ['validation', 'fetch'] as const) {
+    it(`uses corrected font props on the next open after a ${failure} failure`, async () => {
+      const host = peerlessHarness();
+      const browser = fakeFontBrowser();
+      const onError = mock((_error: Error) => {});
+      const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+      workbookFonts(host);
+      const props = failure === 'validation'
+        ? { fontSource: 'backstop', fonts: [{ family: regular.family, src: './invalid.ttf' }] } as const
+        : { fonts: [{ family: regular.family, src: './offline.ttf' }] };
+      const view = render(host.asyncEditor({ ...props, onError, onReady }));
+      await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+      expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(FontOptionsError);
+      expect(painted).toHaveLength(0);
+      view.rerender(host.asyncEditor({ fontSource: 'backstop', onError, onReady }));
+      await advance();
+      expect(onReady).not.toHaveBeenCalled();
+      expect(host.open).toHaveBeenCalledTimes(failure === 'fetch' ? 1 : 0);
+      view.rerender(host.asyncEditor({ file: new Uint8Array([4]), fontSource: 'backstop', onError, onReady }));
+      await waitFor(async () => { await tick(); expect(onReady).toHaveBeenCalledTimes(1); });
+      expect(host.open).toHaveBeenCalledTimes(failure === 'fetch' ? 2 : 1);
+      expect(browser.fetch).toHaveBeenCalledTimes(failure === 'fetch' ? 1 : 0);
+      expect(view.queryByTestId('xlsx-error')).toBeNull();
+    });
+  }
+
+  it('uses the 599 and 600 app faces only for requested styles and preserves both family spellings', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const family = 'Café';
+    const decomposed = family.normalize('NFD');
+    const requests = [{ ...regular, family }, { ...regular, family: decomposed }, { ...bold, family }];
+    const { renderPng } = workbookFonts(host, [...requests, { ...regular, family, italic: true }]);
+    const normal = Uint8Array.of(1);
+    const heavy = Uint8Array.of(2);
+    const api = await readyEditor(host, { fontSource: 'backstop', fonts: [
+      { family, weight: 599, data: normal }, { family, weight: 600, data: heavy },
+      { family: 'Unused', data: Uint8Array.of(3) },
+    ] });
+    const [regularAlias, boldAlias] = [...browser.installed].map((face) => face.family);
+    expect(painted[0]?.commands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ fontFamily: family, bold: false, cssFontFamily: expect.stringContaining(regularAlias!) }),
+      expect.objectContaining({ fontFamily: decomposed, bold: false, cssFontFamily: expect.stringContaining(regularAlias!) }),
+      expect.objectContaining({ fontFamily: family, bold: true, cssFontFamily: expect.stringContaining(boldAlias!) }),
+    ]));
+    expect(painted[0]?.commands[3]).not.toHaveProperty('cssFontFamily');
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toEqual(requests.map((font) => ({ ...font, bytes: font.bold ? heavy : normal })));
+  });
+
+  for (const customRoot of [false, true]) {
+    it(`loads painted and PNG-only fonts from the ${customRoot ? 'versioned root' : 'installed asset URLs'}`, async () => {
+      const host = peerlessHarness();
+      const browser = fakeFontBrowser();
+      const roboto = { ...regular, family: 'Roboto' };
+      const { renderPng, renderPngFonts } = workbookFonts(host);
+      renderPngFonts.mockResolvedValue([regular, roboto]);
+      host.session.call.decodeFontFace = mock<WorkbookSession['call']['decodeFontFace']>(fontCore.decodeFontFaceOutsideEngine);
+      const baseUrl = 'https://on-demand-xlsx.example/packs/';
+      const installed = 'https://installed-xlsx.example/assets/';
+      const files = ['Carlito-Regular.ttf.zst', 'Roboto-Regular.ttf.zst'];
+      const runtime = createFontRuntime(async (pack) => ({
+        cdn: { baseUrl: 'https://fallback-xlsx.example/', timeoutMs: 30_000 },
+        urls: pack === 'latin' ? Object.fromEntries(files.map((file) => [file, () => new URL(file, installed)])) : undefined,
+      }));
+      const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue({ ...fontAssets, ...runtime });
+      restorers.push(() => module.mockRestore());
+      browser.fetch.mockImplementation(Object.assign(
+        (url: RequestInfo | URL) => fontAssetResponse(url), { preconnect: fetch.preconnect },
+      ));
+      const urls = files.map((file) => customRoot ? `${baseUrl}latin/${latinPackVersion}/${file}` : installed + file);
+      const requests = () => browser.fetch.mock.calls.map(([url]) => String(url));
+      const api = await readyEditor(host, { fontSource: customRoot ? { bundled: { packs: ['latin'], baseUrl } } : 'bundled' });
+      await waitFor(() => expect(browser.installed.size).toBe(1));
+      expect(requests()).toEqual([urls[0]]);
+
+      await expect(api.renderPng(pngTarget)).resolves.toEqual(png);
+      expect(renderPng.mock.lastCall?.[1]?.fonts?.map(({ bytes: data, ...font }) => ({ ...font, byteLength: data.byteLength })))
+        .toEqual([
+          { ...regular, byteLength: fontAssets.resolveMetricCompatFace(regular.family, false, false)!.byteLength },
+          { ...roboto, byteLength: fontAssets.resolveBundledFamilyFace(roboto.family, false, false)!.byteLength },
+        ]);
+      expect(requests()).toEqual([urls[0], ...urls]);
+
+      if (customRoot) {
+        for (const unmatched of [[], [cjk, { ...regular, family: 'Unbundled Face' }]]) {
+          renderPngFonts.mockResolvedValue(unmatched);
+          await expect(api.renderPng(pngTarget)).resolves.toEqual(png);
+          expect(renderPng.mock.lastCall?.[1]?.fonts).toBeUndefined();
+        }
+        expect(requests()).toEqual([urls[0], ...urls]);
+      }
+    });
+  }
+
+  it('preloads intl and metric-compatible Selawik faces from the versioned root', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const { list } = workbookFonts(host, [{ ...regular, family: 'sans-serif' }]);
+    const selawik = fontAssets.resolveMetricCompatFace('Segoe UI', false, false)!;
+    const thai = fontAssets.resolveBundledFamilyFace('Noto Sans Thai', false, false)!;
+    const baseUrl = 'https://preloaded-xlsx.example/';
+    const urls = [`${baseUrl}latin/${latinPackVersion}/${selawik.file}`, `${baseUrl}intl/${intlPackVersion}/${thai.file}`];
+    const gate = deferred<void>();
+    const decodeFontFace = mock<WorkbookSession['call']['decodeFontFace']>(async (encoded, options) => {
+      await gate.promise;
+      return fontCore.decodeFontFaceOutsideEngine(encoded, options);
+    });
+    host.session.call.decodeFontFace = decodeFontFace;
+    browser.fetch.mockImplementation(Object.assign(
+      (url: RequestInfo | URL) => fontAssetResponse(url), { preconnect: fetch.preconnect },
+    ));
+    const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue({ ...fontAssets, BUNDLED_FONTS: [selawik, thai] });
+    restorers.push(() => module.mockRestore());
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    try {
+      render(host.asyncEditor({ fontLoading: 'preload', fontSource: { bundled: { packs: ['latin', 'intl'], baseUrl } }, onReady }));
+      await waitFor(() => expect(decodeFontFace).toHaveBeenCalledTimes(1));
+      expect(browser.fetch.mock.calls.map(([input]) => String(input))).toEqual(urls.slice(0, 1));
+      expect(onReady).not.toHaveBeenCalled();
+      expect(painted).toHaveLength(0);
+      expect(browser.installed.size).toBe(0);
+      await act(async () => gate.resolve());
+      await opened();
+      await waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+      expect(painted[0]?.commands).toEqual(list.commands);
+      expect(browser.fetch.mock.calls.map(([input]) => String(input))).toEqual(urls);
+    } finally { gate.resolve(); }
+  });
+
+  it('reports a missing versioned font pack through onError and does not finish opening', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    workbookFonts(host);
+    const face = fontAssets.resolveMetricCompatFace(regular.family, false, false)!;
+    const baseUrl = 'https://missing-xlsx.example/packs/';
+    const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue({ ...fontAssets, BUNDLED_FONTS: [face] });
+    restorers.push(() => module.mockRestore());
+    browser.fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const onError = mock((_error: Error) => {});
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    render(host.asyncEditor({ fontLoading: 'preload', fontSource: { bundled: { packs: ['latin'], baseUrl } }, onError, onReady }));
+
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(onError.mock.lastCall?.[0]).toMatchObject({ code: 'MissingFontPack', cause: expect.objectContaining({ status: 404 }) });
+    expect(fontAssets.isMissingFontAddon(onError.mock.lastCall?.[0])).toBe(false);
+    expect(browser.fetch.mock.calls.map(([url]) => String(url))).toEqual([`${baseUrl}latin/${latinPackVersion}/${face.file}`]);
+    expect(onReady).not.toHaveBeenCalled();
+    expect(painted).toHaveLength(0);
+  });
+
+  for (const mode of ['prop', 'configured', 'installed', 'server error'] as const) {
+    it(`keeps painting after two on-demand face failures using ${mode} and reports missing packs only for an explicit root`, async () => {
+      const host = peerlessHarness();
+      const browser = fakeFontBrowser();
+      realCanvas();
+      const { list } = workbookFonts(host, [regular, { ...regular, family: 'Roboto' }]);
+      (list.commands[0] as xlsx.TextCmd).text = 'First cell';
+      (list.commands[1] as xlsx.TextCmd).text = 'Second cell';
+      const baseUrl = 'https://missing-on-demand-xlsx.example/packs/';
+      const installed = 'https://missing-on-demand-xlsx.example/assets/';
+      const files = ['Carlito-Regular.ttf.zst', 'Roboto-Regular.ttf.zst'];
+      const runtime = createFontRuntime(async (pack) => ({
+        urls: pack === 'latin' ? Object.fromEntries(files.map((file) => [file, () => new URL(file, installed)])) : undefined,
+      }));
+      const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue({ ...fontAssets, ...runtime });
+      restorers.push(() => module.mockRestore());
+      const status = mode === 'server error' ? 500 : 404;
+      browser.fetch.mockImplementation(Object.assign(async () => new Response(null, { status }), { preconnect: fetch.preconnect }));
+      const onError = mock((_error: Error) => {});
+      const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+      const bundled = { bundled: { baseUrl } };
+      if (mode === 'configured') {
+        configureFonts({ fontSource: bundled });
+        restorers.push(() => configureFonts({ fontSource: 'bundled' }));
+      }
+      const fontSource = mode === 'configured' ? undefined : mode === 'installed' ? 'bundled' as const : bundled;
+      const props = { fontSource, onError, onReady };
+      const view = render(host.asyncEditor(props));
+      const urls = files.map((file) => mode === 'installed' ? installed + file : `${baseUrl}latin/${latinPackVersion}/${file}`);
+      const reportsMissing = mode === 'prop' || mode === 'configured';
+      const checkOpen = async (count: number) => {
+        await waitFor(async () => {
+          await tick();
+          expect(onReady).toHaveBeenCalledTimes(count);
+          expect(new Set(browser.fetch.mock.calls.map(([url]) => String(url)))).toEqual(new Set(urls));
+        });
+        await advance();
+        expect(onError).toHaveBeenCalledTimes(reportsMissing ? count : 0);
+        if (reportsMissing) expect(onError.mock.lastCall?.[0]).toMatchObject({
+          code: 'MissingFontPack', cause: expect.objectContaining({ status: 404 }),
+        });
+        expect(browser.textPaints.map(({ text }) => text)).toEqual(expect.arrayContaining(['First cell', 'Second cell']));
+        expect(view.queryByTestId('xlsx-error')).toBeNull();
+      };
+
+      await checkOpen(1);
+      if (reportsMissing) {
+        browser.fetch.mockClear();
+        browser.textPaints.length = 0;
+        view.rerender(host.asyncEditor({ ...props, file: new Uint8Array([4]) }));
+        await checkOpen(2);
+      }
+    });
+  }
+
+  it('reports a shared on-demand missing pack to each live editor', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    workbookFonts(host);
+    const response = deferred<Response>();
+    browser.fetch.mockReturnValue(response.promise);
+    const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue(fontAssets);
+    restorers.push(() => module.mockRestore());
+    const props = {
+      fontSource: { bundled: { baseUrl: 'https://shared-missing-xlsx.example/packs/' } },
+      onReady: mock((_api: XlsxAsyncEditorApi) => {}),
+    };
+    const stale = mock((_error: Error) => {});
+    const first = mock((_error: Error) => {});
+    const second = mock((_error: Error) => {});
+    const removed = render(host.asyncEditor({ ...props, onError: stale }));
+    render(host.asyncEditor({ ...props, onError: first }));
+    render(host.asyncEditor({ ...props, onError: second }));
+    try {
+      await waitFor(async () => {
+        await tick();
+        expect(props.onReady).toHaveBeenCalledTimes(3);
+        expect(browser.fetch).toHaveBeenCalledTimes(1);
+      });
+      removed.unmount();
+      await act(async () => response.resolve(new Response(null, { status: 404 })));
+      await waitFor(() => {
+        expect(first).toHaveBeenCalledTimes(1);
+        expect(second).toHaveBeenCalledTimes(1);
+      });
+      expect(stale).not.toHaveBeenCalled();
+      expect(first.mock.lastCall?.[0]).toMatchObject({ code: 'MissingFontPack' });
+      expect(second.mock.lastCall?.[0]).toBe(first.mock.lastCall?.[0]);
+    } finally { response.resolve(new Response(null, { status: 404 })); }
+  });
+
+  it('rejects on-demand PNG export when a face is missing under the versioned root', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const { renderPng, renderPngFonts } = workbookFonts(host, [{ ...regular, family: 'sans-serif' }]);
+    renderPngFonts.mockResolvedValue([regular]);
+    const face = fontAssets.resolveMetricCompatFace(regular.family, false, false)!;
+    const baseUrl = 'https://export-missing-xlsx.example/packs/';
+    const module = spyOn(xlsxDefaultFontManager, 'load').mockResolvedValue(fontAssets);
+    restorers.push(() => module.mockRestore());
+    browser.fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const onError = mock((_error: Error) => {});
+    const api = await readyEditor(host, { fontSource: { bundled: { baseUrl } }, onError });
+
+    await expect(api.renderPng(pngTarget)).rejects.toMatchObject({ name: 'PngExportError', code: 'font-unavailable' });
+    expect(renderPng).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(browser.fetch.mock.calls.map(([url]) => String(url))).toEqual([`${baseUrl}latin/${latinPackVersion}/${face.file}`]);
+  });
+
+  it('leaves script PNG targets to the worker without using the painted inventory', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const { list, renderPng, renderPngFonts } = workbookFonts(host);
+    (list.commands[0] as xlsx.TextCmd).text = 'Example ภาษาไทย';
+    renderPngFonts.mockResolvedValue([]);
+    const source = providerFor(() => async () => bytes.slice().buffer, () => async () => bytes.slice().buffer);
+    const api = await readyEditor(host, { fontSource: source, fonts: [{ family: 'Unused', data: bytes }] });
+    await waitFor(() => expect(browser.installed.size).toBe(3));
+    await api.renderPng(pngTarget);
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toBeUndefined();
+  });
+
+  it('does not request generic CSS families from the selected source for canvas or PNG', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const generic = ['Serif', 'sans-serif', 'monospace', 'system-ui', 'ui-rounded', 'emoji'];
+    const { list, renderPng } = workbookFonts(host, generic.map((family) => ({ ...regular, family })));
+    (list.commands[0] as xlsx.TextCmd).text = 'Example ภาษาไทย';
+    (list.commands[1] as xlsx.TextCmd).runs = [{ start: 0, end: 3, fontFamily: 'fantasy' }];
+    const resolve = mock(() => async () => bytes.slice().buffer);
+    const script = mock(() => async () => bytes.slice().buffer);
+    const api = await readyEditor(host, { fontSource: providerFor(resolve, script) });
+    await advance();
+    await api.renderPng(pngTarget);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(script).not.toHaveBeenCalled();
+    expect(renderPng.mock.calls[0]?.[1]?.fonts).toBeUndefined();
+  });
+
+  it('remembers a deprecated loadFontFace decode miss with an explicit source', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser(async () => { throw new Error('Bad host face'); });
+    workbookFonts(host);
+    const loadFontFace = mock(async () => bytes.slice().buffer);
+    const resolve = mock(() => undefined);
+    const onReady = mock((_api: XlsxAsyncEditorApi) => {});
+    const view = render(host.asyncEditor({ fontSource: providerFor(resolve), loadFontFace, onReady }));
+    await opened();
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    const scroll = view.getByTestId('xlsx-scroll');
+    scroll.scrollTop = 24;
+    fireEvent.scroll(scroll);
+    await waitFor(async () => { await tick(); expect(resolve).toHaveBeenCalledTimes(2); });
+    expect(loadFontFace).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not request PNG fonts when the signal is already aborted', async () => {
+    const host = peerlessHarness();
+    fakeFontBrowser();
+    const { renderPngFonts, renderPng } = workbookFonts(host, []);
+    renderPngFonts.mockResolvedValue([regular]);
+    const resolve = mock(() => async () => bytes.slice().buffer);
+    const api = await readyEditor(host, { fontSource: providerFor(resolve) });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(api.renderPng(pngTarget, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(renderPngFonts).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(renderPng).not.toHaveBeenCalled();
+  });
+
+  it('applies app faces to rich runs when a text command has no family', async () => {
+    const host = peerlessHarness();
+    const browser = fakeFontBrowser();
+    const { list } = workbookFonts(host);
+    const command = list.commands[0] as xlsx.TextCmd;
+    delete command.fontFamily;
+    command.runs = [{ start: 0, end: 3, fontFamily: regular.family }];
+    await readyEditor(host, { fontSource: 'backstop', fonts: [{ family: regular.family, data: bytes }] });
+    expect(lastPaint().commands[0]).toMatchObject({
+      runs: [{ fontFamily: regular.family, cssFontFamily: expect.stringContaining([...browser.installed][0]!.family) }],
+    });
+  });
+
+  for (const [props, code] of [
+    [{ fonts: [{ family: 'Calibri' }] }, 'InvalidFontOptions'],
+    [{ fonts: [{ family: 'Calibri', src: './face.ttf', data: bytes }] }, 'InvalidFontOptions'],
+    [{ fonts: [{ family: 'Calibri', data: bytes }, { family: 'calibri', data: bytes }] }, 'InvalidFontOptions'],
+    [{ fontSource: 'backstop', fonts: [{ family: 'Calibri', src: './face.ttf' }] }, 'InvalidFontOptions'],
+    [{ fontSource: { bundled: { profile: 'lean' } } }, 'UnsupportedProfile'],
+  ] as const) {
+    it(`reports ${code} before opening or fetching for ${JSON.stringify(props)}`, async () => {
+      const browser = fakeFontBrowser();
+      const host = peerlessHarness();
+      const onError = mock((_error: Error) => {});
+      render(host.asyncEditor({ ...props as Partial<XlsxAsyncEditorProps>, onError }));
+      await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+      expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(FontOptionsError);
+      expect(onError.mock.calls[0]?.[0]).toMatchObject({ code });
+      expect(host.open).not.toHaveBeenCalled();
+      expect(browser.fetch).not.toHaveBeenCalled();
+    });
+  }
+
+  for (const failure of ['fetch', 'decode'] as const) {
+    it(`reports an app face ${failure} failure through onError`, async () => {
+      const browser = fakeFontBrowser(async () => { throw new Error('bad font'); });
+      if (failure === 'decode') browser.fetch.mockResolvedValue(new Response(bytes));
+      const host = peerlessHarness();
+      const onError = mock((_error: Error) => {});
+      render(host.asyncEditor({ onError, fonts: [{ family: 'Calibri', src: './face.ttf' }] }));
+      await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+      expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(FontOptionsError);
+      expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: 'InvalidFontOptions' });
+      expect(painted).toHaveLength(0);
+    });
+  }
+});
 
 for (const [key, reverse, address] of [
   ['ArrowRight', { key: 'ArrowLeft' }, 'C1'],
@@ -1642,6 +2862,111 @@ for (const cached of [true, false]) describe(`peerless F2 prefill keyboard repla
     expect(host.sent.filter((command) => command.kind === 'editCell')[0]).toMatchObject({ payload: { args: [0, 250, 0, 'a@'] } });
     await act(async () => geometry.resolve({ sheet: 0, version: 'v1', rect: { x: 0, y: 6000, w: 96, h: 24 }, scrollPosition: { x: 0, y: 6000 } }));
   });
+});
+
+it('autosaves committed cells without submitting the next draft, even after retries run out', async () => {
+  const host = peerlessHarness();
+  const delivered = mock((_bytes: Uint8Array) => {});
+  const states: string[] = [];
+  const view = await host.mount(delivered, false, {
+    autosave: { idleMs: 500, retryMs: 500, maxRetries: 1 }, onSaveState: (state) => states.push(state),
+  });
+  const clock = selectionClock();
+  const save = spyOn(host.session, 'save').mockImplementation(async () =>
+    new TextEncoder().encode(JSON.stringify(Object.fromEntries(host.cells))));
+  restorers.push(clock.restore, () => save.mockRestore());
+  const scroll = view.getByTestId('xlsx-scroll');
+  const input = () => view.getByTestId('xlsx-cell-editor') as HTMLInputElement;
+  let acked = 0;
+  const settle = async (ms = 0) => {
+    await act(async () => { await clock.tick(ms); });
+    await act(async () => {
+      while (acked < host.sent.length) host.ack(host.sent[acked++]!, { paint: true });
+    });
+  };
+
+  await act(async () => { fireEvent.keyDown(scroll, { key: 'a' }); });
+  fireEvent.keyDown(input(), { key: 'Enter' });
+  await settle();
+  expect((view.getByTestId('xlsx-name-box') as HTMLInputElement).value).toBe('A2');
+  fireEvent.keyDown(scroll, { key: 'x' });
+  await settle(501);
+  expect(delivered).not.toHaveBeenCalled();
+  expect(states.slice(-2)).toEqual(['saving', 'dirty']);
+  expect(input().value).toBe('x');
+  await settle(500);
+  expect(states.filter((state) => state === 'saving')).toHaveLength(2);
+  expect(delivered).not.toHaveBeenCalled();
+  fireEvent.keyDown(input(), { key: 'Escape' });
+  expect(view.queryByTestId('xlsx-cell-editor')).toBeNull();
+  expect(host.cells.has('0:1:0')).toBe(false);
+  const formula = view.getByTestId('xlsx-formula-input');
+  act(() => formula.focus());
+  await settle(500);
+  expect(document.activeElement).toBe(formula);
+  expect(delivered).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(new TextDecoder().decode(delivered.mock.calls[0]![0]))).toEqual({ '0:0:0': 'a' });
+
+  act(() => scroll.focus());
+  await act(async () => { fireEvent.keyDown(scroll, { key: 'b' }); });
+  fireEvent.keyDown(input(), { key: 'Enter' });
+  await settle();
+  await settle(501);
+  expect(delivered).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(new TextDecoder().decode(delivered.mock.calls[1]![0]))).toEqual({ '0:0:0': 'a', '0:1:0': 'b' });
+});
+
+async function submitPostponedFormula(status: 'noop' | 'applied') {
+  const host = peerlessHarness();
+  Object.assign(host.session.call, { version: async () => host.session.confirmedBasis.version });
+  let api!: XlsxAsyncEditorApi;
+  const delivered = mock((_bytes: Uint8Array) => {});
+  const states: string[] = [];
+  const view = await host.mount(delivered, false, {
+    onReady(ready) { api = ready; host.ready(); },
+    autosave: { idleMs: 500, retryMs: 500, maxRetries: 1 }, onSaveState: (state) => states.push(state),
+  });
+  const clock = selectionClock();
+  restorers.push(clock.restore);
+  const elapse = async (ms: number) => { await act(async () => { await clock.tick(ms); }); };
+  await act(async () => { fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 'a' }); });
+  fireEvent.keyDown(view.getByTestId('xlsx-cell-editor'), { key: 'Enter' });
+  await act(async () => host.ack(await host.commandAt(0), { paint: true }));
+  expect(host.cells.get('0:0:0')).toBe('a');
+
+  const formula = view.getByTestId('xlsx-formula-input');
+  fireEvent.change(formula, { target: { value: 'x' } });
+  if (status === 'noop') fireEvent.change(formula, { target: { value: '' } });
+  await elapse(1500);
+  expect(states.slice(-4)).toEqual(['saving', 'dirty', 'saving', 'dirty']);
+  expect(delivered).not.toHaveBeenCalled();
+
+  await act(async () => {
+    const reading = api.version();
+    const command = await host.commandAt(1);
+    expect(command).toMatchObject({ kind: 'editCell', payload: { args: [0, 1, 0, status === 'noop' ? '' : 'x'] } });
+    if (status === 'noop') {
+      host.push({ throughSeq: command.seq, version: host.session.confirmedBasis.version,
+        statuses: [{ seq: command.seq, status, committed: false }] });
+    } else host.ack(command);
+    await reading;
+  });
+  return { delivered, elapse, formula };
+}
+
+it('resumes autosave on a no-op formula acknowledgement after retries run out', async () => {
+  const { delivered, elapse } = await submitPostponedFormula('noop');
+  await elapse(1000);
+  expect(delivered).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a postponed autosave clean when the formula bar publishes after saving', async () => {
+  const { delivered, elapse, formula } = await submitPostponedFormula('applied');
+  await elapse(500);
+  expect(delivered).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(formula, { key: 'Escape' });
+  await elapse(500);
+  expect(delivered).toHaveBeenCalledTimes(1);
 });
 
 for (const decision of [true, false, undefined]) {
@@ -3313,11 +4638,81 @@ describe('peerless workbook worker editor', () => {
     });
   }
 
+  it('keeps the content width when revisiting a frozen sheet scrolled to its right edge', async () => {
+    const host = peerlessHarness();
+    const initial = await host.sheetView(0);
+    const frozen = { ...initial, frozenCols: 1, frozenWidth: 96 };
+    host.sheetView.mockImplementation(async (sheet) => sheet === 0 ? frozen : { ...initial, sheet });
+    const view = await host.mount();
+    const scroll = view.getByTestId('xlsx-scroll');
+    Object.defineProperty(scroll, 'offsetWidth', { value: scroll.clientWidth + 16 });
+    const extent = scroll.firstElementChild as HTMLElement;
+    const tab = async (label: string) => {
+      await act(async () => fireEvent.click(view.getByRole('tab', { name: label })));
+      const command = host.sent[host.sent.length - 1];
+      if (command.kind !== 'setActiveSheet') throw new Error('Expected a sheet tab command');
+      await act(async () => host.ack(command, { selection: command.payload.selection }));
+    };
+    const width = parseFloat(extent.style.width);
+    expect(width).toBe(frozen.contentWidth);
+    const rightEdge = width - scroll.clientWidth;
+    scroll.scrollLeft = rightEdge;
+    for (let visit = 0; visit < 3; visit++) {
+      await tab('Second');
+      expect(scroll.scrollLeft).toBe(0);
+      await tab('First');
+      expect(scroll.scrollLeft).toBe(rightEdge);
+      expect(parseFloat(extent.style.width)).toBe(width);
+    }
+  });
+
+  it('opens a sparse sheet at its saved scroll position with room for the viewport', async () => {
+    const host = peerlessHarness();
+    const initial = await host.sheetView(0);
+    const saved = { ...initial, contentWidth: 96, contentHeight: 24, initialScrollX: 192, initialScrollY: 999 * 24 };
+    host.sheetView.mockResolvedValueOnce(saved);
+    const view = await host.mount();
+    const scroll = view.getByTestId('xlsx-scroll');
+    const extent = scroll.firstElementChild as HTMLElement;
+    expect(parseFloat(extent.style.width)).toBeGreaterThanOrEqual(saved.initialScrollX + scroll.clientWidth);
+    expect(parseFloat(extent.style.height)).toBeGreaterThanOrEqual(saved.initialScrollY + scroll.clientHeight);
+    expect(scroll.scrollLeft).toBe(saved.initialScrollX);
+    expect(scroll.scrollTop).toBe(saved.initialScrollY);
+  });
+
+  it('keeps the saved scroll when an earlier visit ends before the sheet view arrives', async () => {
+    const host = peerlessHarness();
+    const initial = await host.sheetView(0);
+    const saved = { ...initial, sheet: 1, initialScrollX: 192, initialScrollY: 936 };
+    const pending = deferred<xlsx.WorkbookSheetView>();
+    host.sheetView.mockImplementation(async (sheet) => sheet === 0 ? initial : pending.promise);
+    const view = await host.mount();
+    const scroll = view.getByTestId('xlsx-scroll');
+    const tab = async (name: string) => {
+      await act(async () => fireEvent.click(view.getByRole('tab', { name })));
+    };
+    await tab('Second');
+    expect(host.sheetView).toHaveBeenLastCalledWith(1);
+    await tab('First');
+    expect(view.getByRole('tab', { name: 'First' }).getAttribute('aria-selected')).toBe('true');
+    await act(async () => pending.resolve(saved));
+    await tab('Second');
+    expect(scroll.scrollLeft).toBe(saved.initialScrollX);
+    expect(scroll.scrollTop).toBe(saved.initialScrollY);
+  });
+
   const neighborPrefetched = async (neighborDelay = 0) => {
     const host = peerlessHarness();
     const sample = await host.frame({ x: 0, y: 0, width: 800, height: 600 });
     host.frame.mockClear();
+    const real = performance.now.bind(performance);
+    let last = 0;
+    let held: number | undefined;
     host.frame.mockImplementation(async (viewport, options) => {
+      if (options?.sheet === 1 && !neighborDelay && held === undefined) {
+        held = last;
+        setTimeout(() => { held = undefined; }, 0);
+      }
       if (options?.sheet === 1 && neighborDelay) await new Promise((resolve) => setTimeout(resolve, neighborDelay));
       return {
         ...sample, viewport, sheet: options?.sheet ?? 0,
@@ -3326,14 +4721,18 @@ describe('peerless workbook worker editor', () => {
           : sample.displayList.commands },
       };
     });
-    const view = await host.mount();
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1500)); });
-    expect(host.frame.mock.calls.some(([, options]) => options?.sheet === 1)).toBe(true);
-    const settled = host.frame.mock.calls.length;
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
-    expect(host.frame.mock.calls.length).toBe(settled);
-    const canvas = () => view.container.querySelector('canvas')!;
-    return { host, view, canvas };
+    const clock = spyOn(performance, 'now').mockImplementation(() => (last = held ?? real()));
+    restorers.push(() => clock.mockRestore());
+    try {
+      const view = await host.mount();
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1500)); });
+      expect(host.frame.mock.calls.some(([, options]) => options?.sheet === 1)).toBe(true);
+      const settled = host.frame.mock.calls.length;
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+      expect(host.frame.mock.calls.length).toBe(settled);
+      const canvas = () => view.container.querySelector('canvas')!;
+      return { host, view, canvas };
+    } finally { clock.mockRestore(); }
   };
 
   it('a sheet tab switch paints the prefetched neighbor frame before the worker replies', async () => {
@@ -3402,6 +4801,38 @@ describe('peerless workbook worker editor', () => {
     }));
     expect(scroll.scrollLeft).toBe(192);
     expect(scroll.scrollTop).toBe(48);
+  });
+
+  it('restores a hyperlink reveal after leaving before the destination sheet view arrives', async () => {
+    const host = peerlessHarness();
+    const initial = await host.sheetView(0);
+    const frame = await host.frame({ x: 0, y: 0, width: 800, height: 600 }, { sheet: 0 });
+    host.frame.mockResolvedValueOnce({ ...frame, displayList: { ...frame.displayList,
+      hyperlinks: [{ top: 0, bottom: 0, left: 0, right: 0, location: 'Second!B30' }],
+    } });
+    const nextView = deferred<xlsx.WorkbookSheetView>();
+    host.sheetView.mockImplementation(async (sheet) => sheet === 0 ? initial : nextView.promise);
+    const view = await host.mount();
+    await advance();
+    const scroll = view.getByTestId('xlsx-scroll');
+    const tab = async (name: string) => {
+      await act(async () => fireEvent.click(view.getByRole('tab', { name })));
+    };
+    await act(async () => {
+      fireEvent.mouseDown(scroll, { clientX: 12, clientY: 12, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 12, clientY: 12, button: 0 });
+      fireEvent.click(scroll, { clientX: 12, clientY: 12 });
+    });
+    expect(host.cellGeometry).toHaveBeenLastCalledWith(1, 29, 1);
+    expect(host.sheetView).toHaveBeenLastCalledWith(1);
+    expect(scroll.scrollLeft).toBe(96);
+    expect(scroll.scrollTop).toBe(696);
+    await tab('First');
+    expect(view.getByRole('tab', { name: 'First' }).getAttribute('aria-selected')).toBe('true');
+    await act(async () => nextView.resolve({ ...initial, sheet: 1, contentWidth: 96, contentHeight: 24 }));
+    await tab('Second');
+    expect(scroll.scrollLeft).toBe(96);
+    expect(scroll.scrollTop).toBe(696);
   });
 
   for (const withSelection of [false, true]) {
@@ -3970,8 +5401,8 @@ describe('peerless workbook worker editor', () => {
 
   it('answers plugin point queries through the peerless hit test and refuses them after replacement', async () => {
     const host = peerlessHarness();
-    host.charts.push({ id: 'chart', label: 'Chart', movable: true, rect: { x: 192, y: 48, w: 96, h: 48 },
-      clip: { x: 192, y: 48, w: 96, h: 48 } });
+    host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: false,
+      rect: { x: 192, y: 48, w: 96, h: 48 }, clip: { x: 192, y: 48, w: 96, h: 48 } });
     const contexts: XlsxPluginContext<null>[] = [];
     const plugins = [defineXlsxPlugin({ id: 'point', createState: () => null, onEvent(context) { contexts.push(context); } })];
     const view = await host.mount(undefined, false, { plugins });
@@ -3995,8 +5426,8 @@ describe('peerless workbook worker editor', () => {
 
   it('replacement cancels retained chart nudges even with the same chart id', async () => {
     const host = peerlessHarness();
-    host.charts.push({ id: 'chart', label: 'Chart', movable: true, rect: { x: 200, y: 100, w: 100, h: 100 },
-      clip: { x: 200, y: 100, w: 100, h: 100 } });
+    host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: false,
+      rect: { x: 200, y: 100, w: 100, h: 100 }, clip: { x: 200, y: 100, w: 100, h: 100 } });
     const view = await host.mount();
     const original = globalThis.setTimeout;
     let callback: (() => void) | undefined;
@@ -4017,6 +5448,26 @@ describe('peerless workbook worker editor', () => {
     await act(async () => callback!());
     expect(host.sent.filter((command) => command.kind === 'moveChart')).toEqual([]);
     expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+  });
+
+  it('refuses save during an active chart resize as it does during a chart drag', async () => {
+    const host = peerlessHarness();
+    host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } });
+    const view = await host.mount();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    const southEast = view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!;
+    fireEvent.pointerDown(southEast, { pointerId: 1, clientX: 384, clientY: 192, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 404, clientY: 202 });
+    expect(await host.commands().execute('save', null))
+      .toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+    expect(host.session.save).not.toHaveBeenCalled();
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 404, clientY: 202, button: 0 });
+    await act(async () => {});
+    expect(host.sent.filter((command) => command.kind === 'resizeChart')).toHaveLength(1);
   });
 
   it('Escape cancels pending offscreen keyboard input before its frame arrives', async () => {
@@ -4655,7 +6106,8 @@ describe('peerless workbook worker editor', () => {
     const host = peerlessHarness();
     const available = spyOn(xlsx, 'isProposalsAvailable').mockReturnValue(true);
     restorers.push(() => available.mockRestore());
-    host.charts.push({ id: 'chart', label: 'Chart', movable: true, rect: { x: 200, y: 100, w: 100, h: 100 }, clip: { x: 200, y: 100, w: 100, h: 100 } });
+    host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: false,
+      rect: { x: 200, y: 100, w: 100, h: 100 }, clip: { x: 200, y: 100, w: 100, h: 100 } });
     const view = await host.mount();
     const execute = host.commands().execute('paintFormat', null);
     await act(async () => {});
@@ -4764,6 +6216,22 @@ describe('workbook worker editor', () => {
     expect(scroll.scrollLeft).toBe(0);
     expect(scroll.scrollTop).toBe(120);
     await act(async () => hydration.resolve(host.peer));
+  });
+
+  it('opens the replace dialog from the legacy worker find and replace command', async () => {
+    harness();
+    let api!: XlsxWorkerEditorApi;
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false}
+      onReady={(ready) => { api = ready; }} />);
+    await opened();
+    await advance();
+    expect(view.queryByRole('dialog')).toBeNull();
+    let result!: Awaited<ReturnType<XlsxWorkerEditorApi['commands']['execute']>>;
+    await act(async () => { result = await api.commands.execute('findReplace', null); });
+    expect(result).toMatchObject({ ok: true });
+    const dialog = await waitFor(() => view.getByRole('dialog'));
+    expect(dialog.textContent).toContain('Replace with');
+    expect(view.queryByTestId('xlsx-input-refusal')).toBeNull();
   });
 
   for (const decision of [true, false, undefined] as const) {
@@ -5347,8 +6815,8 @@ describe('workbook worker editor', () => {
   for (const pending of ['drag', 'nudge', 'queued move'] as const) {
     it(`${pending === 'queued move' ? 'applies' : 'cancels'} a chart ${pending} across a readOnly flip`, async () => {
       const host = harness();
-      host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, rect: { x: 192, y: 96, w: 192, h: 96 },
-        clip: { x: 192, y: 96, w: 192, h: 96 } });
+      host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
+        rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } });
       const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
       await opened();
       const acknowledgment = deferred<void>();
@@ -5997,7 +7465,7 @@ describe('workbook worker editor', () => {
 
   it('rejects the pending cut payload and clipboard write when admission is refused', async () => {
     const host = harness();
-    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true,
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
       rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
     const hydration = deferred<WorkbookHandle>();
     host.hydrate.mockReturnValue(hydration.promise);
@@ -6185,7 +7653,7 @@ describe('workbook worker editor', () => {
 
   it('commits a chart drag through the ordered facade without waiting for animation frames', async () => {
     const host = harness();
-    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true,
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
       rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
     const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
     await opened();
@@ -6198,9 +7666,142 @@ describe('workbook worker editor', () => {
     expect(view.getByTestId('xlsx-chart-selection').style.transform).toBe('translate(0px, 0px)');
   });
 
+  it('shows eight resize handles around a selected two-cell chart', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    const handles = view.getAllByTestId('xlsx-chart-resize-handle');
+    expect(handles.map((handle) => handle.getAttribute('data-handle')))
+      .toEqual(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']);
+    expect(handles.map((handle) => handle.style.cursor)).toEqual([
+      'nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize',
+      'nwse-resize', 'ns-resize', 'nesw-resize', 'ew-resize',
+    ]);
+    expect(handles.find((handle) => handle.getAttribute('data-handle') === 'se')!.style.left).toBe('300px');
+    expect(handles.find((handle) => handle.getAttribute('data-handle') === 'se')!.style.top).toBe('200px');
+    expect(handles.find((handle) => handle.getAttribute('data-handle') === 'nw')!.style.left).toBe('100px');
+  });
+
+  it('previews a south-east resize and commits it once on release', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    const scroll = view.getByTestId('xlsx-scroll');
+    fireEvent.mouseDown(scroll, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    const southEast = view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!;
+    fireEvent.pointerDown(southEast, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+    const selection = view.getByTestId('xlsx-chart-selection');
+    expect(selection.style.width).toBe('230px');
+    expect(selection.style.height).toBe('120px');
+    expect(view.queryByTestId('xlsx-selection')).toBeNull();
+    expect(view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!.style.left).toBe('330px');
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 330, clientY: 220, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.resizeChart.mock.calls).toEqual([
+      [0, 'chart:1', { left: 0, top: 0, right: 30, bottom: 20 }],
+    ]);
+    expect(host.editMethods.moveChart).not.toHaveBeenCalled();
+    expect(host.editMethods.editCell).not.toHaveBeenCalled();
+  });
+
+  it('cancels a resize preview on Escape without mutating the chart', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    const scroll = view.getByTestId('xlsx-scroll');
+    fireEvent.mouseDown(scroll, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 330, clientY: 220, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.resizeChart).not.toHaveBeenCalled();
+    expect(view.getByTestId('xlsx-chart-selection').style.width).toBe('200px');
+    expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8);
+  });
+
+  it('flushes a pending chart nudge before starting a resize', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    const scroll = view.getByTestId('xlsx-scroll');
+    fireEvent.mouseDown(scroll, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    const southEast = view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!;
+    const clock = selectionWindow();
+    act(() => {
+      fireEvent.keyDown(scroll, { key: 'ArrowRight' });
+      expect(host.editMethods.moveChart).not.toHaveBeenCalled();
+      fireEvent.pointerDown(southEast, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+    });
+    await act(async () => {});
+    expect(host.editMethods.moveChart.mock.calls).toEqual([[0, 'chart:1', 1, 0]]);
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+    expect(view.getByTestId('xlsx-chart-selection').style.width).toBe('230px');
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 330, clientY: 220, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.resizeChart.mock.calls).toEqual([
+      [0, 'chart:1', { left: 0, top: 0, right: 30, bottom: 20 }],
+    ]);
+    expect(host.editMethods.moveChart).toHaveBeenCalledTimes(1);
+    await act(async () => { await clock.tick(300); });
+    expect(host.editMethods.moveChart).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows no resize handles for a chart that cannot be resized', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
+  it('shows no resize handles for a placeholder chart', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true, placeholder: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
+  it('shows no resize handles in a read-only editor', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen readOnly allowHostProposals
+      showToolbar={false} />);
+    await opened();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
   it('keeps the origin sheet for a chart drag released after queued navigation', async () => {
     const host = harness();
-    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true,
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
       rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
     const hydration = deferred<WorkbookHandle>();
     host.hydrate.mockReturnValue(hydration.promise);
@@ -6226,7 +7827,7 @@ describe('workbook worker editor', () => {
 
   it('recovers an accepted chart nudge when the worker fails before its timer fires', async () => {
     const host = harness(true);
-    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true,
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
       rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
     host.peerMethods.save.mockImplementation(() => new TextEncoder().encode(JSON.stringify(host.charts[0].rect)));
     let api!: XlsxWorkerEditorApi;
@@ -6667,10 +8268,10 @@ function reviewEdit(view: ReturnType<typeof render>, value: string) {
   fireEvent.keyDown(view.getByTestId('xlsx-cell-editor'), { key: 'Enter' });
 }
 
-function reviewBatch(value: string, version = 'v1'): XlsxEditRequest {
+function reviewBatch(value: string, version = 'v1') {
   return { expectVersion: version, steps: [{ op: 'setCellInputs',
     target: { sheetId: 'sheet:0', range: { kind: 'rowCol', start: { row: 0, col: 0 }, end: { row: 0, col: 0 } } },
-    inputs: [[value]], expect: { cells: [[{ displayText: 'initial' }]] } }] };
+    inputs: [[value]], expect: { cells: [[{ displayText: 'initial' }]] } }] } satisfies XlsxEditRequest;
 }
 
 function replaceClipboard(name: 'write' | 'writeText' | 'readText' | 'read', value: unknown) {
@@ -6718,7 +8319,7 @@ for (const wait of ['hydration', 'ready'] as const) {
 it('drains a buffered chart nudge before its timer expires on disposal', async () => {
   const host = harness();
   host.charts.push({ id: 'chart', label: 'Chart', rect: { x: 192, y: 96, w: 192, h: 96 },
-    clip: { x: 192, y: 96, w: 192, h: 96 }, movable: true });
+    clip: { x: 192, y: 96, w: 192, h: 96 }, movable: true, resizable: false });
   const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
   await opened();
   fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
@@ -6794,7 +8395,7 @@ for (const mode of ['unsupported-cut', 'construct-cut', 'throw-cut', 'deny-cut',
 it('renders target-changed and gesture-active command refusals', async () => {
   const host = harness();
   host.charts.push({ id: 'chart', label: 'Chart', rect: { x: 192, y: 96, w: 192, h: 96 },
-    clip: { x: 192, y: 96, w: 192, h: 96 }, movable: true });
+    clip: { x: 192, y: 96, w: 192, h: 96 }, movable: true, resizable: false });
   let api!: XlsxWorkerEditorApi;
   const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen onReady={(value) => { api = value; }} />);
   await opened();
@@ -6815,6 +8416,31 @@ it('renders target-changed and gesture-active command refusals', async () => {
   reviewEdit(view, 'after refusal');
   await advance();
   expect(host.cells.get('0:0:0')).toBe('after refusal');
+});
+
+it('refuses Ctrl+S during an active chart resize as it does during a chart drag', async () => {
+  const host = harness();
+  host.charts.push({ id: 'chart', label: 'Chart', rect: { x: 192, y: 96, w: 192, h: 96 },
+    clip: { x: 192, y: 96, w: 192, h: 96 }, movable: true, resizable: true });
+  let api!: XlsxWorkerEditorApi;
+  const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen onReady={(value) => { api = value; }} />);
+  await opened();
+  fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+  fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+  const southEast = view.getAllByTestId('xlsx-chart-resize-handle')
+    .find((handle) => handle.getAttribute('data-handle') === 'se')!;
+  fireEvent.pointerDown(southEast, { pointerId: 1, clientX: 384, clientY: 192, button: 0 });
+  fireEvent.pointerMove(window, { pointerId: 1, clientX: 404, clientY: 202 });
+  fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 's', ctrlKey: true });
+  await advance();
+  expect(view.getByTestId('xlsx-input-refusal').textContent).toBe('Finish moving the chart first.');
+  expect(host.editMethods.save).not.toHaveBeenCalled();
+  expect(api.failure).toBeNull();
+  fireEvent.pointerUp(window, { pointerId: 1, clientX: 404, clientY: 202, button: 0 });
+  await advance();
+  expect(host.editMethods.resizeChart.mock.calls).toEqual([
+    [0, 'chart', { left: 0, top: 0, right: 20, bottom: 10 }],
+  ]);
 });
 
 for (const route of ['cut', 'bold'] as const) {
@@ -8085,7 +9711,7 @@ it('holds the commit preview until its default fonts settle and repaints it with
     return { createDefaultFontPainter: (_decoder: unknown, onRepaint: () => void) => {
       repaint = onRepaint;
       return { load: async () => {}, adopt: () => {}, dispose: () => {},
-        paint: (_list: DisplayList, paint: () => void) => { paint(); return facesSettled; } };
+        paint: (list: DisplayList, paint: (list: DisplayList) => void) => { paint(list); return facesSettled; } };
     } } as unknown as Awaited<ReturnType<typeof defaultFontPainterModule.load>>;
   });
   const hydration = deferred<WorkbookHandle>();
@@ -8164,7 +9790,7 @@ it('a commit preview held for default fonts settles when default fonts are turne
   const load = spyOn(defaultFontPainterModule, 'load').mockImplementation(async () => {
     await painterModule.promise;
     return { createDefaultFontPainter: () => ({ load: async () => {}, adopt: () => {}, dispose: () => {},
-      paint: (_list: DisplayList, paint: () => void) => { paint(); return false; } }) } as unknown as
+      paint: (list: DisplayList, paint: (list: DisplayList) => void) => { paint(list); return false; } }) } as unknown as
       Awaited<ReturnType<typeof defaultFontPainterModule.load>>;
   });
   const hydration = deferred<WorkbookHandle>();
@@ -9130,6 +10756,155 @@ it('peerless host props set initial zoom and root style and notify versions', as
   expect(changes).toEqual([host.session.confirmedBasis.version]);
 });
 
+function peerlessPictureHarness() {
+  const host = peerlessHarness();
+  const assetId = 'xl/media/image1.png';
+  const frame = host.frame.getMockImplementation()!;
+  host.frame.mockImplementation(async (...args) => {
+    const result = await frame(...args);
+    return { ...result, displayList: { ...result.displayList,
+      commands: [{ op: 'image', assetId, x: 10, y: 20, w: 30, h: 40 }] } };
+  });
+  const mediaBytes = mock(async (_assetId: string) => new Uint8Array([
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 73, 68, 65, 84, 0, 0, 0, 0,
+  ]).buffer);
+  Object.assign(host.session.call, { mediaBytes });
+  const bitmap = { width: 2, height: 2, close: mock(() => {}) };
+  const decoded = deferred<ImageBitmap>();
+  const decodeImage = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, writable: true,
+    value: mock<() => Promise<ImageBitmap>>(async () => ({ width: 2, height: 2, close() {} }))
+      .mockReturnValueOnce(decoded.promise) });
+  restorers.push(() => {
+    if (decodeImage) Object.defineProperty(globalThis, 'createImageBitmap', decodeImage);
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+  });
+  const drawImage = mock((..._args: Parameters<CanvasRenderingContext2D['drawImage']>) => {});
+  const context = {
+    save() {}, restore() {}, setTransform() {}, beginPath() {}, rect() {}, clip() {}, clearRect() {}, drawImage,
+  } as unknown as CanvasRenderingContext2D;
+  const paint = spyOn(xlsx, 'paintDisplayList').mockImplementation((_context, list, dpr, origin, options) =>
+    paintDisplayList(context, list, dpr, origin, options));
+  restorers.push(() => paint.mockRestore());
+  return { ...host, assetId, mediaBytes, bitmap, decoded, drawImage };
+}
+
+it('peerless paints pictures through a resolveImage that reads the image part from the session', async () => {
+  const host = peerlessPictureHarness();
+  await host.mount();
+  await waitFor(() => expect(host.mediaBytes).toHaveBeenCalledTimes(1));
+  await act(async () => { for (const command of [...host.sent]) host.ack(command); });
+  await advance();
+  expect(host.drawImage).not.toHaveBeenCalled();
+  await act(async () => { host.decoded.resolve(host.bitmap); });
+  await advance();
+  expect(host.drawImage).toHaveBeenCalledWith(host.bitmap, 0, 0, 2, 2, 10, 20, 30, 40);
+  expect(host.mediaBytes.mock.calls).toEqual([[host.assetId]]);
+});
+
+for (const event of ['session failure', 'workbook replacement', 'unmount'] as const) {
+  it(`peerless disposes worksheet pictures on ${event}`, async () => {
+    const host = peerlessPictureHarness();
+    const view = await host.mount();
+    await act(async () => { host.decoded.resolve(host.bitmap); });
+    await advance();
+    expect(host.bitmap.close).not.toHaveBeenCalled();
+
+    if (event === 'workbook replacement') {
+      host.open.mockResolvedValueOnce({ ...host.session, commandIdentity: { session: 'replacement', incarnation: 'worker' } });
+    }
+    await act(async () => {
+      if (event === 'session failure') host.fail(new SessionFailure('crash', 'Worker stopped'));
+      else if (event === 'workbook replacement') host.replace(view);
+      else view.unmount();
+    });
+    expect(host.bitmap.close).toHaveBeenCalledTimes(1);
+    if (event === 'workbook replacement') {
+      await advance();
+      expect(host.ready).toHaveBeenCalledTimes(2);
+      expect(host.mediaBytes.mock.calls).toEqual([[host.assetId], [host.assetId]]);
+    }
+  });
+}
+
+it('peerless shows no tab for a sheet the edit state marks hidden', async () => {
+  const host = peerlessHarness();
+  (host.session.editState as { sheets?: unknown[] }).sheets = [
+    { id: 'sheet:0', index: 0, name: 'First' }, { id: 'sheet:1', index: 1, name: 'Second', hidden: true },
+  ];
+  const view = await host.mount();
+  expect(view.queryByRole('tab', { name: 'Second' })).toBeNull();
+  expect(view.getByRole('tab', { name: 'First' })).not.toBeNull();
+});
+
+const hiddenBetween = [
+  { id: 'sheet:0', index: 0, name: 'First' }, { id: 'sheet:1', index: 1, name: 'Second', hidden: true },
+  { id: 'sheet:2', index: 2, name: 'Third' },
+];
+
+it('peerless announces the position among shown tabs', async () => {
+  const host = peerlessHarness();
+  (host.session.editState as { sheets?: unknown[] }).sheets = hiddenBetween;
+  const view = await host.mount();
+  const scroll = view.getByTestId('xlsx-scroll');
+  const region = view.getByTestId('xlsx-live-region');
+  await act(async () => { scroll.focus(); });
+  await waitFor(async () => {
+    await advance();
+    expect(region.textContent).toContain('A1');
+  }, MOUNTED);
+  await act(async () => { fireEvent.keyDown(scroll, { key: 'PageDown', ctrlKey: true }); });
+  await waitFor(() => expect(host.sent.some((entry) => entry.kind === 'setActiveSheet')).toBe(true), MOUNTED);
+  const command = host.sent.find((entry) => entry.kind === 'setActiveSheet');
+  if (!command || command.kind !== 'setActiveSheet') throw new Error('Expected a sheet command');
+  await act(async () => host.ack(command, { selection: command.payload.selection, paint: true }));
+  await waitFor(async () => {
+    await advance();
+    expect(region.textContent).toContain('Third, sheet 2 of 2');
+  }, MOUNTED);
+});
+
+it('peerless prefetches the next shown sheet across a hidden sheet', async () => {
+  const host = peerlessHarness();
+  (host.session.editState as { sheets?: unknown[] }).sheets = hiddenBetween;
+  await host.mount();
+  await waitFor(async () => {
+    await advance();
+    expect(host.frame.mock.calls.some(([, options]) => options?.sheet === 2)).toBe(true);
+  }, MOUNTED);
+  expect(host.sheetView).not.toHaveBeenCalledWith(1);
+});
+
+it('peerless keeps the active hidden tab until navigating to a visible sheet', async () => {
+  const host = peerlessHarness();
+  Object.assign(host.session.editState, { sheets: hiddenBetween, activeSheet: 1 });
+  const view = await host.mount();
+  expect(view.getByRole('tab', { name: 'Second' }).getAttribute('aria-selected')).toBe('true');
+  await act(async () => { fireEvent.click(view.getByRole('tab', { name: 'Third' })); });
+  expect(view.getByRole('tab', { name: 'Third' }).getAttribute('aria-selected')).toBe('true');
+  expect(view.queryByRole('tab', { name: 'Second' })).toBeNull();
+});
+
+it('peerless Ctrl+PageDown steps over a hidden sheet', async () => {
+  const host = peerlessHarness();
+  (host.session.editState as { sheets?: unknown[] }).sheets = hiddenBetween;
+  const view = await host.mount();
+  await act(async () => { fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 'PageDown', ctrlKey: true }); });
+  await waitFor(() => expect(host.sent.filter((command) => command.kind === 'setActiveSheet')).toHaveLength(1));
+  const switched = host.sent.find((command) => command.kind === 'setActiveSheet')!;
+  if (switched.kind !== 'setActiveSheet') throw new Error('Expected a sheet command');
+  expect(switched.payload.args).toEqual([2]);
+});
+
+it('peerless names the grid for the active sheet when a hidden sheet comes before it', async () => {
+  const host = peerlessHarness();
+  (host.session.editState as { sheets?: unknown[]; activeSheet?: number }).sheets = hiddenBetween;
+  (host.session.editState as { activeSheet?: number }).activeSheet = 2;
+  const view = await host.mount(undefined, false, { i18n: { a11y: { gridLabel: 'Grid of {sheet}' } } });
+  await waitFor(() => expect(view.getByRole('grid', { name: 'Grid of Third' })).not.toBeNull());
+});
+
 for (const [callback, downloadOnSave, downloads] of [
   [true, undefined, 0], [false, undefined, 1], [true, true, 1], [false, false, 0],
 ] as const) {
@@ -9154,6 +10929,85 @@ it('peerless shows the supplied indicator while the workbook opens', async () =>
   await act(async () => { pending.resolve(host.session); });
   await opened();
   await waitFor(() => expect(view.queryByText('Workbook opening')).toBeNull());
+});
+
+it('peerless shows the indicator in a status layer over the workspace that leaves the root children as they are', async () => {
+  const host = peerlessHarness();
+  const pending = deferred<WorkbookSession>();
+  host.open.mockReturnValue(pending.promise);
+  const ready = mock((_api: XlsxAsyncEditorApi) => {});
+  const onError = mock((_error: Error) => {});
+  const rootChildren = (root: HTMLElement) => Array.from(root.children)
+    .map((child) => child.getAttribute('data-testid') ?? child.getAttribute('role') ?? child.tagName);
+  const view = render(host.asyncEditor({ onReady: ready, onError }));
+  await waitFor(() => expect(view.queryByTestId('xlsx-workspace')).not.toBeNull());
+  const plain = rootChildren(view.getByRole('application'));
+  expect(plain).toContain('xlsx-toolbar');
+  expect(plain).toContain('xlsx-workspace');
+  view.rerender(host.asyncEditor({ onReady: ready, onError,
+    loadingIndicator: <div data-testid="host-indicator" style={{ height: '100%' }}>Workbook opening</div> }));
+  await waitFor(() => expect(view.queryByTestId('host-indicator')).not.toBeNull());
+  const root = view.getByRole('application');
+  expect(rootChildren(root)).toEqual(plain);
+  const indicator = view.getByTestId('host-indicator');
+  const layer = indicator.closest('[data-testid="xlsx-loading"]') as HTMLElement;
+  expect(root.style.position).toBe('relative');
+  expect(layer).not.toBe(indicator);
+  expect(layer.getAttribute('data-testid')).toBe('xlsx-loading');
+  expect(layer.getAttribute('role')).toBe('status');
+  expect(layer.style.position).toBe('absolute');
+  expect(layer.style.pointerEvents).toBe('none');
+  const workspace = view.getByTestId('xlsx-workspace');
+  expect(layer.parentElement).toBe(workspace);
+  expect(workspace.parentElement).toBe(root);
+  await act(async () => { pending.resolve(host.session); });
+  await opened();
+  await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(view.queryByTestId('xlsx-loading')).toBeNull());
+  expect(view.queryByTestId('host-indicator')).toBeNull();
+  expect(onError).not.toHaveBeenCalled();
+});
+
+it('peerless anchors the loading layer to the workspace when the host style makes the root static', async () => {
+  const host = peerlessHarness();
+  const pending = deferred<WorkbookSession>();
+  host.open.mockReturnValue(pending.promise);
+  const view = render(host.asyncEditor({ style: { position: 'static' },
+    loadingIndicator: <div data-testid="host-indicator">Workbook opening</div> }));
+  await waitFor(() => expect(view.queryByTestId('xlsx-workspace')).not.toBeNull());
+  const root = view.getByRole('application');
+  const layer = view.getByTestId('xlsx-loading');
+  expect(root.style.position).toBe('static');
+  let anchor = layer.parentElement;
+  while (anchor && !['relative', 'absolute', 'fixed', 'sticky'].includes(anchor.style.position)) anchor = anchor.parentElement;
+  expect(anchor).toBe(view.getByTestId('xlsx-workspace'));
+  expect(root.contains(anchor)).toBe(true);
+  await act(async () => { pending.resolve(host.session); });
+  await opened();
+  await waitFor(() => expect(view.queryByTestId('xlsx-loading')).toBeNull());
+});
+
+it('peerless shows a numeric 0 indicator in the loading layer', async () => {
+  const host = peerlessHarness();
+  const pending = deferred<WorkbookSession>();
+  host.open.mockReturnValue(pending.promise);
+  const view = render(host.asyncEditor({ loadingIndicator: 0 }));
+  await waitFor(() => expect(view.queryByTestId('xlsx-workspace')).not.toBeNull());
+  expect(view.queryByTestId('xlsx-loading')?.textContent).toBe('0');
+  await act(async () => { pending.resolve(host.session); });
+  await opened();
+  await waitFor(() => expect(view.queryByTestId('xlsx-loading')).toBeNull());
+});
+
+for (const indicator of ['', false, null] as const) it(`peerless renders no loading layer for the indicator ${JSON.stringify(indicator)}`, async () => {
+  const host = peerlessHarness();
+  const pending = deferred<WorkbookSession>();
+  host.open.mockReturnValue(pending.promise);
+  const view = render(host.asyncEditor({ loadingIndicator: indicator }));
+  await waitFor(() => expect(view.queryByTestId('xlsx-workspace')).not.toBeNull());
+  expect(view.queryByTestId('xlsx-loading')).toBeNull();
+  await act(async () => { pending.resolve(host.session); });
+  await opened();
 });
 
 
@@ -9259,7 +11113,7 @@ it('T19b: XL offscreen selection settles with layout-unavailable', async () => {
 
 it('T20: XL chart selection settles with missing-target', async () => {
   const host = harness(true);
-  host.charts.push({ id: 'chart', label: 'Chart', movable: false,
+  host.charts.push({ id: 'chart', label: 'Chart', movable: false, resizable: false,
     rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
   const clock = selectionWindow();
   const anchors: Array<XlsxAnchorGeometryResult | null> = [];
@@ -9285,6 +11139,977 @@ it('T20: XL chart selection settles with missing-target', async () => {
     await act(async () => { await clock.tick(700); });
     expect(anchors).toHaveLength(1);
   } finally { cleanup(); }
+});
+
+describe('workbook worker editor header interactions', () => {
+  const mountLegacy = async () => {
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} showSheetHeaders />);
+    await opened();
+    return view;
+  };
+  // the accessible mirror reports every selected cell the frame painted, so a
+  // whole-track selection is visible there however far past the window it reaches.
+  const selectedAddresses = (view: ReturnType<typeof render>) =>
+    Array.from(view.queryAllByRole('gridcell', { selected: true }) as Element[],
+      (cell) => (cell.textContent ?? '').split(',')[0]!.trim());
+
+  it('hides the header bands by default in the legacy editor', async () => {
+    harness();
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    expect(view.queryByTestId('xlsx-grid')).toBeNull();
+    expect(view.queryByTestId('xlsx-column-headers')).toBeNull();
+    expect(view.queryByTestId('xlsx-row-headers')).toBeNull();
+  });
+
+  it('hides the header bands by default in the peerless editor', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: undefined });
+    expect(view.queryByTestId('xlsx-grid')).toBeNull();
+    expect(view.queryByTestId('xlsx-column-headers')).toBeNull();
+    expect(view.queryByTestId('xlsx-row-headers')).toBeNull();
+  });
+
+  it('sends no ops when a whole-sheet row boundary is dragged in the peerless editor', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    const band = view.getByTestId('xlsx-row-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 20, clientY: 24, pointerId: 8 });
+    fireEvent.pointerMove(band, { clientX: 20, clientY: 56, pointerId: 8 });
+    fireEvent.pointerUp(band, { button: 0, clientX: 20, clientY: 56, pointerId: 8 });
+    await act(async () => {});
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([]);
+  });
+
+  it('sends no ops when a whole-sheet row boundary is dragged in the legacy editor', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    const band = view.getByTestId('xlsx-row-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 20, clientY: 24, pointerId: 8 });
+    fireEvent.pointerMove(band, { clientX: 20, clientY: 56, pointerId: 8 });
+    fireEvent.pointerUp(band, { clientX: 20, clientY: 56, pointerId: 8 });
+    expect(applyOps).not.toHaveBeenCalled();
+  });
+
+  it('selects the whole column from the column header', async () => {
+    harness();
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+    await waitFor(() => expect(selectedAddresses(view).length).toBeGreaterThan(1));
+    expect(selectedAddresses(view).every((address) => address.startsWith('A'))).toBe(true);
+    expect(selectedAddresses(view)).toEqual(['A1', 'A2', 'A3', 'A4']);
+  });
+
+  it('selects the whole sheet from the corner above the row numbers', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult =>
+      ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    // the raw selection is what the accessible mirror receives, so its range is
+    // the sheet's own extent rather than the painted window's.
+    const a11y = spyOn(xlsx, 'buildA11yGrid');
+    restorers.push(() => a11y.mockRestore());
+    fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    const calls = a11y.mock.calls;
+    expect(calls[calls.length - 1]![1]).toEqual({
+      anchor: { row: 0, col: 0 },
+      focus: { row: 0, col: 0 },
+      range: { top: 0, left: 0, bottom: XLSX_MAX_ROWS - 1, right: XLSX_MAX_COLUMNS - 1 },
+    } satisfies Selection);
+    expect(applyOps).not.toHaveBeenCalled();
+  });
+
+  it('drops a dragged legacy chart and disarms its move when a column header is pressed', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseMove(view.getByTestId('xlsx-scroll'), { clientX: 150, clientY: 140, buttons: 1 });
+    expect(view.getByTestId('xlsx-chart-selection').style.transform).toBe('translate(30px, 20px)');
+    fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+    fireEvent.mouseUp(window, { clientX: 150, clientY: 140, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.moveChart).not.toHaveBeenCalled();
+  });
+
+  it('drops a resizing legacy chart when the select-all corner is pressed', async () => {
+    const host = harness();
+    host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+      rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+    expect(view.getByTestId('xlsx-chart-selection').style.width).toBe('230px');
+    fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 330, clientY: 220, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.resizeChart).not.toHaveBeenCalled();
+    expect(host.editMethods.moveChart).not.toHaveBeenCalled();
+  });
+
+  for (const target of ['a column header', 'the select-all corner']) {
+    it(`drops a resizing peerless chart when ${target} is pressed`, async () => {
+      const host = peerlessHarness();
+      host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: true,
+        rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } });
+      const view = await host.mount(undefined, false, { showSheetHeaders: true });
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+      await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+      fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+        .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 384, clientY: 192, button: 0 });
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 404, clientY: 202 });
+      expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+      await act(async () => {
+        if (target === 'a column header') {
+          fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+        } else {
+          fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+        }
+      });
+      await waitFor(() => expect(view.queryByTestId('xlsx-chart-selection')).toBeNull());
+      expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 404, clientY: 202, button: 0 });
+      await act(async () => {});
+      expect(host.sent.filter((command) => command.kind === 'resizeChart')).toEqual([]);
+    });
+
+    it(`disarms a dragged peerless chart move when ${target} is pressed`, async () => {
+      const host = peerlessHarness();
+      host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: true,
+        rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } });
+      const view = await host.mount(undefined, false, { showSheetHeaders: true });
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+      fireEvent.mouseMove(view.getByTestId('xlsx-scroll'), { clientX: 240, clientY: 130, buttons: 1 });
+      await act(async () => {
+        if (target === 'a column header') {
+          fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+        } else {
+          fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+        }
+      });
+      fireEvent.mouseUp(window, { clientX: 240, clientY: 130, button: 0 });
+      await act(async () => {});
+      expect(host.sent.filter((command) => command.kind === 'moveChart')).toEqual([]);
+      await act(async () => { for (const command of host.sent) host.ack(command); });
+      expect(await host.commands().execute('save', null))
+        .not.toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+    });
+
+    it(`ends a peerless chart resize when ${target} is pressed`, async () => {
+      const host = peerlessHarness();
+      host.charts.push({ id: 'chart', label: 'Chart', movable: true, resizable: true,
+        rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } });
+      const view = await host.mount(undefined, false, { showSheetHeaders: true });
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+      await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+      const width = view.getByTestId('xlsx-chart-selection').style.width;
+      fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+        .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 384, clientY: 192, button: 0 });
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 404, clientY: 202 });
+      await act(async () => {
+        if (target === 'a column header') {
+          fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+        } else {
+          fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+        }
+      });
+      await act(async () => { for (const command of host.sent) host.ack(command); });
+      expect(await host.commands().execute('save', null))
+        .not.toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+      // the chart is selected again, so a still-live resize would preview and commit on it.
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+      await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 444, clientY: 222 });
+      expect(view.getByTestId('xlsx-chart-selection').style.width).toBe(width);
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 444, clientY: 222, button: 0 });
+      await act(async () => {});
+      expect(host.sent.filter((command) => command.kind === 'resizeChart')).toEqual([]);
+    });
+
+    it(`ends a legacy chart resize when ${target} is pressed`, async () => {
+      const host = harness();
+      host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+        rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+      let api!: XlsxWorkerEditorApi;
+      const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} showSheetHeaders
+        onReady={(value) => { api = value; }} />);
+      await opened();
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+      fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+        .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+      expect(view.getByTestId('xlsx-chart-selection').style.width).toBe('230px');
+      if (target === 'a column header') {
+        fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+      } else {
+        fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+      }
+      let saved!: unknown;
+      await act(async () => { saved = await api.commands.execute('save', null); });
+      expect(saved).not.toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+      fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 360, clientY: 240 });
+      expect(view.getByTestId('xlsx-chart-selection').style.width).toBe('200px');
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 360, clientY: 240, button: 0 });
+      await act(async () => {});
+      expect(host.editMethods.resizeChart).not.toHaveBeenCalled();
+    });
+  }
+
+  const peerlessChart = { id: 'chart', label: 'Chart', movable: true, resizable: true,
+    rect: { x: 192, y: 96, w: 192, h: 96 }, clip: { x: 192, y: 96, w: 192, h: 96 } };
+  const legacyChart = { id: 'chart:1', label: 'Chart', movable: true, resizable: true,
+    rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } };
+
+  it('keeps a peerless chart deselected when the corner is clicked over a whole-sheet selection', async () => {
+    const host = peerlessHarness();
+    host.charts.push(peerlessChart);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    await waitFor(() => expect(view.queryByTestId('xlsx-chart-selection')).toBeNull());
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+    fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 'Delete' });
+    await act(async () => {});
+    expect(host.sent[host.sent.length - 1]).toMatchObject({ kind: 'applyOps', payload: { toolbar: { id: 'clear' } } });
+  });
+
+  it('drops a peerless chart at pointer down on the corner over a whole-sheet selection', async () => {
+    const host = peerlessHarness();
+    host.charts.push(peerlessChart);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    await act(async () => { fireEvent.pointerDown(view.getByTestId('xlsx-grid-corner'), { pointerId: 2, button: 0 }); });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 'Delete' });
+    await act(async () => {});
+    expect(host.sent[host.sent.length - 1]).toMatchObject({ kind: 'applyOps', payload: { toolbar: { id: 'clear' } } });
+  });
+
+  it('drops a legacy chart at pointer down on the corner over a whole-sheet selection', async () => {
+    const host = harness();
+    host.charts.push(legacyChart);
+    const view = await mountLegacy();
+    fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    fireEvent.pointerDown(view.getByTestId('xlsx-grid-corner'), { pointerId: 2, button: 0 });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    fireEvent.click(view.getByTestId('xlsx-grid-corner'));
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
+  it('ends a peerless chart resize at pointer down on the corner, before any release', async () => {
+    const host = peerlessHarness();
+    host.charts.push(peerlessChart);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 384, clientY: 192, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 404, clientY: 202 });
+    await act(async () => { fireEvent.pointerDown(view.getByTestId('xlsx-grid-corner'), { pointerId: 2, button: 0 }); });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(await host.commands().execute('save', null))
+      .not.toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 404, clientY: 202, button: 0 });
+    await act(async () => {});
+    expect(host.sent.filter((command) => command.kind === 'resizeChart')).toEqual([]);
+  });
+
+  it('ends a legacy chart resize at pointer down on the corner, before any release', async () => {
+    const host = harness();
+    host.charts.push(legacyChart);
+    let api!: XlsxWorkerEditorApi;
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} showSheetHeaders
+      onReady={(value) => { api = value; }} />);
+    await opened();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.pointerDown(view.getAllByTestId('xlsx-chart-resize-handle')
+      .find((handle) => handle.getAttribute('data-handle') === 'se')!, { pointerId: 1, clientX: 300, clientY: 200, button: 0 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 330, clientY: 220 });
+    fireEvent.pointerDown(view.getByTestId('xlsx-grid-corner'), { pointerId: 2, button: 0 });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    let saved!: unknown;
+    await act(async () => { saved = await api.commands.execute('save', null); });
+    expect(saved).not.toMatchObject({ ok: false, failure: { code: 'gesture-active' } });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 330, clientY: 220, button: 0 });
+    await act(async () => {});
+    expect(host.editMethods.resizeChart).not.toHaveBeenCalled();
+  });
+
+  it('drops a peerless chart at pointer down on a column resize edge and still resizes the column', async () => {
+    const host = peerlessHarness();
+    host.charts.push(peerlessChart);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    const band = view.getByTestId('xlsx-column-headers');
+    await act(async () => { fireEvent.pointerDown(band, { button: 0, clientX: 192, clientY: 0, pointerId: 4 }); });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+    fireEvent.pointerMove(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    fireEvent.pointerUp(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    await waitFor(() => expect(host.sent.filter((command) => command.kind === 'applyOps')).toHaveLength(1));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([
+      expect.objectContaining({ payload: { args: [[
+        { type: 'setColWidth', sheet: 0, col: 1, width: 18 },
+      ]] } }),
+    ]);
+    expect(host.sent.filter((command) => command.kind === 'resizeChart')).toEqual([]);
+  });
+
+  it('drops a legacy chart at pointer down on a column resize edge and still resizes the column', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    host.charts.push(legacyChart);
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 192, clientY: 0, pointerId: 4 });
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+    fireEvent.pointerMove(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    fireEvent.pointerUp(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([{ type: 'setColWidth', sheet: 0, col: 1, width: 18 }]);
+    expect(host.editMethods.resizeChart).not.toHaveBeenCalled();
+  });
+
+  it('drops a peerless chart when the header menu opens on an already selected column', async () => {
+    const host = peerlessHarness();
+    host.charts.push(peerlessChart);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    const header = view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!;
+    await act(async () => { fireEvent.mouseDown(header); });
+    await waitFor(() => expect(selectedAddresses(view).every((address) => address.startsWith('B'))).toBe(true));
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 210, clientY: 110, button: 0 });
+    await waitFor(() => expect(view.getAllByTestId('xlsx-chart-resize-handle')).toHaveLength(8));
+    fireEvent.contextMenu(header, { button: 2, clientX: 120, clientY: 8 });
+    await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
+  it('drops a legacy chart when the header menu opens on a column', async () => {
+    const host = harness();
+    host.charts.push(legacyChart);
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+    fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy();
+    const header = view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!;
+    fireEvent.contextMenu(header, { button: 2, clientX: 120, clientY: 8 });
+    await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+    expect(view.queryAllByTestId('xlsx-chart-resize-handle')).toEqual([]);
+  });
+
+  for (const axis of ['col', 'row'] as const) {
+    const label = (view: ReturnType<typeof render>) => view.getByTestId(axis === 'col' ? 'xlsx-column-headers' : 'xlsx-row-headers')
+      .querySelector(axis === 'col' ? '[data-col="1"]' : '[data-row="1"]')!;
+    const menu = axis === 'col' ? 'xlsx-column-header-menu' : 'xlsx-row-header-menu';
+
+    it(`ends a peerless chart move at a right-button press on a ${axis} header, before its menu opens`, async () => {
+      const host = peerlessHarness();
+      host.charts.push(peerlessChart);
+      const view = await host.mount(undefined, false, { showSheetHeaders: true });
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 210, clientY: 110, button: 0 });
+      await waitFor(() => expect(view.getByTestId('xlsx-chart-selection')).toBeTruthy());
+      fireEvent.mouseMove(view.getByTestId('xlsx-scroll'), { clientX: 240, clientY: 130, buttons: 1 });
+      await act(async () => { fireEvent.pointerDown(label(view), { pointerId: 2, button: 2 }); });
+      expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+      expect(view.queryByTestId(menu)).toBeNull();
+      fireEvent.contextMenu(label(view), { button: 2, clientX: 120, clientY: 30 });
+      await waitFor(() => view.getByTestId(menu));
+      fireEvent.mouseUp(window, { clientX: 240, clientY: 130, button: 0 });
+      await act(async () => {});
+      expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+      expect(host.sent.filter((command) => command.kind === 'moveChart')).toEqual([]);
+    });
+
+    it(`ends a legacy chart move at a right-button press on a ${axis} header, before its menu opens`, async () => {
+      const host = harness();
+      host.charts.push(legacyChart);
+      const view = await mountLegacy();
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+      fireEvent.mouseMove(view.getByTestId('xlsx-scroll'), { clientX: 150, clientY: 140, buttons: 1 });
+      expect(view.getByTestId('xlsx-chart-selection').style.transform).toBe('translate(30px, 20px)');
+      fireEvent.pointerDown(label(view), { pointerId: 2, button: 2 });
+      expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+      expect(view.queryByTestId(menu)).toBeNull();
+      fireEvent.contextMenu(label(view), { button: 2, clientX: 120, clientY: 30 });
+      await waitFor(() => view.getByTestId(menu));
+      fireEvent.mouseUp(window, { clientX: 150, clientY: 140, button: 0 });
+      await act(async () => {});
+      expect(view.queryByTestId('xlsx-chart-selection')).toBeNull();
+      expect(host.editMethods.moveChart).not.toHaveBeenCalled();
+    });
+  }
+
+  it('anchors a shifted column header on the pressed track, not on a merged cell', async () => {
+    const host = harness();
+    widen(host.sessionMethods.frame);
+    // B1:C1 is merged; C's header sits inside it.
+    Object.assign(host.peerMethods, { mergedRanges: () => [{ start: { row: 0, col: 1 }, end: { row: 0, col: 2 } }] });
+    const view = await mountLegacy();
+    // the harness paints 96px tracks, so C's label is the one holding C1.
+    fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="2"]')!);
+    await waitFor(() => expect(selectedAddresses(view)).toEqual(
+      ['C1', 'C2', 'C3', 'C4']));
+    // the anchor stays on C, so a shifted press on D grows C:D, never B:D.
+    fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="3"]')!,
+      { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toEqual(
+      ['C1', 'D1', 'C2', 'D2', 'C3', 'D3', 'C4', 'D4']));
+  });
+
+  it('opens the column header menu and inserts a column through the structural op helper', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    const header = view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!;
+    fireEvent.contextMenu(header, { button: 2, clientX: 120, clientY: 8 });
+    const menu = await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    // the press selects the menu's own track, so the visible selection matches it.
+    await waitFor(() => expect(selectedAddresses(view).every((address) => address.startsWith('B'))).toBe(true));
+    expect(selectedAddresses(view)).toHaveLength(4);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Insert columns left/ }));
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([{ type: 'insertCols', sheet: 0, at: 1, count: 1 }]);
+  });
+
+  it('writes pending cell input before a header structural op applies', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => {
+      host.log.push('applyOps');
+      return { applied: true, sheetInfo: host.peerMethods.sheetInfo() };
+    });
+    Object.assign(host.editMethods, { applyOps });
+    const acknowledgment = deferred<void>();
+    workbookEditPeerInternals.get(host.edits)!.whenAcknowledged = () => acknowledgment.promise;
+    const view = await mountLegacy();
+    // a typed cell committed while its acknowledgement is still outstanding, so
+    // live input owns the coordinates when the header gesture starts.
+    fireEvent.keyDown(view.getByTestId('xlsx-scroll'), { key: 't' });
+    fireEvent.change(view.getByTestId('xlsx-cell-editor'), { target: { value: 'pending text' } });
+    fireEvent.keyDown(view.getByTestId('xlsx-cell-editor'), { key: 'Enter' });
+    fireEvent.contextMenu(view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!,
+      { button: 2, clientX: 120, clientY: 8 });
+    const menu = await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Insert columns left/ }));
+    // the op must queue behind the input instead of applying over the top.
+    expect(applyOps).not.toHaveBeenCalled();
+    await act(async () => acknowledgment.resolve());
+    await waitFor(() => expect(applyOps).toHaveBeenCalledTimes(1));
+    const written = host.log.indexOf('edit:0:0:0:pending text');
+    expect(written).toBeGreaterThanOrEqual(0);
+    expect(written).toBeLessThan(host.log.indexOf('applyOps'));
+  });
+
+  it('freezes the columns left of the header the menu opened on', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    const header = view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!;
+    fireEvent.contextMenu(header, { button: 2, clientX: 120, clientY: 8 });
+    const menu = await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Freeze column A' }));
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([{ type: 'setFreezePane', sheet: 0,
+      pane: { rows: 0, cols: 1, top_left: { row: 0, col: 1 } } }]);
+  });
+
+  it('freezes from the header menu through the peerless applyOps command', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    const header = view.getByTestId('xlsx-column-headers').querySelector('[data-col="1"]')!;
+    fireEvent.contextMenu(header, { button: 2, clientX: 120, clientY: 8 });
+    const menu = await waitFor(() => view.getByTestId('xlsx-column-header-menu'));
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Freeze column A' }));
+    await waitFor(() => expect(host.sent.some((command) => command.kind === 'applyOps')).toBe(true));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([
+      expect.objectContaining({ payload: { args: [[{ type: 'setFreezePane', sheet: 0,
+        pane: { rows: 0, cols: 1, top_left: { row: 0, col: 1 } } }]] } }),
+    ]);
+  });
+
+  // The run fixtures press a track the harness window stops short of, so the
+  // painted frame is widened on both axes.
+  const paintWideTracks = (frame: FrameMock) => {
+    const base = frame.getMockImplementation()!;
+    frame.mockImplementation(async (viewport, options) => {
+      const paintedFrame = await base(viewport, options);
+      const { grid } = paintedFrame.displayList;
+      if (!grid) return paintedFrame;
+      return { ...paintedFrame, displayList: { ...paintedFrame.displayList, grid: { ...grid,
+        colIndices: Array.from({ length: 9 }, (_, index) => index),
+        colOffsets: Array.from({ length: 10 }, (_, index) => index * 96),
+        rowIndices: Array.from({ length: 9 }, (_, index) => index),
+        rowOffsets: Array.from({ length: 10 }, (_, index) => index * 24) } } };
+    });
+  };
+  it('writes a dragged column width in characters, not pixels', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    // the harness paints 96px columns, so the A/B boundary sits at 96px.
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 96, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(band, { clientX: 131, clientY: 0, pointerId: 1 });
+    fireEvent.pointerUp(band, { clientX: 131, clientY: 0, pointerId: 1 });
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([{ type: 'setColWidth', sheet: 0, col: 0, width: 18 }]);
+  });
+
+  it('resizes the whole selected legacy column run in one edit', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    widen(host.sessionMethods.frame);
+    const view = await mountLegacy();
+    // B:D as whole columns: the anchor is B and the shift-press ends at D.
+    fireEvent.mouseDown(columnLabel(view, 1));
+    fireEvent.mouseDown(columnLabel(view, 3), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    const band = view.getByTestId('xlsx-column-headers');
+    // 96px tracks: the D/E boundary sits at 384px; 35px right is a 131px D.
+    fireEvent.pointerDown(band, { button: 0, clientX: 384, clientY: 12, pointerId: 3 });
+    fireEvent.pointerMove(band, { clientX: 419, clientY: 12, pointerId: 3 });
+    fireEvent.pointerUp(band, { clientX: 419, clientY: 12, pointerId: 3 });
+    // one applyOps call, so the whole-run drag is one undo step.
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([
+      { type: 'setColWidth', sheet: 0, col: 1, width: 18 },
+      { type: 'setColWidth', sheet: 0, col: 2, width: 18 },
+      { type: 'setColWidth', sheet: 0, col: 3, width: 18 },
+    ]);
+  });
+
+  it('resizes the whole selected peerless column run in one transaction', async () => {
+    const host = peerlessHarness();
+    widen(host.frame);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    fireEvent.mouseDown(columnLabel(view, 1));
+    fireEvent.mouseDown(columnLabel(view, 3), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 384, clientY: 12, pointerId: 3 });
+    fireEvent.pointerMove(band, { clientX: 419, clientY: 12, pointerId: 3 });
+    fireEvent.pointerUp(band, { button: 0, clientX: 419, clientY: 12, pointerId: 3 });
+    await waitFor(() => expect(host.sent.filter((command) => command.kind === 'applyOps')).toHaveLength(1));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([
+      expect.objectContaining({ payload: { args: [[
+        { type: 'setColWidth', sheet: 0, col: 1, width: 18 },
+        { type: 'setColWidth', sheet: 0, col: 2, width: 18 },
+        { type: 'setColWidth', sheet: 0, col: 3, width: 18 },
+      ]] } }),
+    ]);
+  });
+
+  it('resizes a lone legacy column from its boundary with one op', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    // no whole-track selection: the B/C boundary widens B alone.
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 192, clientY: 0, pointerId: 4 });
+    fireEvent.pointerMove(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    fireEvent.pointerUp(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([{ type: 'setColWidth', sheet: 0, col: 1, width: 18 }]);
+  });
+
+  it('resizes a lone peerless column from its boundary with one transaction', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 192, clientY: 0, pointerId: 4 });
+    fireEvent.pointerMove(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    fireEvent.pointerUp(band, { clientX: 227, clientY: 0, pointerId: 4 });
+    await waitFor(() => expect(host.sent.filter((command) => command.kind === 'applyOps')).toHaveLength(1));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([
+      expect.objectContaining({ payload: { args: [[
+        { type: 'setColWidth', sheet: 0, col: 1, width: 18 },
+      ]] } }),
+    ]);
+  });
+
+  it('resizes the whole selected legacy row run in one edit', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    paintWideTracks(host.sessionMethods.frame);
+    const view = await mountLegacy();
+    // rows 2:4 as whole rows: the anchor is row 2 and the shift-press row 4.
+    fireEvent.mouseDown(rowLabel(view, 1));
+    fireEvent.mouseDown(rowLabel(view, 3), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(27));
+    const band = view.getByTestId('xlsx-row-headers');
+    // 24px rows: the row 4/5 boundary sits at 96px; 32px down is a 56px row.
+    fireEvent.pointerDown(band, { button: 0, clientX: 20, clientY: 96, pointerId: 5 });
+    fireEvent.pointerMove(band, { clientX: 20, clientY: 128, pointerId: 5 });
+    fireEvent.pointerUp(band, { clientX: 20, clientY: 128, pointerId: 5 });
+    expect(applyOps).toHaveBeenCalledTimes(1);
+    expect(applyOps.mock.calls[0]![0]).toEqual([
+      { type: 'setRowHeight', sheet: 0, row: 1, height: 42 },
+      { type: 'setRowHeight', sheet: 0, row: 2, height: 42 },
+      { type: 'setRowHeight', sheet: 0, row: 3, height: 42 },
+    ]);
+  });
+
+  it('resizes the whole selected peerless row run in one transaction', async () => {
+    const host = peerlessHarness();
+    paintWideTracks(host.frame);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    fireEvent.mouseDown(rowLabel(view, 1));
+    fireEvent.mouseDown(rowLabel(view, 3), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(27));
+    const band = view.getByTestId('xlsx-row-headers');
+    fireEvent.pointerDown(band, { button: 0, clientX: 20, clientY: 96, pointerId: 5 });
+    fireEvent.pointerMove(band, { clientX: 20, clientY: 128, pointerId: 5 });
+    fireEvent.pointerUp(band, { button: 0, clientX: 20, clientY: 128, pointerId: 5 });
+    await waitFor(() => expect(host.sent.filter((command) => command.kind === 'applyOps')).toHaveLength(1));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([
+      expect.objectContaining({ payload: { args: [[
+        { type: 'setRowHeight', sheet: 0, row: 1, height: 42 },
+        { type: 'setRowHeight', sheet: 0, row: 2, height: 42 },
+        { type: 'setRowHeight', sheet: 0, row: 3, height: 42 },
+      ]] } }),
+    ]);
+  });
+
+  it('dragging a selected column header sends no move op in the legacy editor', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    const view = await mountLegacy();
+    fireEvent.mouseDown(view.getByTestId('xlsx-column-headers').querySelector('[data-col="0"]')!);
+    await waitFor(() => expect(selectedAddresses(view)
+      .filter((address) => address.startsWith('A'))).toHaveLength(4));
+    // the harness paints 96px columns: A's label centre is at 48, and 150 is
+    // past B's midpoint (144).
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.pointerDown(band.querySelector('[data-col="0"]')!, {
+      button: 0, clientX: 48, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(band, { clientX: 150, clientY: 0, pointerId: 1 });
+    fireEvent.pointerUp(band, { clientX: 150, clientY: 0, pointerId: 1 });
+    expect(applyOps).not.toHaveBeenCalled();
+  });
+
+  // The harness paints A:C, but the drag in these tests runs across D:F and
+  // lands in H, so the frame both the band and the a11y mirror read has to hold
+  // those tracks. Only the grid widens: the commands, and therefore the painted
+  // cells, stay as the rest of the file expects.
+  const wideGrid = (list: DisplayList): DisplayList => {
+    const { grid } = list;
+    if (!grid) return list;
+    return { ...list, grid: { ...grid,
+      colIndices: Array.from({ length: 8 }, (_, index) => index),
+      colOffsets: Array.from({ length: 9 }, (_, index) => index * 96) } };
+  };
+  type SessionFrame = (viewport: xlsx.Viewport, options?: { sheet?: number }) => Promise<xlsx.WorkbookFrame>;
+  interface FrameMock {
+    getMockImplementation(): SessionFrame | undefined;
+    mockImplementation(implementation: SessionFrame): unknown;
+  }
+  interface HeaderView {
+    getByTestId(id: string): HTMLElement;
+  }
+  const widen = (frame: FrameMock) => {
+    const base = frame.getMockImplementation()!;
+    frame.mockImplementation(async (viewport, options) => {
+      const paintedFrame = await base(viewport, options);
+      return { ...paintedFrame, displayList: wideGrid(paintedFrame.displayList) };
+    });
+  };
+  // 96px tracks, so every label centre sits 48px into its track and the band
+  // rect happy-dom reports starts at the origin.
+  const columnLabel = (view: HeaderView, index: number) =>
+    view.getByTestId('xlsx-column-headers').querySelector(`[data-col="${index}"]`)!;
+  const rowLabel = (view: HeaderView, index: number) =>
+    view.getByTestId('xlsx-row-headers').querySelector(`[data-row="${index}"]`)!;
+  // D:F with every painted row: the whole-track selection, as the a11y mirror sees it.
+  const selectedThroughF = ['D1', 'E1', 'F1', 'D2', 'E2', 'F2', 'D3', 'E3', 'F3', 'D4', 'E4', 'F4'];
+
+  it('extends the legacy header selection across a dragged column band without an edit', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    widen(host.sessionMethods.frame);
+    const view = await mountLegacy();
+    const band = view.getByTestId('xlsx-column-headers');
+    // the pointer press is what arms the drag; the label's own mousedown selects
+    // D and so sets the anchor the drag grows from.
+    fireEvent.pointerDown(columnLabel(view, 3), { button: 0, clientX: 336, clientY: 12, pointerId: 1 });
+    fireEvent.mouseDown(columnLabel(view, 3), {});
+    fireEvent.pointerMove(band, { clientX: 432, clientY: 12, pointerId: 1 });
+    fireEvent.pointerMove(band, { clientX: 528, clientY: 12, pointerId: 1 });
+    fireEvent.pointerUp(band, { clientX: 528, clientY: 12, pointerId: 1 });
+    await waitFor(() => expect(selectedAddresses(view)).toEqual(selectedThroughF));
+    expect(applyOps).not.toHaveBeenCalled();
+  });
+
+  it('dragging a header inside a selected run sends no move op in the legacy editor', async () => {
+    const host = harness();
+    const applyOps = mock((_ops: unknown[]): EditResult => ({ applied: true, sheetInfo: host.peerMethods.sheetInfo() }));
+    Object.assign(host.editMethods, { applyOps });
+    widen(host.sessionMethods.frame);
+    const view = await mountLegacy();
+    const band = view.getByTestId('xlsx-column-headers');
+    // A:C is a whole-column selection; every track in it is selected in full.
+    fireEvent.mouseDown(columnLabel(view, 0));
+    fireEvent.mouseDown(columnLabel(view, 2), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    fireEvent.pointerDown(columnLabel(view, 1), { button: 0, clientX: 144, clientY: 12, pointerId: 2 });
+    fireEvent.pointerMove(band, { clientX: 337, clientY: 12, pointerId: 2 });
+    fireEvent.pointerUp(band, { clientX: 337, clientY: 12, pointerId: 2 });
+    expect(applyOps).not.toHaveBeenCalled();
+  });
+
+  it('dragging a selected header past a merged range sends no move in the legacy editor', async () => {
+    const host = harness();
+    let api!: XlsxWorkerEditorApi;
+    const applyOps = mock((_ops: unknown[]): EditResult => {
+      throw new Error('cannot move sheet 0 tracks: merged range B1:C1 crosses the moved tracks');
+    });
+    Object.assign(host.editMethods, { applyOps });
+    // B1:C1 is merged, so the engine refuses to tear it when B moves past D.
+    Object.assign(host.peerMethods, { mergedRanges: () => [{ start: { row: 0, col: 1 }, end: { row: 0, col: 2 } }] });
+    widen(host.sessionMethods.frame);
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} showSheetHeaders
+      onReady={(value) => { api = value; }} />);
+    await opened();
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.mouseDown(columnLabel(view, 1));
+    await waitFor(() => expect(selectedAddresses(view)).toEqual(['B1', 'B2', 'B3', 'B4']));
+    // B is a whole-column selection; 337px is just past D's midpoint, across B1:C1.
+    fireEvent.pointerDown(columnLabel(view, 1), { button: 0, clientX: 144, clientY: 12, pointerId: 7 });
+    fireEvent.pointerMove(band, { clientX: 337, clientY: 12, pointerId: 7 });
+    fireEvent.pointerUp(band, { clientX: 337, clientY: 12, pointerId: 7 });
+    expect(applyOps).not.toHaveBeenCalled();
+    expect(view.queryByTestId('xlsx-input-refusal')).toBeNull();
+    expect(view.queryByTestId('xlsx-error')).toBeNull();
+    expect(api.failure).toBeNull();
+    const editing = api.editCellAsync(0, 0, 1, 'after refusal');
+    await advance();
+    await editing;
+    expect(host.cells.get('0:0:1')).toBe('after refusal');
+  });
+
+  it('dragging a header inside a selected run sends no move op in the peerless editor', async () => {
+    const host = peerlessHarness();
+    widen(host.frame);
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    const band = view.getByTestId('xlsx-column-headers');
+    fireEvent.mouseDown(columnLabel(view, 0));
+    fireEvent.mouseDown(columnLabel(view, 2), { shiftKey: true });
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([]);
+    fireEvent.pointerDown(columnLabel(view, 1), { button: 0, clientX: 144, clientY: 12, pointerId: 2 });
+    fireEvent.pointerMove(band, { clientX: 337, clientY: 12, pointerId: 2 });
+    fireEvent.pointerUp(band, { clientX: 337, clientY: 12, pointerId: 2 });
+    await act(async () => {});
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([]);
+  });
+
+  it('selects the whole sheet from the corner above the row numbers', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    await act(async () => { fireEvent.click(view.getByTestId('xlsx-grid-corner')); });
+    // the host hears the selection as one `select` whose range is the sheet's
+    // own extent, not the painted window's.
+    expect(host.sent[host.sent.length - 1]).toMatchObject({ kind: 'select', payload: { selection: {
+      sheetId: 'sheet:0',
+      range: { kind: 'rowCol', start: { row: 0, col: 0 },
+        end: { row: XLSX_MAX_ROWS - 1, col: XLSX_MAX_COLUMNS - 1 } },
+      activeCell: { row: 0, col: 0 },
+    } } });
+    expect(host.sent.filter((command) => command.kind === 'applyOps')).toEqual([]);
+    await waitFor(() => expect(selectedAddresses(view)).toHaveLength(12));
+  });
+
+  it('extends the legacy selection down a dragged row band', async () => {
+    const host = harness();
+    widen(host.sessionMethods.frame);
+    const view = await mountLegacy();
+    const band = view.getByTestId('xlsx-row-headers');
+    // rows are 24px: row 1's centre is 12 and row 3's is 60.
+    fireEvent.pointerDown(rowLabel(view, 0), { button: 0, clientX: 20, clientY: 12, pointerId: 1 });
+    fireEvent.mouseDown(rowLabel(view, 0), {});
+    fireEvent.pointerMove(band, { clientX: 20, clientY: 60, pointerId: 1 });
+    fireEvent.pointerUp(band, { clientX: 20, clientY: 60, pointerId: 1 });
+    // rows 1:3 across every painted column, read off the a11y grid.
+    await waitFor(() => expect(selectedAddresses(view)).toEqual(
+      [1, 2, 3].flatMap((row) => ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].map((column) => `${column}${row}`))));
+  });
+
+  // The marquee is an inset ring rather than an outline, on the snapped cell rect.
+  const expectEdgeMarquee = (marquee: HTMLElement, snapped = { x: 0, y: 0, w: 96, h: 24 }) => {
+    expect(marquee.style.boxShadow).toBe('inset 0 0 0 1px #217346');
+    expect(marquee.style.left).toBe(`${snapped.x}px`);
+    expect(marquee.style.top).toBe(`${snapped.y}px`);
+    expect(marquee.style.width).toBe(`${snapped.w}px`);
+    expect(marquee.style.height).toBe(`${snapped.h}px`);
+    expect(marquee.style.outline).toBe('');
+    expect(marquee.style.outlineOffset).toBe('');
+    expect(marquee.style.background).toBe('');
+    expect(marquee.style.backgroundColor).toBe('');
+  };
+  // The clear cell must not intersect any wash strip.
+  const expectClear = (fills: HTMLElement[], cell: { left: number; top: number; right: number; bottom: number }) => {
+    expect(fills.every((fill) => {
+      const left = Number.parseFloat(fill.style.left);
+      const top = Number.parseFloat(fill.style.top);
+      return left + Number.parseFloat(fill.style.width) <= cell.left ||
+        left >= cell.right || top + Number.parseFloat(fill.style.height) <= cell.top ||
+        top >= cell.bottom;
+    })).toBe(true);
+  };
+  const a1 = { left: 0, top: 0, right: 96, bottom: 24 };
+  const a3 = { left: 0, top: 48, right: 96, bottom: 72 };
+
+  it('draws the legacy worker marquee on the cell edge without a fill', async () => {
+    harness();
+    const view = await mountLegacy();
+    expectEdgeMarquee(view.getByTestId('xlsx-selection') as HTMLElement);
+    expect(view.queryAllByTestId('xlsx-selection-fill')).toHaveLength(0);
+  });
+
+  it('draws the peerless marquee on the cell edge without a fill', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    expectEdgeMarquee(await waitFor(() => view.getByTestId('xlsx-selection') as HTMLElement));
+    expect(view.queryAllByTestId('xlsx-selection-fill')).toHaveLength(0);
+  });
+
+  // Without headers the marquee keeps its bordered, washed box on the cell rect.
+  const untaggedOverlay = (view: ReturnType<typeof render>) => {
+    const boxes = Array.from(view.getByTestId('xlsx-overlay-host').children)
+      .filter((box) => !box.hasAttribute('data-testid'));
+    expect(boxes).toHaveLength(1);
+    return boxes[0] as HTMLElement;
+  };
+  const expectBorderedMarquee = (view: ReturnType<typeof render>, activeTestId?: string) => {
+    const marquee = view.getByTestId('xlsx-selection') as HTMLElement;
+    expect([marquee.style.border, marquee.style.background, marquee.style.boxShadow])
+      .toEqual(['1px solid #217346', 'rgba(33, 115, 70, 0.12)', '']);
+    expect([marquee.style.left, marquee.style.top, marquee.style.width, marquee.style.height])
+      .toEqual(['0px', '0px', '96px', '24px']);
+    expect(view.queryByTestId('xlsx-active-cell')).toBeNull();
+    const active = activeTestId ? view.getByTestId(activeTestId) as HTMLElement : untaggedOverlay(view);
+    expect([active.style.border, active.style.boxShadow, active.style.left, active.style.width, active.style.height])
+      .toEqual(['2px solid #217346', '', '0px', '96px', '24px']);
+    expect(view.queryAllByTestId('xlsx-selection-fill')).toHaveLength(0);
+  };
+
+  it('keeps the bordered legacy marquee without headers', async () => {
+    harness();
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false} />);
+    await opened();
+    await waitFor(() => view.getByTestId('xlsx-selection'));
+    expectBorderedMarquee(view);
+  });
+
+  it('keeps the bordered peerless marquee without headers', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount();
+    await waitFor(() => view.getByTestId('xlsx-selection'));
+    expectBorderedMarquee(view, 'xlsx-focus');
+  });
+
+  for (const showSheetHeaders of [false, true]) {
+    it(`frames a selected legacy chart with ${showSheetHeaders ? 'an edge outline' : 'a border'}`, async () => {
+      const host = harness();
+      host.charts.push({ id: 'chart:1', label: 'Chart', movable: true, resizable: false,
+        rect: { x: 100, y: 100, w: 200, h: 100 }, clip: { x: 100, y: 100, w: 200, h: 100 } });
+      const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false}
+        showSheetHeaders={showSheetHeaders} />);
+      await opened();
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { clientX: 120, clientY: 120, button: 0 });
+      const box = view.getByTestId('xlsx-chart-selection');
+      expect([box.style.border, box.style.outlineOffset])
+        .toEqual(showSheetHeaders ? ['', '-1px'] : ['2px solid #217346', '']);
+      fireEvent.mouseUp(window, { clientX: 120, clientY: 120, button: 0 });
+    });
+  }
+
+  it('washes the legacy range except its active cell', async () => {
+    harness();
+    const view = await mountLegacy();
+    const scroll = view.getByTestId('xlsx-scroll');
+    fireEvent.keyDown(scroll, { key: 'ArrowDown', shiftKey: true });
+    fireEvent.keyDown(scroll, { key: 'ArrowDown', shiftKey: true });
+    // A1:A3, with the legacy surface's active box on the moved focus A3: the
+    // wash covers rows 1-2 only.
+    const fills = view.getAllByTestId('xlsx-selection-fill');
+    expect(fills.map((fill) => [fill.style.left, fill.style.top, fill.style.width, fill.style.height]))
+      .toEqual([['0px', '0px', '96px', '48px']]);
+    expect(fills.every((fill) => fill.style.background === 'rgba(33, 115, 70, 0.12)')).toBe(true);
+    expectClear(fills, a3);
+    expect(view.getByTestId('xlsx-selection').style.height).toBe('72px');
+    expect(view.getByTestId('xlsx-active-cell').style.height).toBe('26px');
+  });
+
+  it('washes the peerless range except its active cell', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true });
+    const scroll = view.getByTestId('xlsx-scroll');
+    await act(async () => { fireEvent.keyDown(scroll, { key: 'ArrowDown', shiftKey: true }); });
+    await act(async () => { fireEvent.keyDown(scroll, { key: 'ArrowDown', shiftKey: true }); });
+    const fills = view.getAllByTestId('xlsx-selection-fill');
+    expect(fills.map((fill) => [fill.style.left, fill.style.top, fill.style.width, fill.style.height]))
+      .toEqual([['0px', '24px', '96px', '48px']]);
+    expect(fills.every((fill) => fill.style.background === 'rgba(33, 115, 70, 0.12)')).toBe(true);
+    expectClear(fills, a1);
+    expect(view.getByTestId('xlsx-selection').style.height).toBe('72px');
+    expect(view.getByTestId('xlsx-active-cell').style.height).toBe('26px');
+  });
 });
 
 describe('worker fill handle', () => {
@@ -9586,6 +12411,190 @@ describe('worker fill handle', () => {
     await press({ key: 'ArrowRight', ctrlKey: true, shiftKey: true });
 
     expect(size()).toEqual({ rows: 1, columns: 16_384 });
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+});
+
+describe('fill handle with sheet headers', () => {
+  it('renders no handle with headers and the fill handle both off', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: false, fillHandle: false });
+    await act(async () => {
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { button: 0, clientX: 144, clientY: 12 });
+      fireEvent.mouseUp(window, { button: 0, clientX: 144, clientY: 12 });
+    });
+    await act(async () => {
+      for (const command of host.sent) host.ack(command);
+    });
+    await waitFor(() => expect(view.getByTestId('xlsx-selection')).toBeDefined());
+    expect(view.queryByTestId('xlsx-grid')).toBeNull();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+    expect(view.getByTestId('xlsx-focus')).toBeDefined();
+    expect(view.queryByTestId('xlsx-active-cell')).toBeNull();
+  });
+
+  it('renders no handle with headers on and the fill handle off', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true, fillHandle: false });
+    await act(async () => {
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { button: 0, clientX: 144, clientY: 12 });
+      fireEvent.mouseUp(window, { button: 0, clientX: 144, clientY: 12 });
+    });
+    await act(async () => {
+      for (const command of host.sent) host.ack(command);
+    });
+    await waitFor(() => expect(view.getByTestId('xlsx-selection')).toBeDefined());
+    expect(view.getByTestId('xlsx-grid')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('anchors the handle on the range corner and fills B2:C3 down to B2:C4 with headers on', async () => {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true, fillHandle: true });
+    const scroll = view.getByTestId('xlsx-scroll');
+    await act(async () => {
+      fireEvent.mouseDown(scroll, { button: 0, clientX: 106, clientY: 34 });
+      fireEvent.mouseMove(scroll, { clientX: 202, clientY: 58 });
+      fireEvent.mouseUp(window);
+    });
+    await act(async () => {
+      for (const command of host.sent) host.ack(command);
+    });
+    const handle = await waitFor(() => view.getByTestId('xlsx-fill-handle'));
+    const marquee = view.getByTestId('xlsx-selection');
+    expect([marquee.style.left, marquee.style.top, marquee.style.width, marquee.style.height])
+      .toEqual(['96px', '24px', '192px', '48px']);
+    expect([handle.style.left, handle.style.top]).toEqual(['284px', '68px']);
+    expect(parseFloat(handle.style.left) + 4).toBe(parseFloat(marquee.style.left) + parseFloat(marquee.style.width));
+    expect(parseFloat(handle.style.top) + 4).toBe(parseFloat(marquee.style.top) + parseFloat(marquee.style.height));
+
+    await act(async () => {
+      fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 284, clientY: 68 });
+      fireEvent.pointerMove(handle, { pointerId: 1, clientX: 240, clientY: 84 });
+      fireEvent.pointerUp(handle, { pointerId: 1, clientX: 240, clientY: 84 });
+    });
+    await waitFor(() => expect(host.sent.some((command) => command.kind === 'fillRange')).toBe(true));
+
+    expect(host.sent.find((command) => command.kind === 'fillRange')).toMatchObject({
+      kind: 'fillRange',
+      payload: {
+        args: [0, 'B2:C3', 'B2:C4'],
+        target: { sheetId: 'sheet:0' },
+      },
+    });
+  });
+
+  async function peerlessHeaderHandle() {
+    const host = peerlessHarness();
+    const view = await host.mount(undefined, false, { showSheetHeaders: true, fillHandle: true });
+    await act(async () => {
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { button: 0, clientX: 106, clientY: 34 });
+      fireEvent.mouseUp(window, { button: 0, clientX: 106, clientY: 34 });
+    });
+    await act(async () => {
+      for (const command of host.sent) host.ack(command);
+    });
+    await waitFor(() => expect(view.getByTestId('xlsx-fill-handle')).toBeDefined());
+    const gesture = async (fire: () => void) => {
+      const before = host.sent.length;
+      await act(async () => { fire(); });
+      const sent = host.sent.slice(before);
+      await act(async () => {
+        for (const command of sent) host.ack(command);
+      });
+      await advance();
+      return sent.filter((command) => command.kind === 'select').pop();
+    };
+    return { view, gesture };
+  }
+
+  async function legacyHeaderHandle() {
+    harness();
+    let api!: XlsxWorkerEditorApi;
+    const view = render(<XlsxEditor legacySyncApi file={file} experimentalWorkerOpen showToolbar={false}
+      showSheetHeaders fillHandle onReady={(ready) => { api = ready; }} />);
+    await opened();
+    await advance();
+    await act(async () => {
+      fireEvent.mouseDown(view.getByTestId('xlsx-scroll'), { button: 0, clientX: 106, clientY: 34 });
+      fireEvent.mouseUp(window, { button: 0, clientX: 106, clientY: 34 });
+    });
+    await waitFor(() => expect(view.getByTestId('xlsx-fill-handle')).toBeDefined());
+    const size = () => api.commands.getState('merge').value;
+    expect(size()).toEqual({ rows: 1, columns: 1 });
+    const gesture = async (fire: () => void) => {
+      await act(async () => { fire(); });
+      await advance();
+    };
+    return { view, gesture, size };
+  }
+
+  const columnHeader = (view: ReturnType<typeof render>, index: number) =>
+    view.getByTestId('xlsx-column-headers').querySelector(`[data-col="${index}"]`)!;
+  const rowHeader = (view: ReturnType<typeof render>, index: number) =>
+    view.getByTestId('xlsx-row-headers').querySelector(`[data-row="${index}"]`)!;
+
+  it('does not render the peerless handle once a column header selects the whole column', async () => {
+    const { view, gesture } = await peerlessHeaderHandle();
+
+    expect(await gesture(() => fireEvent.mouseDown(columnHeader(view, 0)))).toMatchObject({ kind: 'select', payload: {
+      selection: { range: { kind: 'rowCol', start: { row: 0, col: 0 }, end: { row: XLSX_MAX_ROWS - 1, col: 0 } } },
+    } });
+
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('does not render the peerless handle once a row header selects the whole row', async () => {
+    const { view, gesture } = await peerlessHeaderHandle();
+
+    expect(await gesture(() => fireEvent.mouseDown(rowHeader(view, 0)))).toMatchObject({ kind: 'select', payload: {
+      selection: { range: { kind: 'rowCol', start: { row: 0, col: 0 }, end: { row: 0, col: XLSX_MAX_COLUMNS - 1 } } },
+    } });
+
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('does not render the peerless handle once the header corner selects the whole sheet', async () => {
+    const { view, gesture } = await peerlessHeaderHandle();
+
+    expect(await gesture(() => fireEvent.click(view.getByTestId('xlsx-grid-corner')))).toMatchObject({
+      kind: 'select', payload: { selection: { range: { kind: 'rowCol', start: { row: 0, col: 0 },
+        end: { row: XLSX_MAX_ROWS - 1, col: XLSX_MAX_COLUMNS - 1 } } } },
+    });
+
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('does not render the legacy worker handle once a column header selects the whole column', async () => {
+    const { view, gesture, size } = await legacyHeaderHandle();
+
+    await gesture(() => fireEvent.mouseDown(columnHeader(view, 0)));
+
+    expect(size()).toEqual({ rows: 1_048_576, columns: 1 });
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('does not render the legacy worker handle once a row header selects the whole row', async () => {
+    const { view, gesture, size } = await legacyHeaderHandle();
+
+    await gesture(() => fireEvent.mouseDown(rowHeader(view, 0)));
+
+    expect(size()).toEqual({ rows: 1, columns: 16_384 });
+    expect(view.getByTestId('xlsx-selection')).toBeDefined();
+    expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
+  });
+
+  it('does not render the legacy worker handle once the header corner selects the whole sheet', async () => {
+    const { view, gesture, size } = await legacyHeaderHandle();
+
+    await gesture(() => fireEvent.click(view.getByTestId('xlsx-grid-corner')));
+
+    expect(size()).toEqual({ rows: 1_048_576, columns: 16_384 });
     expect(view.getByTestId('xlsx-selection')).toBeDefined();
     expect(view.queryByTestId('xlsx-fill-handle')).toBeNull();
   });

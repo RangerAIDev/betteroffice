@@ -156,7 +156,7 @@ pub fn serialize_text_formatting(formatting: Option<&TextFormatting>) -> String 
     if let Some(value) = formatting
         .ligatures
         .as_deref()
-        .filter(|value| crate::formatting::valid_ligatures(value))
+        .and_then(crate::formatting::word_ligatures)
     {
         body.start_element("w14:ligatures")
             .attribute(
@@ -209,8 +209,18 @@ pub fn serialize_run(run: &Run, context: &mut SerializerContext) -> Result<Strin
                     ),
                 );
             } else {
+                let at = if super::splice::root_tag(&output[end..])
+                    .is_some_and(|tag| tag.name.rsplit(':').next() == Some("rPr"))
+                {
+                    let span = super::s13::element_span(&output, &[0]).ok_or_else(|| {
+                        ParseError::Canonical("missing drawing run property span".to_owned())
+                    })?;
+                    span.end
+                } else {
+                    end
+                };
                 output.insert_str(
-                    end,
+                    at,
                     &"<w:lastRenderedPageBreak/>".repeat(rendered_page_breaks),
                 );
             }
@@ -218,13 +228,13 @@ pub fn serialize_run(run: &Run, context: &mut SerializerContext) -> Result<Strin
         return Ok(output);
     }
     let mut output = String::from("<w:r>");
-    for _ in 0..rendered_page_breaks {
-        output.push_str("<w:lastRenderedPageBreak/>");
-    }
     output.push_str(&serialize_run_properties(
         run.formatting.as_ref(),
         run.property_changes.as_deref(),
     ));
+    for _ in 0..rendered_page_breaks {
+        output.push_str("<w:lastRenderedPageBreak/>");
+    }
     for content in &run.content {
         output.push_str(&serialize_run_content(content, context)?);
     }
@@ -801,6 +811,17 @@ pub fn serialize_shape_content(
     if let Some(xml) = super::smart_art::replay(shape, context, false)? {
         return Ok(xml);
     }
+    if shape.children.is_some()
+        && (shape.drawing_xml.is_some() || shape.drawing_run_xml.is_some())
+        && shape
+            .drawing_model
+            .as_ref()
+            .is_some_and(|model| model.get("textBoxContentSha256").is_some())
+    {
+        return Err(ParseError::Canonical(
+            "bookmarked group source could not be replayed".to_owned(),
+        ));
+    }
     let is_text_box = shape.text_box.unwrap_or(shape.shape_type == "textBox");
     let floating = shape
         .wrap
@@ -890,9 +911,8 @@ pub fn serialize_shape_content(
                 .start_element("wps:txbx")
                 .start_element("w:txbxContent");
             for value in &text_body.content {
-                let block: BlockContent = serde_json::to_string(&(value.clone()))
-                    .and_then(|s| serde_json::from_str(&s))
-                    .map_err(|error| {
+                let block: BlockContent =
+                    serde::Deserialize::deserialize(value).map_err(|error| {
                         ParseError::Canonical(format!(
                             "shape text body contains an invalid block: {error}"
                         ))
@@ -1834,15 +1854,34 @@ mod tests {
                 let mut with_break = context();
                 with_break.enter_paragraph(true);
                 let written = serialize_run(&run, &mut with_break).unwrap();
-                let mut expected = source.clone();
-                let root = super::super::splice::root_tag(&source).unwrap();
-                expected.insert_str(root.range.end, "<w:lastRenderedPageBreak/>");
+                let expected = source.replace("</w:rPr>", "</w:rPr><w:lastRenderedPageBreak/>");
                 assert_eq!(
                     canonical_xml_events(&written, true).unwrap(),
                     canonical_xml_events(&expected, true).unwrap()
                 );
             }
         }
+    }
+
+    #[test]
+    fn rendered_page_breaks_follow_run_properties_and_keep_their_text_position() {
+        let source = "<w:r><w:rPr><w:b/></w:rPr><w:lastRenderedPageBreak/><w:t>A</w:t></w:r>";
+        let paragraph = drawing_root(&format!("<w:p>{source}</w:p>"));
+        let element = paragraph.child("w", "r").unwrap();
+        let run = crate::inline::parse_run(element, None, None, None).run;
+        let mut context = context();
+        context.enter_paragraph(crate::paragraph_starts_with_rendered_page_break(&paragraph));
+        assert_eq!(serialize_run(&run, &mut context).unwrap(), source);
+        context.leave_paragraph();
+
+        let raw = "<w:r><w:rPr><w:b/></w:rPr><w:t>A</w:t><w:lastRenderedPageBreak/><w:t>B</w:t><w:drawing/></w:r>";
+        let run = smart_art_run(raw, true);
+        assert_eq!(serialize_run(&run, &mut context).unwrap(), raw);
+        context.enter_paragraph(true);
+        assert_eq!(
+            serialize_run(&run, &mut context).unwrap(),
+            raw.replace("</w:rPr>", "</w:rPr><w:lastRenderedPageBreak/>")
+        );
     }
 
     #[test]
@@ -2083,6 +2122,7 @@ mod tests {
                 text: " <hello> & ".to_owned(),
                 preserve_space: None,
             }],
+            direction_scopes: Vec::new(),
         };
         assert_eq!(
             serialize_run(&run, &mut context()).unwrap(),
@@ -2120,6 +2160,35 @@ mod tests {
             let formatting = parse_run_properties(parsed.root(), None);
             assert_eq!(serialize_text_formatting(formatting.as_ref()), xml);
         }
+    }
+
+    #[test]
+    fn discretional_ligatures_round_trip_in_word_spelling() {
+        for (value, saved) in [
+            ("standardDiscretional", "standardDiscretional"),
+            ("standardDiscretionary", "standardDiscretional"),
+        ] {
+            let xml = format!(
+                r#"<w:rPr><w:b/><w14:ligatures xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" w14:val="{value}"/></w:rPr>"#
+            );
+            let limits = ParseLimits::default();
+            let parsed =
+                parse_xml(xml.as_bytes(), "run.xml", &mut ParseBudget::new(&limits)).unwrap();
+            let formatting = parse_run_properties(parsed.root(), None);
+            let written = serialize_text_formatting(formatting.as_ref());
+            assert!(
+                written.contains(&format!(r#"w14:val="{saved}""#)),
+                "{value}: {written}"
+            );
+        }
+        let formatting = TextFormatting {
+            ligatures: Some("historicalDiscretionary".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            serialize_text_formatting(Some(&formatting))
+                .contains(r#"w14:val="historicalDiscretional""#)
+        );
     }
 
     #[test]
@@ -2177,6 +2246,7 @@ mod tests {
                 text_box: None,
                 drawing_properties: None,
             }],
+            direction_scopes: Vec::new(),
         };
         let saved = serialize_deleted_run(&run, &mut context()).unwrap();
         assert!(saved.contains(xml));
@@ -2196,6 +2266,7 @@ mod tests {
                     preserve_space: None,
                 },
             ],
+            direction_scopes: Vec::new(),
         };
         assert_eq!(
             serialize_deleted_run(&run, &mut context()).unwrap(),

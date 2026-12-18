@@ -82,6 +82,22 @@ pub struct ColumnLayout {
     pub columns: Option<Vec<ColumnDefinition>>,
 }
 
+/// The most columns a section lays out.
+pub const MAX_COLUMNS: usize = 45;
+
+impl ColumnLayout {
+    /// `count` as laid out: at least one column and at most [`MAX_COLUMNS`].
+    pub fn column_count(&self) -> usize {
+        (self.count as usize).clamp(1, MAX_COLUMNS)
+    }
+
+    /// This layout with `count` set to [`Self::column_count`].
+    pub fn clamped(mut self) -> Self {
+        self.count = self.column_count() as f64;
+        self
+    }
+}
+
 /// `w:type` on a section break: how the *next* section starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +266,9 @@ pub struct RunFormatting {
     pub change_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_revision_id: Option<f64>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_paint: Option<Box<RevisionPaint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_change: Option<crate::display_list::Revision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,6 +411,12 @@ pub struct ImageRun {
     pub inline_shape: Option<Box<ShapeBlock>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_chart: Option<Box<ChartBlock>>,
+    /// Laid-out OMML equation painted in place of an image; its bottom edge
+    /// sits `baseline_depth` below the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_math: Option<Box<ooxml_text::math::MathLayout>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_depth: Option<f64>,
     /// VML `o:hr` picture: alone on its line, the line is the picture's height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizontal_rule: Option<bool>,
@@ -405,6 +430,9 @@ pub struct ImageRun {
     pub change_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_revision_id: Option<f64>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_paint: Option<Box<RevisionPaint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pm_start: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -714,6 +742,32 @@ pub struct ParagraphAttrs {
     pub p_pr_ins: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p_pr_del: Option<Value>,
+    #[doc(hidden)]
+    #[serde(
+        default,
+        rename = "wordParagraphChangeBar",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub p_pr_change: Option<bool>,
+}
+
+pub(crate) use revision_paint::RevisionPaint;
+
+mod revision_paint {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RevisionPaint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub insertion_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deletion_color: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub insertion_move: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub deletion_move: bool,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1522,12 +1576,15 @@ impl PartialEq for ImageRun {
             hyperlink: _,
             inline_shape: _,
             inline_chart: _,
+            inline_math: _,
+            baseline_depth: _,
             horizontal_rule: _,
             is_insertion: _,
             is_deletion: _,
             change_author: _,
             change_date: _,
             change_revision_id: _,
+            revision_paint: _,
             pm_start: _,
             pm_end: _,
         } = other;
@@ -1567,12 +1624,15 @@ impl PartialEq for ImageRun {
             && self.hyperlink == other.hyperlink
             && self.inline_shape == other.inline_shape
             && self.inline_chart == other.inline_chart
+            && self.inline_math == other.inline_math
+            && self.baseline_depth == other.baseline_depth
             && self.horizontal_rule == other.horizontal_rule
             && self.is_insertion == other.is_insertion
             && self.is_deletion == other.is_deletion
             && self.change_author == other.change_author
             && self.change_date == other.change_date
             && self.change_revision_id == other.change_revision_id
+            && self.revision_paint == other.revision_paint
     }
 }
 
@@ -2033,6 +2093,8 @@ pub struct TypesetRow {
     /// Extra first-line px after a marker overruns its hanging indent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker_tab_offset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_list_marker: Option<ooxml_text::measure::InlineListMarker<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_advances: Option<Vec<TypesetRunAdvance>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2147,12 +2209,44 @@ pub struct MeasuredBlock {
 // layout options
 // ---------------------------------------------------------------------------
 
+pub(super) fn word_appearance<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok((value.as_str() == Some("word")).then(|| "word".to_owned()))
+}
+
+pub(super) fn mirror_margins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Bool(value) => Some(value),
+        serde_json::Value::String(value) => Some(matches!(value.as_str(), "1" | "true")),
+        _ => None,
+    })
+}
+
 /// Document-level pagination inputs. `footnote_reserved_heights` is keyed by
 /// decimal page number, and the paginator subtracts each entry from that page's
 /// content limit before body flow sees it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LayoutOptions {
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "word_appearance"
+    )]
+    pub tracked_change_appearance: Option<String>,
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mirror_margins"
+    )]
+    pub mirror_margins: Option<bool>,
     #[serde(default)]
     pub contract_version: Option<u32>,
     pub page_size: Option<Size>,
@@ -2263,6 +2357,25 @@ pub struct Input {
     pub measured: Vec<MeasuredBlock>,
     #[serde(default)]
     pub options: LayoutOptions,
+}
+
+impl Input {
+    /// Sets every column count to [`ColumnLayout::column_count`]; counts from 1 to
+    /// [`MAX_COLUMNS`] are unchanged.
+    pub fn clamp_column_counts(&mut self) {
+        let clamp = |columns: &mut Option<ColumnLayout>| {
+            *columns = columns.take().map(ColumnLayout::clamped);
+        };
+        clamp(&mut self.options.columns);
+        for section in self.options.sections.iter_mut().flatten() {
+            clamp(&mut section.columns);
+        }
+        for measured in &mut self.measured {
+            if let LayoutBlock::SectionBreak(block) = &mut measured.block {
+                clamp(&mut block.columns);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2782,6 +2895,13 @@ pub struct NoteWindow {
 }
 
 impl NoteWindow {
+    /// Whether a page showing `window` of a note, or all of it without one, shows the
+    /// note's opening, where its label and backlink are.
+    #[doc(hidden)]
+    pub fn shows_start(window: Option<Self>) -> bool {
+        window.is_none_or(|window| window.block_start == 0 && window.line_start == 0)
+    }
+
     pub fn of(item: &NoteLayoutItemContract) -> Option<Self> {
         Self::from_parts(
             item.block_start,

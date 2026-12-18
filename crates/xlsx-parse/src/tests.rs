@@ -14,6 +14,7 @@ use crate::write::{
 use crate::{
     ParseError, SaveEdits, SharedStringCells, SheetAxes, serialize_workbook,
     serialize_workbook_with_package_and_origins_after_edits_and_active_sheet_with_axes,
+    worksheet_has_alternate_content,
 };
 
 /// Materializes entries a borrowed-entry save returns, so a fixture stays
@@ -548,7 +549,7 @@ fn pattern_border_style_match_compares_background_and_border_tokens() {
 }
 
 /// One sheet plus a table part reached through the worksheet relationships.
-fn package_with_table(table: &str) -> Vec<(String, Vec<u8>)> {
+pub(super) fn package_with_table(table: &str) -> Vec<(String, Vec<u8>)> {
     let mut parts = package("<sheetData/>", &[], false);
     parts.push((
         "xl/worksheets/_rels/sheet1.xml.rels".to_string(),
@@ -1150,7 +1151,7 @@ fn records_which_shared_strings_carry_runs() {
     let parsed = parse_workbook_with_package(&parts).unwrap();
     assert_eq!(
         parsed.workbook.shared_strings,
-        ["plain", "\n    Bold\n     tail & more\n  ", " spaced ph"]
+        ["plain", "\n    Bold\n     tail & more\n  ", " spaced "]
     );
     assert!(!parsed.package.shared_string_is_rich(0));
     assert!(parsed.package.shared_string_is_rich(1));
@@ -1161,6 +1162,59 @@ fn records_which_shared_strings_carry_runs() {
         b"<sst><si><t>open".to_vec(),
     ));
     assert!(parse_workbook(&truncated).is_err());
+}
+
+fn phonetic_string_package(shared: &str, inline: &str) -> Vec<(String, Vec<u8>)> {
+    let sst = format!(r#"<sst><si><t>A</t><rPh sb="0" eb="1"><t>{shared}</t></rPh></si></sst>"#);
+    let body = format!(
+        r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>B</t><rPh sb="0" eb="1"><t>{inline}</t></rPh></is></c></row></sheetData>"#
+    );
+    let mut parts = package(&body, &[], false);
+    parts.push(("xl/sharedStrings.xml".to_string(), sst.into_bytes()));
+    parts
+}
+
+#[test]
+fn rejects_unknown_entities_in_shared_and_inline_phonetic_text() {
+    for (shared, inline) in [("&bogus;", "&amp;"), ("&amp;", "&bogus;")] {
+        let parts = phonetic_string_package(shared, inline);
+        assert!(
+            matches!(
+                parse_workbook(&parts),
+                Err(ParseError::Malformed(message)) if message.contains("&bogus;")
+            ),
+            "shared={shared}, inline={inline}"
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_utf8_in_shared_and_inline_phonetic_text() {
+    for reading in ["~", "<![CDATA[~]]>"] {
+        for path in ["xl/sharedStrings.xml", "xl/worksheets/sheet1.xml"] {
+            let mut parts = phonetic_string_package(reading, reading);
+            let (_, bytes) = parts.iter_mut().find(|(name, _)| name == path).unwrap();
+            let marker = bytes.iter().position(|&byte| byte == b'~').unwrap();
+            bytes[marker] = 0xff;
+            assert!(
+                matches!(parse_workbook(&parts), Err(ParseError::Xml(_))),
+                "{path}, reading={reading}"
+            );
+        }
+    }
+}
+
+#[test]
+fn accepts_defined_phonetic_entities_without_appending_them_to_cell_text() {
+    let wb = parse_workbook(&phonetic_string_package("&amp;", "&amp;")).unwrap();
+    for (address, base) in [("A1", "A"), ("B1", "B")] {
+        assert_eq!(
+            cell_at(&wb, address).value,
+            CellValue::Text {
+                value: base.to_string()
+            }
+        );
+    }
 }
 
 fn sources_package() -> Vec<(String, Vec<u8>)> {
@@ -1458,6 +1512,21 @@ fn records_uncached_formulas_and_rich_inline_strings() {
     assert_eq!(
         cell_at(&parsed.workbook, "A1").value,
         CellValue::Bool { value: false }
+    );
+}
+
+#[test]
+fn records_blank_results() {
+    let parts = package(
+        r#"<sheetData><row r="1"><c r="A1"><f>1</f><v/></c><c r="B1" t="str"><f>""</f><v></v></c><c r="C1" t="b"/><c r="D1" s="1"/><c r="E1"><v>3</v></c></row></sheetData>"#,
+        &[],
+        false,
+    );
+    let parsed = parse_workbook_with_package(&parts).unwrap();
+    let facts = parsed.package.source_cell_facts(0).unwrap();
+    assert_eq!(
+        facts.blank_results.iter().copied().collect::<Vec<_>>(),
+        [(0, 0), (0, 1), (0, 2)]
     );
 }
 
@@ -5973,6 +6042,106 @@ fn reads_the_chart_anchor_and_every_reference() {
     );
 }
 
+#[test]
+fn chart_colours_apply_their_drawingml_transforms() {
+    let fill = |color: &str| format!("<c:spPr><a:solidFill>{color}</a:solidFill></c:spPr>");
+    let series = |color: &str| {
+        format!(
+            r#"<c:ser>{}<c:val><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:val></c:ser>"#,
+            fill(color)
+        )
+    };
+    let part = format!(
+        concat!(
+            r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><c:chart><c:plotArea><c:barChart>{}{}{}{}{}"#,
+            r#"<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+            r#"<c:catAx><c:axId val="1"/><c:txPr><a:bodyPr/><a:p><a:pPr><a:defRPr><a:solidFill>"#,
+            r#"<a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr>"#,
+            r#"</a:solidFill></a:defRPr></a:pPr></a:p></c:txPr><c:crossAx val="2"/></c:catAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill>"#,
+            r#"<a:schemeClr val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr>"#,
+            r#"</a:solidFill></a:ln></c:spPr></c:majorGridlines><c:crossAx val="1"/></c:valAx>"#,
+            r#"</c:plotArea></c:chart><c:spPr><a:solidFill><a:sysClr val="window" lastClr="FFFFFF">"#,
+            r#"<a:lumMod val="50000"/></a:sysClr></a:solidFill></c:spPr></c:chartSpace>"#,
+        ),
+        series(r#"<a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr>"#),
+        series(r#"<a:schemeClr val="accent2"><a:shade val="50000"/></a:schemeClr>"#),
+        series(r#"<a:srgbClr val="4472C4"><a:tint val="40000"/></a:srgbClr>"#),
+        series(r#"<a:prstClr val="red"><a:alpha val="50000"/></a:prstClr>"#),
+        series(r#"<a:schemeClr val="accent1"/>"#),
+    );
+    let space = crate::chart_space(part.as_bytes(), &Default::default()).expect("chart");
+    let shared = |base: &str, transform| {
+        ooxml_drawingml::resolve_color_value_to_hex(Some(&ooxml_drawingml::ColorValue {
+            rgb: Some(base.to_owned()),
+            transforms: vec![transform],
+            ..Default::default()
+        }))
+        .unwrap()
+    };
+    let colors = space.plot_groups[0]
+        .series
+        .iter()
+        .map(|series| series.color.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        colors,
+        [
+            "#2F5597",
+            &shared("ED7D31", ooxml_drawingml::ColorTransform::Shade(0.5)),
+            &shared("4472C4", ooxml_drawingml::ColorTransform::Tint(0.4)),
+            "#FF000080",
+            "#4472C4",
+        ]
+    );
+    let axes = space.axis_list.as_ref().expect("axes");
+    assert_eq!(
+        axes[0].text.as_ref().and_then(|text| text.color.as_deref()),
+        Some("#595959")
+    );
+    assert_eq!(
+        axes[1]
+            .major_gridline_line
+            .as_ref()
+            .and_then(|line| line.color.as_deref()),
+        Some("#D9D9D9")
+    );
+    assert_eq!(
+        space.fill,
+        Some(ooxml_drawingml::chart::ChartFill::Solid {
+            color: "#808080".to_owned()
+        })
+    );
+}
+
+#[test]
+fn negative_luminance_offsets_darken_chart_colours() {
+    let series = |color: &str| {
+        format!(
+            r#"<c:ser><c:spPr><a:solidFill>{color}</a:solidFill></c:spPr><c:val><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:val></c:ser>"#
+        )
+    };
+    let part = format!(
+        concat!(
+            r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><c:chart><c:plotArea><c:barChart>{}{}"#,
+            r#"<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+            r#"<c:catAx><c:axId val="1"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:crossAx val="1"/></c:valAx>"#,
+            r#"</c:plotArea></c:chart></c:chartSpace>"#,
+        ),
+        series(r#"<a:srgbClr val="FF0000"><a:lumOff val="-25000"/></a:srgbClr>"#),
+        series(
+            r#"<a:srgbClr val="4472C4"><a:lumMod val="75000"/><a:lumOff val="-25000"/></a:srgbClr>"#
+        ),
+    );
+    let space = crate::chart_space(part.as_bytes(), &Default::default()).expect("chart");
+    let colors = space.plot_groups[0]
+        .series
+        .iter()
+        .map(|series| series.color.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(colors, ["#800000", "#111E36"]);
+}
+
 /// Saving a charted workbook whose references moved patches the chart part in
 /// place: the reference and the cache beside it move together, and every byte
 /// neither owns is left alone.
@@ -6294,6 +6463,261 @@ fn follows_a_drawing_named_by_two_relationships_once() {
         .charts;
     assert_eq!(charts.len(), 1);
     assert_eq!(charts[0].anchor_index, 0);
+}
+
+fn sheet_rels_naming_the_drawing(targets: &[String]) -> Vec<u8> {
+    let mut rels = String::from(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (index, target) in targets.iter().enumerate() {
+        rels.push_str(&format!(
+            r#"<Relationship Id="rIdDrawing{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="{target}"/>"#
+        ));
+    }
+    rels.push_str("</Relationships>");
+    rels.into_bytes()
+}
+
+/// A package part name has no leading slash, so a target spelled with any
+/// number of them names the same drawing and is followed once.
+#[test]
+fn follows_a_drawing_named_with_extra_leading_slashes_once() {
+    let mut source = charted_package();
+    let drawing = String::from_utf8(DRAWING.to_vec()).unwrap().replace(
+        "</xdr:wsDr>",
+        r#"<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp/><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#,
+    );
+    set_part(&mut source, "xl/drawings/drawing1.xml", drawing.as_bytes());
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming_the_drawing(&[
+            "../drawings/drawing1.xml".to_owned(),
+            "//xl/drawings/drawing1.xml".to_owned(),
+            "///xl/drawings/drawing1.xml".to_owned(),
+        ]),
+    );
+    let sheet = "xl/worksheets/sheet1.xml";
+    let drawings = crate::chart::sheet_drawings(&source, sheet).unwrap().len();
+    let anchors = crate::drawing_anchors::sheet_drawing_anchors(&source, sheet).len();
+    let parsed = parse_workbook_with_package(&source).unwrap();
+    let charts = parsed.workbook.sheets[0].charts.len();
+    let mut objects = 0;
+    let finished = parsed
+        .package
+        .visit_source_sheet_objects(0, &mut ample(), |_| {
+            objects += 1;
+            std::ops::ControlFlow::Continue(())
+        });
+    assert!(finished.is_continue());
+    assert_eq!(
+        (drawings, anchors, charts, objects),
+        (1, 1, 1, 2),
+        "drawing parts read, drawings with movable anchors, charts, inventoried objects"
+    );
+}
+
+/// One chart named through more spellings than the per-sheet chart cap is
+/// still one chart, so the workbook opens.
+#[test]
+fn opens_a_chart_whose_drawing_is_named_past_the_chart_cap() {
+    let mut source = charted_package();
+    let targets = (1..=crate::MAX_CHART_ANCHORS + 1)
+        .map(|slashes| format!("{}xl/drawings/drawing1.xml", "/".repeat(slashes)))
+        .collect::<Vec<_>>();
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming_the_drawing(&targets),
+    );
+    assert_eq!(
+        parse_workbook_with_package(&source).map(|parsed| parsed.workbook.sheets[0].charts.len()),
+        Ok(1)
+    );
+}
+
+/// Opening a package parses a drawing and its relationships as often when
+/// several relationships name it as when one does.
+#[test]
+fn parses_a_drawing_named_by_several_relationships_as_often_as_one() {
+    let decodes = |source: &[(String, Vec<u8>)]| {
+        let bytes = |path: &str| {
+            source
+                .iter()
+                .find(|(name, _)| name == path)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let drawing = bytes("xl/drawings/drawing1.xml");
+        let drawing_rels = bytes("xl/drawings/_rels/drawing1.xml.rels");
+        crate::tree::watch_decodes(&[&drawing, &drawing_rels]);
+        parse_workbook_with_package(source).unwrap();
+        crate::tree::watched_decodes()
+    };
+    let named_once = decodes(&charted_package());
+    let mut source = charted_package();
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming_the_drawing(
+            &[
+                "../drawings/drawing1.xml",
+                "../drawings/drawing1.xml",
+                "/xl/drawings/drawing1.xml",
+                "//xl/drawings/drawing1.xml",
+            ]
+            .map(str::to_owned),
+        ),
+    );
+    assert_eq!(
+        decodes(&source),
+        named_once,
+        "parses of the drawing, parses of its relationships"
+    );
+}
+
+/// Telling a new drawing name from one already seen costs one lookup per
+/// relationship, however many distinct drawings a sheet names.
+#[test]
+fn looks_up_each_drawing_name_once() {
+    let mut source = charted_package();
+    let targets = (0..2_000)
+        .map(|index| format!("../drawings/missing{index}.xml"))
+        .collect::<Vec<_>>();
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming_the_drawing(&targets),
+    );
+    let parsed = parse_workbook_with_package(&source).unwrap();
+    crate::xml::take_name_probes();
+    crate::chart::sheet_drawings(&source, "xl/worksheets/sheet1.xml").unwrap();
+    let chart_walk = crate::xml::take_name_probes();
+    let finished = parsed
+        .package
+        .visit_source_sheet_objects(0, &mut ample(), |_| std::ops::ControlFlow::Continue(()));
+    assert!(finished.is_continue());
+    let inventory = crate::xml::take_name_probes();
+    assert_eq!(
+        (chart_walk, inventory),
+        (2_000, 2_000),
+        "names looked up by the chart walk, by the inventory"
+    );
+}
+
+const REL_TABLE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+const REL_COMMENTS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
+const SALES_TABLE: &str = r#"<table id="1" name="Sales" displayName="Sales" ref="B2:D12"><tableColumns count="3"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Cost"/><tableColumn id="3" name="Units"/></tableColumns></table>"#;
+
+fn sheet_rels_naming(kind: &str, targets: &[&str]) -> Vec<u8> {
+    let mut rels = String::from(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (index, target) in targets.iter().enumerate() {
+        rels.push_str(&format!(
+            r#"<Relationship Id="rIdNamed{index}" Type="{kind}" Target="{target}"/>"#
+        ));
+    }
+    rels.push_str("</Relationships>");
+    rels.into_bytes()
+}
+
+/// A table part a sheet relates several ways is one table, read once.
+#[test]
+fn reads_a_table_related_several_ways_once() {
+    let mut source = package_with_table(SALES_TABLE);
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming(
+            REL_TABLE,
+            &[
+                "../tables/table1.xml",
+                "../tables/table1.xml",
+                "//xl/tables/table1.xml",
+            ],
+        ),
+    );
+    crate::read::take_table_parses();
+    let tables = parse_workbook(&source).unwrap().tables.len();
+    assert_eq!(
+        (tables, crate::read::take_table_parses()),
+        (1, 1),
+        "tables, table parses"
+    );
+}
+
+/// One table related more times than the table cap still opens as one table.
+#[test]
+fn opens_a_table_related_past_the_table_cap() {
+    let mut source = package_with_table(SALES_TABLE);
+    let targets = vec!["../tables/table1.xml"; crate::MAX_TABLES + 1];
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming(REL_TABLE, &targets),
+    );
+    assert_eq!(
+        parse_workbook(&source).map(|workbook| workbook.tables.len()),
+        Ok(1)
+    );
+}
+
+/// A comments part a sheet relates several ways is counted once, and a
+/// missing one is reported once.
+#[test]
+fn counts_comments_related_several_ways_once() {
+    let inventory = |targets: &[&str]| {
+        let mut source = sources_package();
+        set_part(
+            &mut source,
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            &sheet_rels_naming(REL_COMMENTS, targets),
+        );
+        parse_workbook_with_package(&source)
+            .unwrap()
+            .package
+            .source_sheet_inventory(0, &mut ample())
+    };
+    let found = inventory(&["../comments1.xml", "../comments1.xml", "//xl/comments1.xml"]);
+    assert_eq!(
+        (found.comments, found.unreadable_parts.len()),
+        (2, 0),
+        "comments counted, unreadable parts"
+    );
+    let missing = inventory(&["../missing.xml", "/xl/missing.xml", "//xl/missing.xml"]);
+    assert_eq!(missing.unreadable_parts, ["xl/missing.xml"]);
+}
+
+/// The cell-move guard reads a table part a sheet relates several ways once.
+#[test]
+fn move_guard_reads_a_table_related_several_ways_once() {
+    let mut source = package_with_table(SALES_TABLE);
+    set_part(
+        &mut source,
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &sheet_rels_naming(
+            REL_TABLE,
+            &[
+                "../tables/table1.xml",
+                "../tables/table1.xml",
+                "//xl/tables/table1.xml",
+            ],
+        ),
+    );
+    let parsed = parse_workbook_with_package(&source).unwrap();
+    crate::package::take_move_guard_reads();
+    let blocked = parsed
+        .package
+        .range_move_unsupported_part(|_, _| false, |_, _| false, |_, _| false)
+        .map(str::to_owned);
+    assert_eq!(
+        (blocked, crate::package::take_move_guard_reads()),
+        (None, 1),
+        "blocking part, parts read by the guard"
+    );
 }
 
 /// One drawing anchor cannot hold two frames, so a model carrying one source
@@ -7815,6 +8239,168 @@ fn three_d_charts_read_as_their_flat_families() {
     }
 }
 
+/// Every text a one-series chart over 3750 and 33750, cached as `"$"#,##0`,
+/// draws.
+fn chart_texts(plot: &str, labels: &str, value_axis: &str) -> Vec<String> {
+    let part = format!(
+        concat!(
+            r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea><c:{plot}><c:ser><c:idx val="0"/><c:order val="0"/>{labels}"#,
+            r#"<c:cat><c:strRef><c:f>S!$A$1:$A$2</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>North</c:v></c:pt><c:pt idx="1"><c:v>South</c:v></c:pt></c:strCache></c:strRef></c:cat>"#,
+            r##"<c:val><c:numRef><c:f>S!$B$1:$B$2</c:f><c:numCache><c:formatCode>"$"#,##0</c:formatCode><c:ptCount val="2"/>"##,
+            r#"<c:pt idx="0"><c:v>3750</c:v></c:pt><c:pt idx="1"><c:v>33750</c:v></c:pt></c:numCache></c:numRef></c:val>"#,
+            r#"</c:ser><c:axId val="1"/><c:axId val="2"/></c:{plot}>"#,
+            r#"<c:catAx><c:axId val="1"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/>{value_axis}<c:crossAx val="1"/></c:valAx>"#,
+            r#"</c:plotArea></c:chart></c:chartSpace>"#,
+        ),
+        plot = plot,
+        labels = labels,
+        value_axis = value_axis,
+    );
+    part_texts(&part)
+}
+
+/// Every text a bar chart over 0.123 and 0.8 draws, its cache carrying
+/// `cache_format` (a `c:formatCode`, or nothing).
+fn fraction_texts(labels: &str, cache_format: &str) -> Vec<String> {
+    part_texts(&format!(
+        concat!(
+            r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea><c:barChart><c:ser><c:idx val="0"/><c:order val="0"/>{labels}"#,
+            r#"<c:cat><c:strRef><c:f>S!$A$1:$A$2</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>North</c:v></c:pt><c:pt idx="1"><c:v>South</c:v></c:pt></c:strCache></c:strRef></c:cat>"#,
+            r#"<c:val><c:numRef><c:f>S!$B$1:$B$2</c:f><c:numCache>{cache_format}<c:ptCount val="2"/>"#,
+            r#"<c:pt idx="0"><c:v>0.123</c:v></c:pt><c:pt idx="1"><c:v>0.8</c:v></c:pt></c:numCache></c:numRef></c:val>"#,
+            r#"</c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+            r#"<c:catAx><c:axId val="1"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:crossAx val="1"/></c:valAx>"#,
+            r#"</c:plotArea></c:chart></c:chartSpace>"#,
+        ),
+        labels = labels,
+        cache_format = cache_format,
+    ))
+}
+
+/// Every text a chart part draws, through the xlsx chart parser.
+fn part_texts(part: &str) -> Vec<String> {
+    let space = crate::chart_space(part.as_bytes(), &Default::default()).expect("chart");
+    let rect = ooxml_drawingml::chart::PlotRect {
+        x: 0.0,
+        y: 0.0,
+        w: 400.0,
+        h: 300.0,
+    };
+    ooxml_drawingml::chart::plot_chart(&ooxml_drawingml::chart::PlotChart::from(&space), rect)
+        .into_iter()
+        .filter_map(|op| match op {
+            ooxml_drawingml::chart::PlotOp::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn source_linked_labels_and_value_axes_read_the_cached_cell_format() {
+    let linked = r#"<c:numFmt formatCode="General" sourceLinked="1"/>"#;
+    let texts = chart_texts(
+        "barChart",
+        &format!(r#"<c:dLbls>{linked}<c:showVal val="1"/></c:dLbls>"#),
+        linked,
+    );
+    assert!(texts.contains(&"$3,750".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"$33,750".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"$40,000".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn an_unlinked_label_number_format_wins_over_the_cached_cell_format() {
+    let texts = chart_texts(
+        "barChart",
+        r#"<c:dLbls><c:numFmt formatCode="0.0" sourceLinked="0"/><c:showVal val="1"/></c:dLbls>"#,
+        r#"<c:numFmt formatCode="General" sourceLinked="1"/>"#,
+    );
+    assert!(texts.contains(&"3750.0".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"33750.0".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"$40,000".to_owned()), "{texts:?}");
+    assert!(!texts.contains(&"$3,750".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn a_linked_label_without_a_cached_format_keeps_its_own_code() {
+    let texts = fraction_texts(
+        r#"<c:dLbls><c:numFmt formatCode="0.00%" sourceLinked="1"/><c:showVal val="1"/></c:dLbls>"#,
+        "",
+    );
+    assert!(texts.contains(&"12.30%".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"80.00%".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn a_linked_point_label_reads_the_cache_not_its_unlinked_parent() {
+    let texts = fraction_texts(
+        concat!(
+            r#"<c:dLbls><c:dLbl><c:idx val="0"/><c:numFmt formatCode="General" sourceLinked="1"/><c:showVal val="1"/></c:dLbl>"#,
+            r#"<c:numFmt formatCode="[$$-409]#,##0" sourceLinked="0"/><c:showVal val="1"/></c:dLbls>"#,
+        ),
+        "<c:formatCode>0%</c:formatCode>",
+    );
+    assert!(texts.contains(&"12%".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"$1".to_owned()), "{texts:?}");
+    assert!(!texts.contains(&"$0".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn a_scatter_y_axis_linked_to_its_cells_reads_the_y_cache_format() {
+    let texts = part_texts(concat!(
+        r#"<c:chartSpace xmlns:c="c"><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val="lineMarker"/><c:ser><c:idx val="0"/><c:order val="0"/>"#,
+        r#"<c:xVal><c:numRef><c:f>S!$A$1:$A$2</c:f><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>"#,
+        r#"<c:yVal><c:numRef><c:f>S!$B$1:$B$2</c:f><c:numCache><c:formatCode>[$$-409]#,##0</c:formatCode><c:ptCount val="2"/>"#,
+        r#"<c:pt idx="0"><c:v>3750</c:v></c:pt><c:pt idx="1"><c:v>33750</c:v></c:pt></c:numCache></c:numRef></c:yVal>"#,
+        r#"</c:ser><c:axId val="1"/><c:axId val="2"/></c:scatterChart>"#,
+        r#"<c:valAx><c:axId val="1"/><c:axPos val="b"/><c:numFmt formatCode="0.0" sourceLinked="1"/><c:crossAx val="2"/></c:valAx>"#,
+        r#"<c:valAx><c:axId val="2"/><c:axPos val="l"/><c:numFmt formatCode="0.0" sourceLinked="1"/><c:crossAx val="1"/></c:valAx>"#,
+        r#"</c:plotArea></c:chart></c:chartSpace>"#,
+    ));
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with('$') && text.contains(',')),
+        "{texts:?}"
+    );
+    // The x axis plots `c:xVal`, which caches no format, so it keeps its own.
+    assert!(
+        texts.iter().any(|text| text == "1.0" || text == "2.0"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn a_pie_share_reads_an_unlinked_label_code_but_not_the_cached_one() {
+    let share = |source_linked: &str| {
+        chart_texts(
+            "pieChart",
+            &format!(
+                r##"<c:dLbls><c:numFmt formatCode="#,##0" sourceLinked="{source_linked}"/><c:showVal val="0"/><c:showPercent val="1"/></c:dLbls>"##
+            ),
+            "",
+        )
+    };
+    let unlinked = share("0");
+    assert!(unlinked.contains(&"0".to_owned()), "{unlinked:?}");
+    assert!(unlinked.contains(&"1".to_owned()), "{unlinked:?}");
+    let linked = share("1");
+    assert!(linked.contains(&"10%".to_owned()), "{linked:?}");
+    assert!(linked.contains(&"90%".to_owned()), "{linked:?}");
+    assert!(!linked.contains(&"$0".to_owned()), "{linked:?}");
+}
+
+#[test]
+fn a_pie_percent_label_reads_its_own_number_format() {
+    let texts = chart_texts(
+        "pieChart",
+        r#"<c:dLbls><c:numFmt formatCode="0.0%" sourceLinked="0"/><c:showVal val="0"/><c:showPercent val="1"/></c:dLbls>"#,
+        "",
+    );
+    assert!(texts.contains(&"10.0%".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"90.0%".to_owned()), "{texts:?}");
+}
+
 /// A reference carrying markup-significant characters must come back escaped,
 /// so a rewrite can never reshape the part.
 #[test]
@@ -7895,6 +8481,223 @@ fn imported_series(part: &[u8], workbook: &Workbook) -> ooxml_drawingml::chart::
         .plot_groups[0]
         .series[0]
         .clone()
+}
+
+fn range_chart(other_series: &str, extra: &str) -> String {
+    format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart><c:plotArea><c:barChart><c:barDir val="col"/>
+        <c:ser><c:idx val="0"/><c:order val="0"/>
+        <c:cat><c:numRef><c:f>'Data'!$A$2:$A$3</c:f></c:numRef></c:cat>
+        <c:val><c:numRef><c:f>'Data'!$B$2:$B$3</c:f></c:numRef></c:val>
+        </c:ser>{other_series}</c:barChart></c:plotArea></c:chart>{extra}</c:chartSpace>"#
+    )
+}
+
+#[test]
+fn openpyxl_ranges_draw_without_caches() {
+    use ooxml_drawingml::chart::{PlotChart, PlotRect, plot_chart};
+
+    let workbook = imported_source();
+    let theme = &workbook.styles.theme;
+    let xml = range_chart("", "")
+        .replace("xmlns:c", "xmlns")
+        .replace("c:", "");
+    let part = xml.as_bytes();
+    let space = crate::preserved_chart_space(part, &workbook, "Data", theme).unwrap();
+    let series = &space.plot_groups[0].series[0];
+    assert_eq!(series.categories, ["Spring", "Summer"]);
+    assert_eq!(series.values, [100.0, 200.0]);
+    let rect = PlotRect {
+        x: 0.0,
+        y: 0.0,
+        w: 400.0,
+        h: 300.0,
+    };
+    let cached = imported_chart("Data!A2:A3", "Data!B2:B3");
+    let expected = crate::preserved_chart_space(&cached, &workbook, "Data", theme).unwrap();
+    assert_eq!(
+        plot_chart(&PlotChart::from(&space), rect),
+        plot_chart(&PlotChart::from(&expected), rect)
+    );
+    assert_eq!(
+        crate::edited_chart_space(part, &workbook, "Data", theme).unwrap(),
+        space
+    );
+}
+
+#[test]
+fn shared_categories_keep_their_cached_labels() {
+    let xml = range_chart(
+        r#"<c:ser><c:idx val="1"/><c:order val="1"/>
+        <c:cat><c:strRef><c:f>'Data'!$A$2:$A$3</c:f><c:strCache>
+        <c:pt idx="0"><c:v>Old</c:v></c:pt></c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:f>'Data'!$B$2:$B$3</c:f><c:numCache>
+        <c:pt idx="0"><c:v>7</c:v></c:pt><c:extLst/></c:numCache></c:numRef></c:val></c:ser>"#,
+        "",
+    );
+    let workbook = imported_source();
+    let theme = &workbook.styles.theme;
+    let space = crate::preserved_chart_space(xml.as_bytes(), &workbook, "Data", theme).unwrap();
+    assert_eq!(space, crate::chart_space(xml.as_bytes(), theme).unwrap());
+    let series = &space.plot_groups[0].series;
+    assert!(series[0].categories.is_empty());
+    assert!(series[0].values.is_empty());
+    assert_eq!(series[1].categories, ["Old"]);
+    assert_eq!(series[1].values, [7.0]);
+}
+
+#[test]
+fn extension_caches_and_literals_block_generation() {
+    for tag in [
+        "numCache",
+        "strCache",
+        "multiLvlStrCache",
+        "numLit",
+        "strLit",
+    ] {
+        let extra = format!("<c:extLst><c:ext><c:{tag}/></c:ext></c:extLst>");
+        let series = imported_series(range_chart("", &extra).as_bytes(), &imported_source());
+        assert!(series.categories.is_empty(), "{tag}");
+        assert!(series.values.is_empty(), "{tag}");
+    }
+}
+
+#[test]
+fn extension_cache_and_literal_suffixes_block_generation() {
+    for tag in ["dlblRangeCache", "vendorLit"] {
+        let extra = format!(
+            r#"<c:extLst><c:ext xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart">
+            <c15:{tag}/></c:ext></c:extLst>"#
+        );
+        let xml = range_chart("", &extra);
+        let part = xml.as_bytes();
+        let workbook = imported_source();
+        let theme = &workbook.styles.theme;
+        let authored = crate::chart_space(part, theme).unwrap();
+        assert!(authored.plot_groups[0].series[0].values.is_empty());
+        assert_eq!(
+            crate::preserved_chart_space(part, &workbook, "Data", theme).unwrap(),
+            authored
+        );
+        assert_eq!(
+            crate::edited_chart_space(part, &workbook, "Data", theme).unwrap(),
+            authored
+        );
+    }
+}
+
+#[test]
+fn oversized_generated_caches_leave_the_whole_chart_unchanged() {
+    let mut workbook = imported_source();
+    let label = "&".repeat(crate::MAX_TREE_BYTES / 128 / 2 / "&amp;".len());
+    for row in [1, 2] {
+        workbook.sheets[0].set_cell(
+            CellRef::new(row, 0),
+            Cell {
+                value: CellValue::Text {
+                    value: label.clone(),
+                },
+                ..Cell::default()
+            },
+        );
+    }
+    let series = r#"<c:ser>
+        <c:cat><c:strRef><c:f>Data!A2:A3</c:f></c:strRef></c:cat>
+        <c:val><c:numRef><c:f>Data!B2:B3</c:f></c:numRef></c:val></c:ser>"#;
+    let xml = range_chart(&series.repeat(127), "");
+    let part = xml.as_bytes();
+    let plan = crate::ChartRefreshPlan::new(part);
+    let refresh = plan.refresh(&workbook, "Data");
+    let no_edits = plan.refresh(&Workbook::default(), "Data");
+    assert!(refresh == no_edits);
+    let theme = &workbook.styles.theme;
+    assert_eq!(
+        plan.chart_space(&refresh, part, theme),
+        crate::chart_space(part, theme)
+    );
+}
+
+#[test]
+fn a_vendor_string_cache_blocks_generation_in_render_and_preview() {
+    let part = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:x="urn:vendor">
+        <c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/>
+        <c:cat><c:strRef><c:f>Data!A2:A3</c:f><c:extLst><c:ext><x:strCache>
+        <x:pt idx="0"><x:v>Old one</x:v></x:pt><x:pt idx="1"><x:v>Old two</x:v></x:pt>
+        </x:strCache></c:ext></c:extLst></c:strRef></c:cat>
+        <c:val><c:numRef><c:f>Data!B2:B3</c:f></c:numRef></c:val>
+        </c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+    let workbook = imported_source();
+    let theme = &workbook.styles.theme;
+    let authored = crate::chart_space(part, theme).unwrap();
+    let series = &authored.plot_groups[0].series[0];
+    assert_eq!(series.categories, ["Old one", "Old two"]);
+    assert!(series.values.is_empty());
+    assert_eq!(
+        crate::preserved_chart_space(part, &workbook, "Data", theme).unwrap(),
+        authored
+    );
+    assert_eq!(
+        crate::edited_chart_space(part, &workbook, "Data", theme).unwrap(),
+        authored
+    );
+}
+
+#[test]
+fn nested_series_do_not_supply_points() {
+    let nested = r#"<c:extLst><c:ext><c:ser><c:val><c:numRef><c:f>Data!B2:B3</c:f>
+        </c:numRef></c:val></c:ser></c:ext></c:extLst>"#;
+    let chart = range_chart("", "");
+    let values = "<c:numRef><c:f>'Data'!$B$2:$B$3</c:f></c:numRef>";
+    let xml = chart.replace(values, nested);
+    let series = imported_series(xml.as_bytes(), &imported_source());
+    assert_eq!(series.categories, ["Spring", "Summer"]);
+    assert!(series.values.is_empty());
+
+    let literal = format!(r#"<c:numLit><c:pt idx="0"><c:v>7</c:v></c:pt>{nested}</c:numLit>"#);
+    let xml = chart.replace(values, &literal);
+    let series = imported_series(xml.as_bytes(), &imported_source());
+    assert!(series.categories.is_empty());
+    assert_eq!(series.values, [7.0]);
+}
+
+#[test]
+fn a_chart_space_cache_refreshes_on_save() {
+    let chart = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:f>Data!B2</c:f><c:numCache><c:pt idx="0"><c:v>7</c:v></c:pt></c:numCache>
+        </c:chartSpace>"#;
+    let mut source = charted_package();
+    set_part(&mut source, "xl/charts/chart1.xml", chart);
+    let parsed = parse_workbook_with_package(&source).unwrap();
+    let mut workbook = parsed.workbook.clone();
+    workbook.sheets[0].set_cell(
+        CellRef::new(1, 1),
+        Cell {
+            value: CellValue::Number { value: 42.0 },
+            ..Cell::default()
+        },
+    );
+    let saved = serialize_workbook_with_package(&workbook, &parsed.package).unwrap();
+    let written = part_bytes(&saved, "xl/charts/chart1.xml");
+    let expected = std::str::from_utf8(chart).unwrap().replace(
+        r#"<c:pt idx="0"><c:v>7</c:v>"#,
+        r#"<c:ptCount val="1"/><c:pt idx="0"><c:v>42</c:v>"#,
+    );
+    assert_eq!(written, expected.as_bytes());
+}
+
+#[test]
+fn fully_cached_series_refresh_without_rewriting_the_source() {
+    let part = imported_chart("Data!A2:A3", "Data!B2:B3");
+    let workbook = imported_source();
+    let series = imported_series(&part, &workbook);
+    assert_eq!(series.categories, ["Spring", "Summer"]);
+    assert_eq!(series.values, [100.0, 200.0]);
+    let mut source = charted_package();
+    set_part(&mut source, "xl/charts/chart1.xml", &part);
+    let parsed = parse_workbook_with_package(&source).unwrap();
+    let saved = serialize_workbook_with_package(&parsed.workbook, &parsed.package).unwrap();
+    assert_eq!(part_bytes(&saved, "xl/charts/chart1.xml"), part);
 }
 
 /// An imported chart replayed the cache the file was saved with, so a cell
@@ -8442,4 +9245,178 @@ fn a_chart_reference_holding_a_character_xml_cannot_carry_is_never_written() {
             ParseError::UnsupportedEdit(reason) if reason == crate::chart::UNWRITABLE_REFERENCE
         ));
     }
+}
+
+const MC: &str = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+
+#[test]
+fn worksheet_wrapper_probe_stays_inside_sheet_data() {
+    let xml = br#"<s:worksheet xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:m="urn:mc">
+        <s:sheetData>
+            <!-- </s:sheetData><m:AlternateContent/> -->
+            <![CDATA[</s:sheetData><m:AlternateContent/>]]>
+            <?extra </s:sheetData><m:AlternateContent/> ?>
+            <m:AlternateContentExtra/>
+        </s:sheetData >
+        <m:AlternateContent/>
+    </s:worksheet>"#;
+    assert!(!worksheet_has_alternate_content(xml).unwrap());
+    let xml = core::str::from_utf8(xml)
+        .unwrap()
+        .replace("<m:AlternateContentExtra/>", "<m:AlternateContent/>");
+    assert!(worksheet_has_alternate_content(xml.as_bytes()).unwrap());
+    let empty = br#"<worksheet><sheetData/><AlternateContent/></worksheet>"#;
+    assert!(!worksheet_has_alternate_content(empty).unwrap());
+}
+
+#[test]
+fn worksheet_wrapper_probe_resolves_the_sheet_data_namespace() {
+    for namespace in [crate::write::NS_MAIN, crate::write::NS_STRICT_MAIN] {
+        for foreign in [
+            "<x:sheetData/>",
+            "<x:sheetData><m:AlternateContent/></x:sheetData>",
+            r#"<sheetData xmlns="urn:test"/>"#,
+            "<sheetData/>",
+        ] {
+            let worksheet = |grid| {
+                format!(
+                    r#"<s:worksheet xmlns:s="{namespace}" xmlns:x="urn:test" xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/2006">{foreign}{grid}</s:worksheet>"#
+                )
+            };
+            let wrapped = worksheet("<s:sheetData><m:AlternateContent/></s:sheetData>");
+            assert!(worksheet_has_alternate_content(wrapped.as_bytes()).unwrap());
+            let empty = worksheet("<s:sheetData/>");
+            assert!(!worksheet_has_alternate_content(empty.as_bytes()).unwrap());
+        }
+    }
+    let unqualified = br#"<worksheet xmlns:m="http://schemas.openxmlformats.org/markup-compatibility/2006"><sheetData><m:AlternateContent/></sheetData></worksheet>"#;
+    assert!(!worksheet_has_alternate_content(unqualified).unwrap());
+}
+
+fn alternate_cell(cell: &str) -> Workbook {
+    let body = format!(r#"<sheetData><row r="1">{cell}</row></sheetData>"#);
+    parse_workbook_with_package(&package(&body, &[], false))
+        .unwrap()
+        .workbook
+}
+
+#[test]
+fn a_cached_value_inside_cell_alternate_content_is_read() {
+    let workbook = alternate_cell(&format!(
+        r#"<c r="A1"><mc:AlternateContent {MC}><mc:Choice Requires="x14"><f>1+1</f><v>2</v></mc:Choice><mc:Fallback><f>1+1</f><v>2</v></mc:Fallback></mc:AlternateContent></c>"#
+    ));
+    let cell = cell_at(&workbook, "A1");
+    assert_eq!(cell.value, CellValue::Number { value: 2.0 });
+    assert_eq!(cell.formula.as_deref(), Some("1+1"));
+}
+
+#[test]
+fn cell_alternate_content_reads_only_its_fallback() {
+    let workbook = alternate_cell(&format!(
+        r#"<c r="A1"><mc:AlternateContent {MC}><mc:Choice Requires="x14"><v>9</v></mc:Choice><mc:Fallback><v>3</v></mc:Fallback></mc:AlternateContent></c>"#
+    ));
+    assert_eq!(
+        cell_at(&workbook, "A1").value,
+        CellValue::Number { value: 3.0 }
+    );
+    let workbook = alternate_cell(&format!(
+        r#"<c r="A1"><mc:AlternateContent {MC}><mc:Choice Requires="x14"><v>9</v></mc:Choice></mc:AlternateContent></c>"#
+    ));
+    assert_eq!(cell_at(&workbook, "A1").value, CellValue::Empty);
+}
+
+#[test]
+fn a_cell_with_direct_children_and_alternate_content_keeps_the_last_value() {
+    let workbook = alternate_cell(&format!(
+        r#"<c r="A1"><f>1+1</f><v>2</v><mc:AlternateContent {MC}><mc:Choice Requires="x14"><v>9</v></mc:Choice><mc:Fallback><v>3</v></mc:Fallback></mc:AlternateContent></c>"#
+    ));
+    let cell = cell_at(&workbook, "A1");
+    assert_eq!(cell.value, CellValue::Number { value: 3.0 });
+    assert_eq!(cell.formula.as_deref(), Some("1+1"));
+}
+
+#[test]
+fn a_shared_formula_inside_cell_alternate_content_is_recorded_once() {
+    let workbook = alternate_cell(&format!(
+        concat!(
+            r#"<c r="A1"><mc:AlternateContent {mc}><mc:Choice Requires="x14"><f t="shared" ref="A1:B1" si="0">1+1</f><v>2</v></mc:Choice>"#,
+            r#"<mc:Fallback><f t="shared" ref="A1:B1" si="0">1+1</f><v>2</v></mc:Fallback></mc:AlternateContent></c>"#,
+            r#"<c r="B1"><f t="shared" si="0"/><v>2</v></c>"#
+        ),
+        mc = MC
+    ));
+    assert_eq!(cell_at(&workbook, "A1").formula.as_deref(), Some("1+1"));
+    assert_eq!(cell_at(&workbook, "B1").formula.as_deref(), Some("1+1"));
+    assert_eq!(
+        cell_at(&workbook, "B1").value,
+        CellValue::Number { value: 2.0 }
+    );
+}
+
+#[test]
+fn a_model_save_keeps_a_cached_value_from_cell_alternate_content() {
+    let workbook = alternate_cell(&format!(
+        r#"<c r="A1"><mc:AlternateContent {MC}><mc:Choice Requires="x14"><f>1+1</f><v>2</v></mc:Choice><mc:Fallback><f>1+1</f><v>2</v></mc:Fallback></mc:AlternateContent></c>"#
+    ));
+    let reopened = parse_workbook(&serialize_workbook(&workbook).unwrap()).unwrap();
+    assert_eq!(
+        cell_at(&reopened, "A1").value,
+        CellValue::Number { value: 2.0 }
+    );
+}
+
+#[test]
+fn a_later_child_never_reads_from_an_ended_alternate_content_fallback() {
+    let workbook = alternate_cell(&format!(
+        concat!(
+            r#"<c r="A1"><mc:AlternateContent {mc}><mc:Choice Requires="x14"><v>9</v></mc:Choice><mc:Fallback><v>2</v></mc:Fallback></mc:AlternateContent>"#,
+            r#"<x:payload xmlns:x="urn:example"><x:Fallback><x:v>99</x:v></x:Fallback></x:payload></c>"#
+        ),
+        mc = MC
+    ));
+    assert_eq!(
+        cell_at(&workbook, "A1").value,
+        CellValue::Number { value: 2.0 }
+    );
+}
+
+#[test]
+fn a_shared_master_given_directly_and_in_a_fallback_is_recorded_once() {
+    let workbook = alternate_cell(&format!(
+        concat!(
+            r#"<c r="A1"><f t="shared" ref="A1:B1" si="0">1+1</f><v>2</v><mc:AlternateContent {mc}><mc:Choice Requires="x14"><v>2</v></mc:Choice>"#,
+            r#"<mc:Fallback><f t="shared" ref="A1:B1" si="0">1+1</f><v>2</v></mc:Fallback></mc:AlternateContent></c>"#,
+            r#"<c r="B1"><f t="shared" si="0"/><v>2</v></c>"#
+        ),
+        mc = MC
+    ));
+    assert_eq!(cell_at(&workbook, "B1").formula.as_deref(), Some("1+1"));
+}
+
+#[test]
+fn inline_strings_inside_cell_alternate_content_are_read() {
+    for (inline, text) in [
+        ("<is><t>plain</t></is>", "plain"),
+        (
+            "<is><r><rPr><b/></rPr><t>Bo</t></r><r><t>ld</t></r></is>",
+            "Bold",
+        ),
+    ] {
+        let workbook = alternate_cell(&format!(
+            r#"<c r="A1" t="inlineStr"><mc:AlternateContent {MC}><mc:Choice Requires="x14"><is><t>choice</t></is></mc:Choice><mc:Fallback>{inline}</mc:Fallback></mc:AlternateContent></c>"#
+        ));
+        assert_eq!(
+            cell_at(&workbook, "A1").value,
+            CellValue::Text {
+                value: text.to_owned()
+            },
+            "{inline}"
+        );
+    }
+}
+
+#[test]
+fn two_direct_formulas_keep_the_last_one() {
+    let workbook = alternate_cell(r#"<c r="A1"><f>1+1</f><f>2+2</f><v>4</v></c>"#);
+    assert_eq!(cell_at(&workbook, "A1").formula.as_deref(), Some("2+2"));
 }

@@ -1,20 +1,25 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import * as bundled from '@betteroffice/fonts';
 import { PngExportError } from '../../../../shared/office-session/pngExportError';
-import type { DisplayList } from '../display-list/types';
+import type { DisplayList, ImageCmd } from '../display-list/types';
 import { engineKind, renderPng, type XlsxPngEngine } from '../wasm/enginePng';
-import { displayListToPng } from './png';
+import { displayListToPng, sheetFontRequests, sheetFonts } from './png';
 
 const text = { op: 'text', x: 4, y: 12, text: 'Total', fontSize: 11, color: '#000000', fontFamily: 'Brand Sans' } as const;
 const list = (commands: DisplayList['commands'] = [text]): DisplayList => ({ width: 120.5, height: 40, commands });
+const picture: ImageCmd = { op: 'image', assetId: 'image.png', x: 4, y: 2, w: 12, h: 10 };
+const pictureBytes = Uint8Array.from(
+  atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='),
+  (char) => char.charCodeAt(0),
+);
 
-interface Calls { sizes: [number, number][]; ctx: string[]; encoded: number; loads: string[]; transforms: number[][]; painted: string[]; faces: { family: string; weight: string; style: string }[]; held: unknown[]; bytes: number[]; }
+interface Calls { sizes: [number, number][]; ctx: string[]; encoded: number; loads: string[]; transforms: number[][]; painted: string[]; faces: { family: string; weight: string; style: string }[]; held: unknown[]; bytes: number[]; drawImages: unknown[][]; }
 
 let undo: (() => void) | undefined;
 afterEach(() => { undo?.(); undo = undefined; });
 
-function stubBrowser(options: { loadFails?: boolean; canvas?: boolean; faceFails?: boolean } = {}) {
-  const calls: Calls = { sizes: [], ctx: [], encoded: 0, loads: [], transforms: [], painted: [], faces: [], held: [], bytes: [] };
+function stubBrowser(options: { loadFails?: boolean; canvas?: boolean; faceFails?: boolean; decode?: (blob: Blob) => Promise<ImageBitmap> } = {}) {
+  const calls: Calls = { sizes: [], ctx: [], encoded: 0, loads: [], transforms: [], painted: [], faces: [], held: [], bytes: [], drawImages: [] };
   class StubCanvas {
     constructor(width: number, height: number) { calls.sizes.push([width, height]); }
     getContext() {
@@ -22,6 +27,7 @@ function stubBrowser(options: { loadFails?: boolean; canvas?: boolean; faceFails
         get(target, property) {
           if (property === 'measureText') return (value: string) => ({ width: value.length });
           if (property === 'setTransform') return (...args: number[]) => { calls.ctx.push('setTransform'); calls.transforms.push(args); };
+          if (property === 'drawImage') return (...args: unknown[]) => { calls.ctx.push('drawImage'); calls.drawImages.push(args); };
           if (property in target) return target[property as string];
           return () => { calls.ctx.push(String(property)); };
         },
@@ -41,6 +47,8 @@ function stubBrowser(options: { loadFails?: boolean; canvas?: boolean; faceFails
     load() { return options.faceFails ? Promise.reject(new Error('bad font')) : Promise.resolve(this); }
   }
   const saved = { OffscreenCanvas: scope.OffscreenCanvas, document: scope.document, fonts: scope.fonts, FontFace: scope.FontFace };
+  const originalDecoder = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  if (options.decode) Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, writable: true, value: options.decode });
   scope.OffscreenCanvas = options.canvas === false ? undefined : StubCanvas;
   if (options.canvas === false) scope.document = undefined;
   scope.FontFace = StubFace;
@@ -53,7 +61,13 @@ function stubBrowser(options: { loadFails?: boolean; canvas?: boolean; faceFails
       return Promise.resolve(calls.held.filter((face) => font.includes(`"${(face as StubFace).family}"`)));
     },
   };
-  undo = () => { Object.assign(scope, saved); };
+  undo = () => {
+    Object.assign(scope, saved);
+    if (options.decode) {
+      if (originalDecoder) Object.defineProperty(globalThis, 'createImageBitmap', originalDecoder);
+      else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+    }
+  };
   return calls;
 }
 
@@ -93,6 +107,53 @@ describe('displayListToPng', () => {
     controller.abort();
     await expect(displayListToPng(list(), { dpr: 1, width: 121, height: 40, signal: controller.signal })).rejects.toBeDefined();
     expect(calls.encoded).toBe(0);
+  });
+
+  test('aborts a stalled picture decode and releases decoded pictures and fonts', async () => {
+    const close = mock(() => {});
+    const bitmap = { width: 1, height: 1, close };
+    let startStalledDecode!: () => void;
+    const stalledDecodeStarted = new Promise<void>((resolve) => { startStalledDecode = resolve; });
+    const decode = mock(() => {
+      startStalledDecode();
+      return new Promise<ImageBitmap>(() => {});
+    }).mockImplementationOnce(async () => bitmap);
+    const calls = stubBrowser({ decode });
+    const controller = new AbortController();
+    const stalled = { ...picture, assetId: 'stalled.png' };
+    const exported = displayListToPng(list([text, picture, stalled]), {
+      dpr: 1, width: 121, height: 40, signal: controller.signal,
+      fonts: [{ family: text.fontFamily, bytes: new Uint8Array([1]) }],
+    }, () => pictureBytes);
+    await Promise.race([stalledDecodeStarted, exported]);
+    expect(decode).toHaveBeenCalledTimes(2);
+    expect(calls.held).toHaveLength(1);
+    expect(close).not.toHaveBeenCalled();
+
+    const reason = new Error('stopped');
+    controller.abort(reason);
+    const pending = new Promise((resolve) => setTimeout(() => resolve('still exporting'), 0));
+    await expect(Promise.race([exported, pending])).rejects.toBe(reason);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(calls.held).toEqual([]);
+    expect(calls.ctx).toEqual([]);
+    expect(calls.encoded).toBe(0);
+  });
+
+  test('paints the decoded picture and skips an asset whose reader throws', async () => {
+    const bitmap = { width: 1, height: 1, close: mock(() => {}) };
+    const decode = mock(async (_blob: Blob) => bitmap);
+    const calls = stubBrowser({ decode });
+    const unreadable = { ...picture, assetId: 'unreadable.png' };
+    const read = mock((assetId: string) => {
+      if (assetId === unreadable.assetId) throw new Error('Cannot read picture');
+      return pictureBytes;
+    });
+    const png = await displayListToPng(list([picture, unreadable]), { dpr: 1, width: 121, height: 40 }, read);
+    expect(read.mock.calls).toEqual([[picture.assetId], [unreadable.assetId]]);
+    expect(decode).toHaveBeenCalledTimes(1);
+    expect(calls.drawImages).toEqual([[bitmap, 0, 0, 1, 1, picture.x, picture.y, picture.w, picture.h]]);
+    expect(new TextDecoder().decode(png)).toBe('png');
   });
 });
 
@@ -134,6 +195,47 @@ describe('supplied faces', () => {
       { family: 'Calibri', bytes: new Uint8Array([1]) }, { family: 'Calibri', bold: true, bytes: new Uint8Array([2]) },
     ] });
     expect(calls.faces.map((face) => face.weight)).toEqual(['700']);
+  });
+
+  test('a bold text run inside a regular cell paints with the supplied bold face', async () => {
+    const calls = stubBrowser();
+    await displayListToPng(list([{ ...calibri, runs: [{ start: 0, end: 2, bold: true }] }]), { dpr: 1, width: 121, height: 40, fonts: [
+      { family: 'Calibri', bytes: new Uint8Array([1]) }, { family: 'Calibri', bold: true, bytes: new Uint8Array([2]) },
+    ] });
+    expect(calls.faces.map((face) => face.weight).sort()).toEqual(['400', '700']);
+    const fills = calls.painted.filter((font) => font.includes('px'));
+    const bold = fills.filter((font) => font.startsWith('bold ') && /"bo-xlsx-png-\d+-\d+", sans-serif$/.test(font));
+    const regular = fills.filter((font) => !font.startsWith('bold ') && /"bo-xlsx-png-\d+-\d+", sans-serif$/.test(font));
+    expect(bold.length).toBeGreaterThan(0);
+    expect(regular.length).toBeGreaterThan(0);
+    expect(new Set(bold.map((font) => font.slice(font.indexOf('"')))).size).toBe(1);
+    expect(bold[0]!.slice(bold[0]!.indexOf('"'))).not.toBe(regular[0]!.slice(regular[0]!.indexOf('"')));
+  });
+});
+
+describe('text runs', () => {
+  test('sheet fonts include the fonts of text runs', () => {
+    const runs = [{ start: 0, end: 2, fontFamily: 'Cambria', italic: true }, { start: 2, end: 5, bold: true }];
+    expect(sheetFonts(list([{ ...text, runs }]))).toEqual([
+      { family: 'Brand Sans', bold: false, italic: false },
+      { family: 'Cambria', bold: false, italic: true },
+      { family: 'Brand Sans', bold: true, italic: false },
+    ]);
+  });
+
+  test('PNG font requests include the script of a number format fill character', () => {
+    expect(sheetFontRequests(list([{
+      ...text,
+      text: '42',
+      numberFormat: { left: 0, width: 80, parts: [{ offset: 0, kind: 'fill', character: 'ก' }] },
+    }]))).toEqual([{ font: { family: 'Brand Sans', bold: false, italic: false }, scripts: ['thai'] }]);
+  });
+
+  test('the export waits for the faces of text runs before painting', async () => {
+    const calls = stubBrowser();
+    await displayListToPng(list([{ ...text, runs: [{ start: 0, end: 2, fontFamily: 'Cambria' }, { start: 2, end: 5, bold: true }] }]), { dpr: 1, width: 121, height: 40 });
+    expect(calls.loads.some((font) => !font.startsWith('bold ') && font.endsWith('px "Cambria", sans-serif'))).toBe(true);
+    expect(calls.loads.some((font) => font.startsWith('bold ') && font.endsWith('px "Brand Sans", sans-serif'))).toBe(true);
   });
 });
 
@@ -217,13 +319,15 @@ describe.skipIf(engineKind === 'native')('the wasm PNG engine', () => {
   const nativeFace = (family: string, bold: boolean) => bundled.resolveBundledFamilyFace(family, bold, false)
     ?? bundled.resolveGlyphFallbackFace(family, bold, false, 'word') ?? bundled.resolveLastResortChoice(family, bold, false, 'word').face;
 
-  test('without fonts, a bold run on a regular face installs it regular so the bold is synthesized as natively', async () => {
-    const calls = stubBrowser();
-    await renderPng(sheetOf('Calibri Light', true), box, {});
-    expect(nativeFace('Calibri Light', true).weight).toBe(400);
-    expect(calls.faces.map((installed) => installed.weight)).toEqual(['400']);
-    expect(calls.painted.some((font) => font.startsWith('bold ') && font.includes('bo-xlsx-png'))).toBe(true);
-  });
+  for (const [family, weight] of [['Calibri Light', 700], ['DM Serif Display Light', 400]] as const) {
+    test(`without fonts, a bold ${family} run installs its substitute at weight ${weight}`, async () => {
+      const calls = stubBrowser();
+      await renderPng(sheetOf(family, true), box, {});
+      expect(nativeFace(family, true).weight).toBe(weight);
+      expect(calls.faces.map((installed) => installed.weight)).toEqual([String(weight)]);
+      expect(calls.painted.some((font) => font.startsWith('bold ') && font.includes('bo-xlsx-png'))).toBe(true);
+    });
+  }
 
   test('without fonts, a regular run on a bold face paints with that face, installed bold', async () => {
     const calls = stubBrowser();

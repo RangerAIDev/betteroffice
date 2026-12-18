@@ -92,6 +92,7 @@ export function DocxEditorPagedArea({
   inputQueries,
   viewerDocumentRead,
   showHiddenText = false,
+  revisionAppearance,
   onYrsContentChange,
   onYrsHistoryChange,
   onPagedSelectionChange,
@@ -143,6 +144,7 @@ export function DocxEditorPagedArea({
   onCaretInput,
   onCaretInputDispatched,
   onCaretInterrupt,
+  onCutRefused,
   canvasHostRef,
   // Floating comment button
   floatingCommentBtn,
@@ -189,6 +191,7 @@ export function DocxEditorPagedArea({
   /** A viewer session's document reads; see {@link PagedEditorProps.viewerDocumentRead}. */
   viewerDocumentRead?: PagedEditorProps['viewerDocumentRead'];
   showHiddenText?: boolean;
+  revisionAppearance?: PagedEditorProps['revisionAppearance'];
   onYrsContentChange: () => void;
   onYrsHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   onPagedSelectionChange: NonNullable<PagedEditorProps['onSelectionChange']>;
@@ -256,6 +259,7 @@ export function DocxEditorPagedArea({
   onCaretInput?: () => void;
   onCaretInputDispatched?: () => void;
   onCaretInterrupt?: () => void;
+  onCutRefused?: (error: Error) => void;
   /** `.canvas-pages` host element — canvas-path pointer events attach here. */
   canvasHostRef?: React.RefObject<HTMLDivElement | null>;
   floatingCommentBtn: { top: number; left: number } | null;
@@ -306,18 +310,24 @@ export function DocxEditorPagedArea({
   // contributes stray rects.
   const activeHfRid = bandEdit
     ? (() => {
-        const refs =
-          bandEdit.kind === 'header'
-            ? finalSectionProperties?.headerReferences
-            : finalSectionProperties?.footerReferences;
-        if (!refs) return null;
-        const wantType = bandEdit.isFirstPage ? 'first' : 'default';
-        const entry =
-          refs.find((r) => r.type === wantType) ??
-          refs.find((r) => r.type === 'default') ??
-          refs.find((r) => r.type === 'first') ??
-          null;
-        return entry?.rId ?? null;
+        const key = bandEdit.kind === 'header' ? 'headerReferences' : 'footerReferences';
+        const pkg = document?.package;
+        const live = (rId: string) => pkg?.headers?.has(rId) || pkg?.footers?.has(rId);
+        const sections = document?.package.document.sections ?? [];
+        const resolve = (type: 'first' | 'default') => {
+          if (!finalSectionProperties) return;
+          const find = (props: SectionProperties) =>
+            props[key]?.find((ref) => ref.type === type && live(ref.rId))?.rId;
+          const own = find(finalSectionProperties);
+          if (own || !finalSectionProperties[key]?.some((ref) => ref.type === type)) return own;
+          for (let i = sections.length - 2; i >= 0; i--) {
+            const inherited = find(sections[i]!.properties);
+            if (inherited) return inherited;
+          }
+        };
+        return bandEdit.isFirstPage
+          ? (resolve('first') ?? resolve('default') ?? null)
+          : (resolve('default') ?? resolve('first') ?? null);
       })()
     : null;
 
@@ -493,6 +503,7 @@ export function DocxEditorPagedArea({
         inputQueries={inputQueries}
         viewerDocumentRead={viewerDocumentRead}
         showHiddenText={showHiddenText}
+        revisionAppearance={revisionAppearance}
         onYrsContentChange={onYrsContentChange}
         onYrsHistoryChange={onYrsHistoryChange}
         onSelectionChange={onPagedSelectionChange}
@@ -536,6 +547,7 @@ export function DocxEditorPagedArea({
         onCaretInput={onCaretInput}
         onCaretInputDispatched={onCaretInputDispatched}
         onCaretInterrupt={onCaretInterrupt}
+        onCutRefused={onCutRefused}
         canvasHostRef={canvasHostRef}
         canvasOverlayTarget={canvasOverlayTarget}
         resolvedCommentIds={resolvedIdsForRender}

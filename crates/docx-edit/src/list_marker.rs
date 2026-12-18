@@ -7,7 +7,11 @@ use std::sync::Arc;
 use docx_parse::NumberingMap;
 use yrs::Any;
 
-use crate::bridge::{any_bool, any_str, map_number, value_number, value_string};
+use crate::bridge::{any_bool, any_str, value_number, value_string};
+use crate::list_definitions::{
+    CreatedListDefinition, ListIdentity, ListKind, numbered_level, resolve_list_identity,
+};
+use crate::paragraph_facts::shown_bullet;
 
 /// The numbering levels OOXML defines, `0..=8`.
 pub(crate) const LEVELS: usize = 9;
@@ -23,6 +27,7 @@ const MAX_ROMAN: i64 = 3_999;
 pub(crate) struct Unrenderable {
     pub value: i64,
     pub format: String,
+    fallback: Option<String>,
 }
 
 /// List numbering carried across the whole story.
@@ -35,6 +40,8 @@ pub(crate) struct ListState {
     seen_num_ids: BTreeSet<String>,
     /// The document's numbering definitions, when the session retains them.
     numbering: Option<Arc<NumberingMap>>,
+    /// The list definitions the editor created, by key.
+    created: Arc<BTreeMap<String, CreatedListDefinition>>,
 }
 
 impl ListState {
@@ -45,12 +52,71 @@ impl ListState {
         }
     }
 
-    pub(crate) fn marker_fonts(&self, num_id: f64, level: f64) -> Option<docx_parse::FontFamily> {
+    /// This state over the list definitions the editor created as well.
+    pub(crate) fn with_created(self, created: BTreeMap<String, CreatedListDefinition>) -> Self {
+        Self {
+            created: Arc::new(created),
+            ..self
+        }
+    }
+
+    /// The marker fonts of level `level` of the list the paragraph with `values` is on, which
+    /// names it by `num_id`; a list the editor created defines none.
+    pub(crate) fn marker_fonts(
+        &self,
+        values: &BTreeMap<String, Any>,
+        num_id: f64,
+        level: f64,
+    ) -> Option<docx_parse::FontFamily> {
+        if self.created_list(values).is_some() {
+            return None;
+        }
         self.numbering
             .as_ref()?
             .get_level(num_id, level)?
             .r_pr?
             .font_family
+    }
+
+    /// The definition of the list the editor created that the paragraph with `values` is on, and
+    /// the paragraph's level, while that definition is present.
+    pub(crate) fn created_list(
+        &self,
+        values: &BTreeMap<String, Any>,
+    ) -> Option<(&CreatedListDefinition, f64)> {
+        let Some(ListIdentity::Created { key, level }) = resolve_list_identity(values) else {
+            return None;
+        };
+        Some((self.created.get(&key)?, level))
+    }
+
+    /// The left indent and the first-line indent, in twips, that the definition of the list the
+    /// paragraph with `values` is on gives the paragraph's level, the first-line one with whether
+    /// it hangs; `None` for what the definition leaves out. A list the editor created is indented
+    /// as its saved definition is.
+    pub(crate) fn level_indent(
+        &self,
+        values: &BTreeMap<String, Any>,
+    ) -> (Option<f64>, Option<(f64, bool)>) {
+        if let Some((definition, level)) = self.created_list(values) {
+            let format = definition
+                .kind
+                .level_format(numbering_level(level).unwrap_or(0));
+            let hanging = if format == "lowerRoman" { 180.0 } else { 360.0 };
+            return (Some((level + 1.0) * 720.0), Some((-hanging, true)));
+        }
+        let properties = numbered_level(values)
+            .and_then(|(num_id, level)| self.numbering.as_ref()?.get_level(num_id, level))
+            .and_then(|level| level.p_pr);
+        match properties {
+            Some(properties) => (
+                properties.indent_left,
+                properties
+                    .indent_first_line
+                    .map(|first| (first, properties.hanging_indent.unwrap_or(false))),
+            ),
+            None => (None, None),
+        }
     }
 
     pub(crate) fn first_picture_bullet(&self) -> Option<&docx_parse::numbering::PictureBulletSize> {
@@ -60,7 +126,26 @@ impl ListState {
             .first_picture_bullet
             .as_ref()
     }
+
+    /// Resolve the definition's bullet glyph, including symbol-font conversion.
+    pub(crate) fn defined_bullet(&self, num_id: f64, level: f64) -> Option<String> {
+        let rendering = docx_parse::compute_list_rendering(
+            Some(num_id),
+            Some(level),
+            self.numbering.as_ref()?,
+        )?;
+        if !rendering.is_bullet {
+            return None;
+        }
+        Some(shown_bullet(
+            &rendering.marker,
+            rendering.marker_font_family.as_deref(),
+        ))
+        .filter(|marker| !marker.is_empty())
+    }
 }
+
+pub(crate) const DEFAULT_BULLET: &str = "\u{2022}";
 
 /// The level a numbering property names, when it is one of the nine OOXML defines.
 pub(crate) fn numbering_level(value: f64) -> Option<usize> {
@@ -173,6 +258,18 @@ fn format_alpha(mut value: i64, uppercase: bool) -> String {
     }
 }
 
+fn is_chinese_format(format: &str) -> bool {
+    matches!(
+        format,
+        "chineseCounting"
+            | "chineseCountingThousand"
+            | "taiwaneseCounting"
+            | "taiwaneseCountingThousand"
+            | "chineseLegalSimplified"
+            | "ideographTraditional"
+    )
+}
+
 /// Whether [`format_list_counter`] renders `format` itself rather than falling back to decimal.
 pub(crate) fn renders_format(format: &str) -> bool {
     matches!(
@@ -188,7 +285,7 @@ pub(crate) fn renders_format(format: &str) -> bool {
             | "decimalZero5"
             | "none"
             | "bullet"
-    )
+    ) || is_chinese_format(format)
 }
 
 /// `value` written in `format`, in space bounded by the value's digits.
@@ -196,7 +293,7 @@ fn format_list_counter(value: i64, format: Option<&str>) -> Result<String, Unren
     let zero_capable = matches!(
         format,
         None | Some("decimal" | "decimalZero" | "decimalZero3" | "decimalZero4" | "decimalZero5")
-    );
+    ) || format.is_some_and(is_chinese_format);
     if value < 0 || (value == 0 && !zero_capable) {
         return Ok(String::new());
     }
@@ -205,6 +302,18 @@ fn format_list_counter(value: i64, format: Option<&str>) -> Result<String, Unren
             return Err(Unrenderable {
                 value,
                 format: roman.to_owned(),
+                fallback: None,
+            });
+        }
+        Some(
+            grouped @ ("chineseCountingThousand"
+            | "taiwaneseCountingThousand"
+            | "chineseLegalSimplified"),
+        ) if value >= 1_000_000 => {
+            return Err(Unrenderable {
+                value,
+                format: grouped.to_owned(),
+                fallback: Some(value.to_string()),
             });
         }
         Some("upperRoman") => format_roman(value, true),
@@ -216,8 +325,93 @@ fn format_list_counter(value: i64, format: Option<&str>) -> Result<String, Unren
         Some("decimalZero4") => format!("{value:04}"),
         Some("decimalZero5") => format!("{value:05}"),
         Some("none") => String::new(),
+        Some("chineseCounting" | "taiwaneseCounting") if value == 0 || value >= 100 => value
+            .to_string()
+            .bytes()
+            .map(|digit| CHINESE_COUNTING_DIGITS[(digit - b'0') as usize])
+            .collect(),
+        Some("chineseCountingThousand") => {
+            format_chinese_counting(value, &CHINESE_THOUSAND_DIGITS, &CHINESE_UNITS, "万")
+        }
+        Some("chineseCounting" | "taiwaneseCounting" | "taiwaneseCountingThousand") => {
+            format_chinese_counting(value, &CHINESE_DIGITS, &CHINESE_UNITS, "萬")
+        }
+        Some("chineseLegalSimplified") => {
+            format_chinese_counting(value, &CHINESE_LEGAL_DIGITS, &CHINESE_LEGAL_UNITS, "萬")
+        }
+        Some("ideographTraditional") if (1..=10).contains(&value) => {
+            ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"][value as usize - 1]
+                .to_owned()
+        }
         _ => value.to_string(),
     })
+}
+
+const CHINESE_DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+const CHINESE_COUNTING_DIGITS: [&str; 10] = {
+    let mut digits = CHINESE_DIGITS;
+    digits[0] = "\u{25cb}";
+    digits
+};
+const CHINESE_THOUSAND_DIGITS: [&str; 10] = {
+    let mut digits = CHINESE_DIGITS;
+    digits[0] = "\u{3007}";
+    digits
+};
+const CHINESE_UNITS: [&str; 4] = ["", "十", "百", "千"];
+const CHINESE_LEGAL_DIGITS: [&str; 10] =
+    ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
+const CHINESE_LEGAL_UNITS: [&str; 4] = ["", "拾", "佰", "仟"];
+
+fn format_chinese_counting(
+    value: i64,
+    digits: &[&str; 10],
+    units: &[&str; 4],
+    ten_thousand_unit: &str,
+) -> String {
+    if value == 0 {
+        return digits[0].to_owned();
+    }
+    if !(1..1_000_000).contains(&value) {
+        return value.to_string();
+    }
+    let mut output = String::new();
+    let ten_thousands = value / 10_000;
+    if ten_thousands > 0 {
+        let tens = ten_thousands / 10;
+        let ones = ten_thousands % 10;
+        if tens > 0 {
+            output.push_str(digits[tens as usize]);
+            output.push_str(units[1]);
+        }
+        if ones > 0 {
+            output.push_str(digits[ones as usize]);
+        }
+        output.push_str(ten_thousand_unit);
+    }
+    let places = [
+        value / 1000 % 10,
+        value / 100 % 10,
+        value / 10 % 10,
+        value % 10,
+    ];
+    let mut pending_zero = false;
+    for (index, &digit) in places.iter().enumerate() {
+        let unit = 3 - index;
+        if digit == 0 {
+            pending_zero = !output.is_empty();
+            continue;
+        }
+        if pending_zero {
+            output.push_str(digits[0]);
+            pending_zero = false;
+        }
+        if !(digit == 1 && unit == 1 && output.is_empty() && digits[1] == "一") {
+            output.push_str(digits[digit as usize]);
+        }
+        output.push_str(units[unit]);
+    }
+    output
 }
 
 pub(crate) fn list_level_formats(values: &BTreeMap<String, Any>) -> Vec<String> {
@@ -254,8 +448,18 @@ fn resolve_list_template(
                 } else {
                     let counter_index = digit as usize - 1;
                     let value = counters.get(counter_index).copied().unwrap_or(0);
-                    let formatted =
-                        format_list_counter(value, formats.get(counter_index).map(String::as_str))?;
+                    let formatted = match format_list_counter(
+                        value,
+                        formats.get(counter_index).map(String::as_str),
+                    ) {
+                        Ok(formatted) => formatted,
+                        Err(mut error) => {
+                            let Some(digits) = error.fallback.take() else {
+                                return Err(error);
+                            };
+                            digits
+                        }
+                    };
                     index += 2;
                     let punctuation = chars
                         .get(index)
@@ -280,7 +484,7 @@ fn resolve_list_template(
     Ok(result)
 }
 
-/// [`list_marker`] without the reason a marker could not be written.
+/// The marker for layout, including any decimal fallback.
 pub(crate) fn compute_list_marker(
     values: &BTreeMap<String, Any>,
     state: &mut ListState,
@@ -292,27 +496,32 @@ pub(crate) fn compute_list_marker(
 /// markers pass through; a marker containing `%` is a template resolved against the counter stack,
 /// and a paragraph with no marker at all gets the dotted counter path (`"1.2."`). With retained
 /// definitions, lists are counted as [`List`] describes; without them numbering a level resets
-/// every deeper level. A level outside `0..=8` has no marker, and a number the level's format
-/// cannot write is reported instead of written.
+/// every deeper level. A list the editor created is marked and counted as its own definition
+/// describes the paragraph's level. A level outside `0..=8` has no marker, and a number the
+/// level's format cannot write is reported instead of written.
 pub(crate) fn list_marker(
     values: &BTreeMap<String, Any>,
     state: &mut ListState,
 ) -> Option<Result<String, Unrenderable>> {
-    let marker = value_string(values.get("listMarker"));
-    let Some(Any::Map(num_pr)) = values.get("numPr") else {
-        return marker.map(Ok);
-    };
-    let Some(num_id) = map_number(num_pr, "numId") else {
-        return marker.map(Ok);
-    };
-    if num_id == 0.0 {
-        return marker.map(Ok);
+    if let Some((definition, level)) = state.created_list(values) {
+        let definition = definition.clone();
+        return created_marker(&definition, numbering_level(level)?, state);
     }
+    let marker = value_string(values.get("listMarker"));
+    let Some((num_id, level)) = numbered_level(values) else {
+        return marker.map(Ok);
+    };
     if values.get("listIsBullet").and_then(any_bool) == Some(true) {
-        return Some(Ok(marker.unwrap_or_default()));
+        if numbering_level(level).is_none() {
+            return Some(Ok(marker.unwrap_or_default()));
+        }
+        let marker = marker
+            .or_else(|| state.defined_bullet(num_id, level))
+            .unwrap_or_else(|| DEFAULT_BULLET.to_owned());
+        return Some(Ok(marker));
     }
 
-    let level = numbering_level(map_number(num_pr, "ilvl").unwrap_or(0.0))?;
+    let level = numbering_level(level)?;
     let mut formats = list_level_formats(values);
     formats.truncate(LEVELS);
     let level_format = formats
@@ -388,6 +597,33 @@ pub(crate) fn list_marker(
     } else {
         format!("{}.", parts.join("."))
     }))
+}
+
+/// The marker of `level` of a list the editor created, as its definition describes the level,
+/// advancing the list's own counters: every level starts at 1 and restarts below a level that is
+/// numbered.
+fn created_marker(
+    definition: &CreatedListDefinition,
+    level: usize,
+    state: &mut ListState,
+) -> Option<Result<String, Unrenderable>> {
+    let text = definition.level_texts.get(level)?;
+    if definition.kind == ListKind::Bullet {
+        return Some(Ok(docx_parse::convert_bullet_to_unicode(text)));
+    }
+    let counters = state
+        .counters
+        .entry(format!("created:{}", definition.key))
+        .or_insert_with(|| vec![0; LEVELS]);
+    counters[level] = counters[level].saturating_add(1);
+    for value in counters.iter_mut().skip(level + 1) {
+        *value = 0;
+    }
+    Some(resolve_list_template(
+        text,
+        counters,
+        &definition.level_formats(),
+    ))
 }
 
 #[cfg(test)]
@@ -522,6 +758,408 @@ mod tests {
             ["1.", "2.", "1.", "2.", "3.", "20."],
             "a start override also wins over a whole level override"
         );
+    }
+
+    #[test]
+    fn a_start_override_does_not_reset_the_plain_instance() {
+        let numbering = definitions(
+            &decimal_level(1),
+            concat!(
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/></w:num>"#,
+                r#"<w:num w:numId="2"><w:abstractNumId w:val="4"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#
+            ),
+        );
+        let mut state = ListState::new(Some(numbering));
+        assert_eq!(
+            markers(
+                &mut state,
+                &[
+                    paragraph(1.0, 0.0, "%1."),
+                    paragraph(1.0, 0.0, "%1."),
+                    paragraph(2.0, 0.0, "%1."),
+                    paragraph(1.0, 0.0, "%1."),
+                ]
+            ),
+            ["1.", "2.", "1.", "3."]
+        );
+    }
+
+    #[test]
+    fn a_deeper_level_restarts_at_its_start_override() {
+        let level_one = r#"<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>"#;
+        let numbering = definitions(
+            &[
+                r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/></w:lvl>"#,
+                level_one,
+            ]
+            .concat(),
+            &format!(
+                r#"<w:num w:numId="2"><w:abstractNumId w:val="4"/><w:lvlOverride w:ilvl="1"><w:startOverride w:val="7"/>{level_one}</w:lvlOverride></w:num>"#
+            ),
+        );
+        let mut state = ListState::new(Some(numbering));
+        assert_eq!(
+            markers(
+                &mut state,
+                &[
+                    paragraph(2.0, 0.0, "%1"),
+                    paragraph(2.0, 1.0, "%1.%2"),
+                    paragraph(2.0, 0.0, "%1"),
+                    paragraph(2.0, 1.0, "%1.%2"),
+                ]
+            ),
+            ["1", "1.7", "2", "2.7"]
+        );
+    }
+
+    #[test]
+    fn interleaved_start_overrides_keep_separate_counters() {
+        let numbering = definitions(
+            r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/></w:lvl>"#,
+            concat!(
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#,
+                r#"<w:num w:numId="2"><w:abstractNumId w:val="4"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#
+            ),
+        );
+        let mut state = ListState::new(Some(numbering));
+        assert_eq!(
+            markers(
+                &mut state,
+                &[
+                    paragraph(1.0, 0.0, "%1"),
+                    paragraph(2.0, 0.0, "%1"),
+                    paragraph(1.0, 0.0, "%1"),
+                    paragraph(2.0, 0.0, "%1"),
+                ]
+            ),
+            ["1", "1", "2", "2"]
+        );
+    }
+
+    #[test]
+    fn chinese_counting_writes_word_numerals() {
+        for (value, text) in [
+            (1, "一"),
+            (9, "九"),
+            (10, "十"),
+            (11, "十一"),
+            (20, "二十"),
+            (23, "二十三"),
+            (100, "一百"),
+            (101, "一百\u{3007}一"),
+            (110, "一百一十"),
+            (1001, "一千\u{3007}一"),
+            (2020, "二千\u{3007}二十"),
+        ] {
+            assert_eq!(
+                format_list_counter(value, Some("chineseCountingThousand")).unwrap(),
+                text
+            );
+        }
+        assert_eq!(
+            format_list_counter(12, Some("chineseLegalSimplified")).unwrap(),
+            "壹拾贰"
+        );
+        assert_eq!(
+            format_list_counter(3, Some("ideographTraditional")).unwrap(),
+            "丙"
+        );
+        assert_eq!(
+            format_list_counter(10000, Some("chineseCounting")).unwrap(),
+            "一\u{25cb}\u{25cb}\u{25cb}\u{25cb}"
+        );
+    }
+
+    #[test]
+    fn grouped_chinese_formats_stop_below_a_million() {
+        for format in [
+            "chineseCountingThousand",
+            "taiwaneseCountingThousand",
+            "chineseLegalSimplified",
+        ] {
+            assert!(format_list_counter(999_999, Some(format)).is_ok());
+            assert_eq!(
+                format_list_counter(1_000_000, Some(format))
+                    .unwrap_err()
+                    .format,
+                format
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_chinese_numbers_from_a_million_draw_decimal_digits() {
+        use crate::paragraph_facts::list_info;
+
+        for format in [
+            "chineseCountingThousand",
+            "taiwaneseCountingThousand",
+            "chineseLegalSimplified",
+        ] {
+            let numbering = definitions(
+                &format!(
+                    r#"<w:lvl w:ilvl="0"><w:start w:val="1000000"/><w:numFmt w:val="{format}"/><w:lvlText w:val="%1、"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="3"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>"#
+                ),
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/></w:num>"#,
+            );
+            let formats = Any::from_json(&format!(r#"["{format}","decimal"]"#)).unwrap();
+            let mut first = paragraph(1.0, 0.0, "%1、");
+            first.insert("listLevelNumFmts".to_owned(), formats.clone());
+            let mut second = paragraph(1.0, 1.0, "%1.%2");
+            second.insert("listLevelNumFmts".to_owned(), formats);
+            let mut layout = ListState::new(Some(numbering));
+            let mut export = layout.clone();
+            for (values, expected) in [
+                (&first, "1000000、"),
+                (&second, "1000000.3"),
+                (&first, "1000001、"),
+            ] {
+                let marker = compute_list_marker(values, &mut layout);
+                assert_eq!(marker.as_deref(), Some(expected), "{format}");
+                let info = list_info(values, &mut export, |note| panic!("{note}")).unwrap();
+                assert_eq!(info.marker, marker, "{format}");
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_formats_match_word_labels() {
+        const VALUES: [i64; 48] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 100, 101, 110, 1000, 10000, 1001, 1010, 1100, 2019, 9999,
+            10001, 10010, 12345, 20000, 99999, 100000, 123456,
+        ];
+        const COUNTING: [&str; VALUES.len()] = [
+            "\u{25cb}",
+            "一",
+            "二",
+            "三",
+            "四",
+            "五",
+            "六",
+            "七",
+            "八",
+            "九",
+            "十",
+            "十一",
+            "十二",
+            "十三",
+            "十四",
+            "十五",
+            "十六",
+            "十七",
+            "十八",
+            "十九",
+            "二十",
+            "二十一",
+            "二十二",
+            "二十三",
+            "二十四",
+            "二十五",
+            "二十六",
+            "二十七",
+            "二十八",
+            "二十九",
+            "三十",
+            "一\u{25cb}\u{25cb}",
+            "一\u{25cb}一",
+            "一一\u{25cb}",
+            "一\u{25cb}\u{25cb}\u{25cb}",
+            "一\u{25cb}\u{25cb}\u{25cb}\u{25cb}",
+            "一\u{25cb}\u{25cb}一",
+            "一\u{25cb}一\u{25cb}",
+            "一一\u{25cb}\u{25cb}",
+            "二\u{25cb}一九",
+            "九九九九",
+            "一\u{25cb}\u{25cb}\u{25cb}一",
+            "一\u{25cb}\u{25cb}一\u{25cb}",
+            "一二三四五",
+            "二\u{25cb}\u{25cb}\u{25cb}\u{25cb}",
+            "九九九九九",
+            "一\u{25cb}\u{25cb}\u{25cb}\u{25cb}\u{25cb}",
+            "一二三四五六",
+        ];
+        for (format, expected) in [
+            ("chineseCounting", COUNTING),
+            ("taiwaneseCounting", COUNTING),
+            (
+                "chineseCountingThousand",
+                [
+                    "\u{3007}",
+                    "一",
+                    "二",
+                    "三",
+                    "四",
+                    "五",
+                    "六",
+                    "七",
+                    "八",
+                    "九",
+                    "十",
+                    "十一",
+                    "十二",
+                    "十三",
+                    "十四",
+                    "十五",
+                    "十六",
+                    "十七",
+                    "十八",
+                    "十九",
+                    "二十",
+                    "二十一",
+                    "二十二",
+                    "二十三",
+                    "二十四",
+                    "二十五",
+                    "二十六",
+                    "二十七",
+                    "二十八",
+                    "二十九",
+                    "三十",
+                    "一百",
+                    "一百\u{3007}一",
+                    "一百一十",
+                    "一千",
+                    "一万",
+                    "一千\u{3007}一",
+                    "一千\u{3007}一十",
+                    "一千一百",
+                    "二千\u{3007}一十九",
+                    "九千九百九十九",
+                    "一万\u{3007}一",
+                    "一万\u{3007}一十",
+                    "一万二千三百四十五",
+                    "二万",
+                    "九万九千九百九十九",
+                    "一十万",
+                    "一十二万三千四百五十六",
+                ],
+            ),
+            (
+                "taiwaneseCountingThousand",
+                [
+                    "零",
+                    "一",
+                    "二",
+                    "三",
+                    "四",
+                    "五",
+                    "六",
+                    "七",
+                    "八",
+                    "九",
+                    "十",
+                    "十一",
+                    "十二",
+                    "十三",
+                    "十四",
+                    "十五",
+                    "十六",
+                    "十七",
+                    "十八",
+                    "十九",
+                    "二十",
+                    "二十一",
+                    "二十二",
+                    "二十三",
+                    "二十四",
+                    "二十五",
+                    "二十六",
+                    "二十七",
+                    "二十八",
+                    "二十九",
+                    "三十",
+                    "一百",
+                    "一百零一",
+                    "一百一十",
+                    "一千",
+                    "一萬",
+                    "一千零一",
+                    "一千零一十",
+                    "一千一百",
+                    "二千零一十九",
+                    "九千九百九十九",
+                    "一萬零一",
+                    "一萬零一十",
+                    "一萬二千三百四十五",
+                    "二萬",
+                    "九萬九千九百九十九",
+                    "一十萬",
+                    "一十二萬三千四百五十六",
+                ],
+            ),
+            (
+                "chineseLegalSimplified",
+                [
+                    "零",
+                    "壹",
+                    "贰",
+                    "叁",
+                    "肆",
+                    "伍",
+                    "陆",
+                    "柒",
+                    "捌",
+                    "玖",
+                    "壹拾",
+                    "壹拾壹",
+                    "壹拾贰",
+                    "壹拾叁",
+                    "壹拾肆",
+                    "壹拾伍",
+                    "壹拾陆",
+                    "壹拾柒",
+                    "壹拾捌",
+                    "壹拾玖",
+                    "贰拾",
+                    "贰拾壹",
+                    "贰拾贰",
+                    "贰拾叁",
+                    "贰拾肆",
+                    "贰拾伍",
+                    "贰拾陆",
+                    "贰拾柒",
+                    "贰拾捌",
+                    "贰拾玖",
+                    "叁拾",
+                    "壹佰",
+                    "壹佰零壹",
+                    "壹佰壹拾",
+                    "壹仟",
+                    "壹萬",
+                    "壹仟零壹",
+                    "壹仟零壹拾",
+                    "壹仟壹佰",
+                    "贰仟零壹拾玖",
+                    "玖仟玖佰玖拾玖",
+                    "壹萬零壹",
+                    "壹萬零壹拾",
+                    "壹萬贰仟叁佰肆拾伍",
+                    "贰萬",
+                    "玖萬玖仟玖佰玖拾玖",
+                    "壹拾萬",
+                    "壹拾贰萬叁仟肆佰伍拾陆",
+                ],
+            ),
+            (
+                "ideographTraditional",
+                [
+                    "0", "甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸", "11", "12",
+                    "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25",
+                    "26", "27", "28", "29", "30", "100", "101", "110", "1000", "10000", "1001",
+                    "1010", "1100", "2019", "9999", "10001", "10010", "12345", "20000", "99999",
+                    "100000", "123456",
+                ],
+            ),
+        ] {
+            for (value, label) in VALUES.into_iter().zip(expected) {
+                assert_eq!(
+                    format_list_counter(value, Some(format)).unwrap(),
+                    label,
+                    "{format} at {value}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -787,10 +1425,22 @@ mod tests {
             list_marker(&values, &mut state),
             Some(Err(Unrenderable {
                 value: 2_000_000_000,
-                format: "upperRoman".to_owned()
+                format: "upperRoman".to_owned(),
+                fallback: None,
             }))
         );
         assert_eq!(compute_list_marker(&values, &mut state), None);
+    }
+
+    #[test]
+    fn a_decimal_fallback_does_not_mask_an_unrenderable_roman_counter() {
+        let formats = [
+            "chineseCountingThousand".to_owned(),
+            "upperRoman".to_owned(),
+        ];
+        let error = resolve_list_template("%1.%2", &[1_000_000, 4_000], &formats).unwrap_err();
+        assert_eq!(error.value, 4_000);
+        assert_eq!(error.format, "upperRoman");
     }
 
     #[test]
@@ -801,5 +1451,89 @@ mod tests {
             None
         );
         assert!(state.counters.is_empty());
+    }
+
+    fn command_bullet(num_id: f64, level: f64) -> BTreeMap<String, Any> {
+        BTreeMap::from([
+            (
+                "numPr".to_owned(),
+                Any::from(std::collections::HashMap::from([
+                    ("numId".to_owned(), Any::Number(num_id)),
+                    ("ilvl".to_owned(), Any::Number(level)),
+                ])),
+            ),
+            ("listIsBullet".to_owned(), Any::Bool(true)),
+        ])
+    }
+
+    #[test]
+    fn a_command_bullet_without_definitions_draws_the_default_bullet() {
+        let mut state = ListState::default();
+        assert_eq!(
+            compute_list_marker(&command_bullet(1.0, 0.0), &mut state).as_deref(),
+            Some(DEFAULT_BULLET)
+        );
+    }
+
+    #[test]
+    fn a_command_bullet_at_an_invalid_level_has_an_empty_marker() {
+        let numbering = definitions(
+            r#"<w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/></w:lvl>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/></w:num>"#,
+        );
+        for numbering in [None, Some(numbering)] {
+            let mut state = ListState::new(numbering);
+            for level in [9.0, 1.5] {
+                assert_eq!(
+                    compute_list_marker(&command_bullet(1.0, level), &mut state).as_deref(),
+                    Some("")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_bullet_draws_the_defined_symbol_bullet() {
+        let numbering = definitions(
+            r#"<w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="&#xF06F;"/><w:rPr><w:rFonts w:ascii="Wingdings" w:hAnsi="Wingdings"/></w:rPr></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr></w:lvl>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/></w:num>"#,
+        );
+        let mut state = ListState::new(Some(numbering));
+        let first = compute_list_marker(&command_bullet(1.0, 0.0), &mut state);
+        assert_eq!(first.as_deref(), Some("□"));
+        assert_ne!(first.as_deref(), Some(DEFAULT_BULLET));
+        assert_eq!(
+            compute_list_marker(&command_bullet(1.0, 1.0), &mut state),
+            Some(shown_bullet("o", Some("Courier New")))
+        );
+    }
+
+    #[test]
+    fn a_command_bullet_on_a_numbered_definition_falls_back_to_the_default_bullet() {
+        let numbering = definitions(
+            &decimal_level(1),
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="4"/></w:num>"#,
+        );
+        let mut state = ListState::new(Some(numbering));
+        assert_eq!(
+            compute_list_marker(&command_bullet(1.0, 0.0), &mut state).as_deref(),
+            Some(DEFAULT_BULLET)
+        );
+    }
+
+    #[test]
+    fn an_authored_bullet_marker_is_kept() {
+        let mut state = ListState::default();
+        let mut values = command_bullet(1.0, 0.0);
+        values.insert("listMarker".to_owned(), Any::from("\u{25AA}"));
+        assert_eq!(
+            compute_list_marker(&values, &mut state).as_deref(),
+            Some("\u{25AA}")
+        );
+        values.insert("listMarker".to_owned(), Any::from(""));
+        assert_eq!(
+            compute_list_marker(&values, &mut state).as_deref(),
+            Some("")
+        );
     }
 }

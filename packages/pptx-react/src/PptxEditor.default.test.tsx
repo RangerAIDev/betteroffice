@@ -11,6 +11,7 @@ import { workerEditorSessionOpener } from './worker/useEditableSessionPresentati
 import { peerlessSessionOpener } from './worker/usePeerlessPresentation';
 import { PptxEditor } from './PptxEditor';
 import type { PptxAsyncEditorApi } from './worker/createPeerlessEditorApi';
+import * as peerlessEditorApi from './worker/createPeerlessEditorApi';
 import { resetPptxEngineWarningsForTests } from './engineWarnings';
 
 test('default readiness uses one worker engine and no eager main-thread engine', async () => {
@@ -31,14 +32,56 @@ test('default readiness uses one worker engine and no eager main-thread engine',
   } finally { hybrid.mockRestore(); engines.mockRestore(); warn.mockRestore(); }
 });
 
-test('save resolves the bytes like the deprecated saveAsync alias without calling onSave', async () => {
+test('save hands its bytes to onSave once without downloading, like the deprecated saveAsync alias', async () => {
+  const onSave = mock((_bytes: Uint8Array) => {});
+  const click = spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    const { api } = await open({ onSave });
+    const saved = await api.save();
+    expect(saved).toBeInstanceOf(Uint8Array);
+    expect(saved.byteLength).toBeGreaterThan(0);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0]![0]).toBe(saved);
+    expect(click).not.toHaveBeenCalled();
+    expect(await api.saveAsync()).toEqual(saved);
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(click).not.toHaveBeenCalled();
+  } finally { click.mockRestore(); }
+});
+
+test('a frozen editor api still saves and notifies onSave once', async () => {
   const onSave = mock((_bytes: Uint8Array) => {});
   const { api } = await open({ onSave });
-  const saved = await api.save();
-  expect(saved).toBeInstanceOf(Uint8Array);
-  expect(saved.byteLength).toBeGreaterThan(0);
-  expect(await api.saveAsync()).toEqual(saved);
-  expect(onSave).not.toHaveBeenCalled();
+  Object.freeze(api);
+  await expect(Promise.resolve().then(() => api.save())).resolves.toBeInstanceOf(Uint8Array);
+  expect(onSave).toHaveBeenCalledTimes(1);
+});
+
+test('the editor api save property is the notifying one and its shape matches the raw api', async () => {
+  const created = spyOn(peerlessEditorApi, 'createPeerlessEditorApi');
+  try {
+    const onSave = mock((_bytes: Uint8Array) => {});
+    const { api } = await open({ onSave });
+    const raw = created.mock.results[created.mock.results.length - 1]!.value as PptxAsyncEditorApi;
+    expect(api).not.toBe(raw);
+    for (const key of ['save', 'saveAsync'] as const) {
+      const descriptor = Object.getOwnPropertyDescriptor(api, key)!;
+      expect(descriptor.value).toBe(api[key]);
+      expect(descriptor.value).not.toBe(raw[key]);
+    }
+    expect(await Object.getOwnPropertyDescriptor(api, 'save')!.value()).toBeInstanceOf(Uint8Array);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(await Object.getOwnPropertyDescriptor(api, 'saveAsync')!.value()).toBeInstanceOf(Uint8Array);
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(Object.keys(api)).toEqual(Object.keys(raw));
+    expect(Reflect.ownKeys(api)).toEqual(Reflect.ownKeys(raw));
+    for (const key of Reflect.ownKeys(raw)) expect(key in api).toBe(true);
+    expect('x' in api).toBe('x' in raw);
+    for (const key of ['commands', 'hydrated', 'failure', 'handle'] as const) {
+      expect(typeof Object.getOwnPropertyDescriptor(api, key)!.get).toBe('function');
+    }
+    expect(api.hydrated).toBe(true);
+  } finally { created.mockRestore(); }
 });
 
 for (const operation of ['handle', 'host'] as const) {
@@ -269,22 +312,28 @@ test('a real editor keeps one collaboration session across replica publication a
   } finally { view.unmount(); opener.mockRestore(); }
 });
 
-for (const capability of ['Worker', 'OffscreenCanvas', 'experimentalWorkerOpen'] as const) {
-  test(`${capability === 'experimentalWorkerOpen' ? 'disabled' : 'missing'} ${capability} uses the in-thread async API and warns once`, async () => {
+const missingWorkerWarning = '[PptxEditor] `Worker` is not available in this environment; using the deprecated in-thread engine.';
+for (const [missing, warning] of [
+  [['Worker'], missingWorkerWarning],
+  [['OffscreenCanvas'], '[PptxEditor] `OffscreenCanvas` is not available in this environment; using the deprecated in-thread engine.'],
+  [['Worker', 'OffscreenCanvas'], missingWorkerWarning],
+  [[], '[PptxEditor] `experimentalWorkerOpen={false}` selects the deprecated in-thread engine. Omit it and `legacySyncApi` to use the worker-owned async editor.'],
+] as const) {
+  test(`${missing.join(' and ') || 'experimentalWorkerOpen={false}'} falls back to the in-thread async API and warns once`, async () => {
     const { view, bytes } = await open();
     view.unmount();
     resetPptxEngineWarningsForTests();
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, capability);
-    if (capability !== 'experimentalWorkerOpen') Object.defineProperty(globalThis, capability, { configurable: true, value: undefined });
+    const descriptors = missing.map((capability) => [capability, Object.getOwnPropertyDescriptor(globalThis, capability)] as const);
     const warn = spyOn(console, 'warn').mockImplementation(() => {});
     const opener = spyOn(peerlessSessionOpener, 'open');
     opener.mockClear();
     const hybrid = spyOn(workerEditorSessionOpener, 'open');
     let api: PptxAsyncEditorApi | undefined;
     try {
+      for (const capability of missing) Object.defineProperty(globalThis, capability, { configurable: true, value: undefined });
       const font = await readFile(new URL('../../../crates/ooxml-text/tests/fonts/LiberationSans-Regular.ttf', import.meta.url));
       const props = { fonts: [{ family: 'Liberation Sans', bytes: new Uint8Array(font) }], file: bytes,
-        experimentalWorkerOpen: capability === 'experimentalWorkerOpen' ? false : undefined,
+        experimentalWorkerOpen: missing.length === 0 ? false : undefined,
         onReady: (value: PptxAsyncEditorApi) => { api = value; } };
       const fallback = render(<PptxEditor {...props} />);
       await waitFor(() => expect(api).toBeDefined());
@@ -302,12 +351,12 @@ for (const capability of ['Worker', 'OffscreenCanvas', 'experimentalWorkerOpen']
       api = undefined;
       render(<PptxEditor {...props} />);
       await waitFor(() => expect(api).toBeDefined());
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]?.[0]).toContain(capability);
-      expect(warn.mock.calls[0]?.[0]).toContain('in-thread');
+      expect(warn.mock.calls).toEqual([[warning]]);
     } finally {
-      if (descriptor) Object.defineProperty(globalThis, capability, descriptor);
-      else Reflect.deleteProperty(globalThis, capability);
+      for (const [capability, descriptor] of descriptors) {
+        if (descriptor) Object.defineProperty(globalThis, capability, descriptor);
+        else Reflect.deleteProperty(globalThis, capability);
+      }
       warn.mockRestore(); opener.mockRestore(); hybrid.mockRestore(); resetPptxEngineWarningsForTests();
     }
   });

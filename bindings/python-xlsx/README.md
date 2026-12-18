@@ -299,7 +299,7 @@ editing.
 | `wb.last_calculation()` | the `Calculation` the most recent one produced |
 | `wb.sheet_names` / `wb.sheet_count` | sheet metadata |
 | `wb[key]` / `wb.sheet(key)` | a `Sheet` by name or index |
-| `wb.sheet_index(key)` | resolve a name or index to an index |
+| `wb.sheet(key).index` / `.name` | the index and the name of that sheet |
 | `sheet[addr]` | cell value (see the note below on when it is recalculated) |
 | `sheet[addr] = value` | set from what a user would type |
 | `sheet.formula(addr)` | source formula, or `None` |
@@ -324,6 +324,10 @@ editing.
 | `wb.render_png(target, *, scale=1.0, max_width=None, max_height=None)` | render a range or viewport to PNG |
 | `wb.render_sheet(sheet, *, scale=1.0, range=None, max_width=None, max_height=None)` | render a sheet to PNG, framing its used range by default |
 | `wb.save()` / `wb.save_path(path)` | serialize to XLSX |
+
+`set`, `set_many`, `set_style` and `set_number_format` raise for a locked cell or a format a
+protected sheet forbids, as Excel does. `protected_sheets="allow"` writes through the protection,
+which stays in the file; a collaborative workbook refuses it.
 
 The following calculation calls (`open_recalculated`,
 `open_collaborative`, `recalculate`, `set`, `set_many`, `undo`, `redo`,

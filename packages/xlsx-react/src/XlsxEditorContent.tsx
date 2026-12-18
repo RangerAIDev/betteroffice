@@ -4,8 +4,16 @@ import {
   anchorSelection, clearedCells, copiedRange, mergeAnchorCell, selectionDataRequest, selectionHidden, selectionMerges,
   workbookSelectionMerges,
 } from './selectionData';
+import {
+  marqueeBox,
+  marqueeFills,
+  MARQUEE_COLOR,
+  MARQUEE_WIDTH,
+  ACTIVE_CELL_WIDTH,
+  SELECTION_FILL,
+} from './selectionOutline';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SetStateAction } from 'react';
+import type { RefObject, SetStateAction } from 'react';
 import {
   buildA11yGrid,
   cellAtPoint,
@@ -28,18 +36,21 @@ import {
   toTsv,
 } from '@betteroffice/xlsx';
 import type {
+  CalculationStatus,
   CellAddr,
   CellEdit,
   CellInputEdit,
   CellRange,
   CapturedFormat,
   ChartRegion,
+  ChartResizeEdges,
   DisplayList,
   DrawCmd,
   Direction,
   EditResult,
   MergedRange,
   Proposal,
+  SaveResult,
   Selection,
   SelectionData,
   SelectionLimits,
@@ -49,9 +60,15 @@ import type {
   XlsxEditRefusal,
   XlsxEditRequest,
   XlsxEditResult,
+  XlsxFindResult,
+  XlsxValidationResult,
 } from '@betteroffice/xlsx';
 import type { AwarenessPeer, CollaborationReplica } from '@betteroffice/xlsx/collaboration';
+import { XLSX_MAX_COLUMNS, XLSX_MAX_ROWS } from './sheetLimits';
 import { CellClipboard, clipboardMarker, parseCellClipboardText, readCellClipboard } from './clipboard';
+import { chartResizeRect, chartResizeSpace, type ChartDragPreview, type SelectedChart } from './worker/chartResize';
+import { ChartResizeHandles } from './worker/ChartResizeHandles';
+import { useChartResizeGesture } from './worker/useChartResizeGesture';
 import { useTranslation } from './i18n';
 import { editorExportFaces, useDefaultFonts } from './useDefaultFonts';
 import {
@@ -66,9 +83,14 @@ import {
   type InputDraft,
 } from './commands/inputCoordinator';
 import { inPluginChrome, pluginEventStore } from './commands/pluginEvents';
+import type { XlsxCommandFailureCode } from './commands/types';
+import { xlsxContextMenuSections, type XlsxContextFreezeTarget } from './contextMenu/menus';
+import { useContextMenu } from '../../../shared/react-toolbar/ContextMenu';
+import type { OverflowMenuEntry } from '../../../shared/react-toolbar/MenuList';
 import { useCommandShortcuts } from './commands/useCommandShortcuts';
 import { useSaveRequest } from './commands/useSaveRequest';
 import { useXlsxCommandBinding, type XlsxEditorBridge } from './commands/useXlsxCommands';
+import { isSheetProtectedError } from './commands/workerInputErrors';
 import { XlsxCommandContext } from './commands/XlsxCommandProvider';
 import { EditorToolbar } from './components/EditorToolbar';
 import { FillHandle, fillHandleAnchor } from './components/FillHandle';
@@ -88,6 +110,9 @@ import {
   RemoteSelections,
 } from './presence/Presence';
 import { ProposalsPanel } from './proposals/ProposalsPanel';
+import {
+  ReplaceDialog, type ReplaceDialogApi, type ReplaceDialogTarget, withSheetCatalog,
+} from './components/ReplaceDialog';
 import { cellInViewport, coversWholeTrack, deriveLimits, extendScrollExtent, positionAtPoint, scaledRect } from './viewer/sessionGeometry';
 import { cellEditorColors } from './viewer/cellEditorColors';
 import type {
@@ -109,10 +134,17 @@ import { useXlsxPluginHost } from './plugins/useXlsxPluginHost';
 
 import { initialZoomScale } from './commands/evaluate';
 import { WorkbookFailure } from './components/WorkbookFailure';
+import { LoadingLayer } from './components/LoadingLayer';
 
 import type { XlsxEditorApi, XlsxInThreadEditorProps, XlsxPointPosition } from './XlsxEditor.types';
 import { XlsxSaveRefusedError } from './XlsxSaveRefusedError';
 import { A11yGridTable } from './components/A11yGridCell';
+import {
+  COLUMN_HEADER_HEIGHT, SheetGrid, columnWidthFromPx, rowHeightFromPx,
+} from './components/SheetGrid';
+import type { SheetGridHeaderHandlers } from './components/SheetGrid';
+
+/** The model's own extent, which a whole-track selection spans. */
 
 function readOnlyRefusal(handle: WorkbookHandle): XlsxEditRefusal {
   return {
@@ -137,6 +169,8 @@ const MAX_OVERLAY_MERGED_RANGES = 1024;
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const CHART_NUDGE_PX = 1;
 const CHART_NUDGE_MULTIPLIER = 10;
+const SHEET_MAX_ROW = 1_048_575;
+const SHEET_MAX_COL = 16_383;
 // how long a run of arrow presses may stay local before it lands as one edit.
 const CHART_NUDGE_SETTLE_MS = 250;
 const PAINT_SETTLE_MS = 1000;
@@ -406,6 +440,12 @@ function useSyncedState<T>(initial: T) {
   return [value, set, ref] as const;
 }
 
+export interface XlsxInThreadHostFunctions {
+  afterInput<T>(operation: () => T): Promise<T>;
+  saveWithWarnings(): SaveResult;
+  recalculate(): Promise<CalculationStatus>;
+}
+
 export function XlsxEditorContent({
   file,
   fileName,
@@ -420,11 +460,16 @@ export function XlsxEditorContent({
   onError,
   collaboration,
   onReady,
+  asyncHostRef,
   className,
   readOnly = false,
+  showSheetHeaders = false,
   fillHandle = false,
   allowHostProposals = false,
   defaultFonts,
+  remoteFonts,
+  loadFontFace,
+  fontFamilies,
   toolbar,
   showToolbar = true,
   i18n,
@@ -433,7 +478,10 @@ export function XlsxEditorContent({
   onPluginError,
   shortcuts,
   onShortcutIssue,
-}: Omit<XlsxInThreadEditorProps, 'file'> & { file?: Uint8Array }) {
+}: Omit<XlsxInThreadEditorProps, 'file'> & {
+  file?: Uint8Array;
+  asyncHostRef?: RefObject<XlsxInThreadHostFunctions | undefined>;
+}) {
   const { t, lang } = useTranslation();
   const collaborationEnabled = collaboration !== undefined;
   const collaborationClientId = collaboration?.clientId;
@@ -450,13 +498,15 @@ export function XlsxEditorContent({
   // repaints are rAF-coalesced and a mutation republishes the frame, so hit
   // testing reads this snapshot rather than the live scroll offset or the
   // current model, either would answer for pixels that are not on screen.
-  const paintedRef = useRef<{ frame: DisplayList; zoom: number; sheet: number; handle: WorkbookHandle | null } | null>(null);
+  const paintedRef = useRef<{ frame: DisplayList; zoom: number; sheet: number;
+    viewport: Viewport; version: string | null; handle: WorkbookHandle | null } | null>(null);
   const rafRef = useRef<number | null>(null);
   const [cellClipboard] = useState(() => new CellClipboard());
   const rootRef = useRef<HTMLDivElement>(null);
   usePluginGestures(rootRef);
   const editorInputRef = useRef<HTMLInputElement>(null);
   const formulaInputRef = useRef<HTMLInputElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
   const clickStartRef = useRef<CellAddr | null>(null);
   // an in-flight chart drag: which chart, and where the pointer went down.
@@ -519,8 +569,14 @@ export function XlsxEditorContent({
   allowHostProposalsRef.current = allowHostProposals;
 
   const [sheetInfo, setSheetInfo, sheetInfoRef] = useSyncedState<SheetInfo | null>(null);
+  const [renaming, setRenaming, renamingRef] = useSyncedState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<{ code: XlsxCommandFailureCode } | { message: string } | null>(null);
+  /** Shows a failed edit: a sheet protection refusal as a notice, anything else as a failure. */
+  const reportEditFailure = useCallback((cause: unknown) => {
+    if (isSheetProtectedError(cause)) setRefusal({ code: 'sheet-protected' });
+    else setError(cause instanceof Error ? cause.message : String(cause));
+  }, []);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [frame, setFrame] = useState<DisplayList | null>(null);
   const [selection, setRawSelection, selectionRef] = useSyncedState<Selection | null>(null);
@@ -532,13 +588,17 @@ export function XlsxEditorContent({
   const [dragging, setDragging] = useState(false);
   // the selected chart, and the live pointer offset while it is dragged.
   // `movable` rides along so the arrow keys never depend on a frame lookup.
-  const [selectedChart, setSelectedChart, selectedChartRef] = useSyncedState<{
-    id: string;
-    movable: boolean;
-  } | null>(
-    null
-  );
-  const [chartDragOffset, setChartDragOffset] = useState<{ x: number; y: number } | null>(null);
+  const [selectedChart, setSelectedChart, selectedChartRef] = useSyncedState<SelectedChart | null>(null);
+  const [chartPreview, setChartPreview] = useState<ChartDragPreview | null>(null);
+  // the resize commit lives behind a ref so the gesture hook can be installed
+  // before the read-only cleanup effect that cancels it.
+  const resizeChartRef = useRef<(edges: ChartResizeEdges) => void>(() => {});
+  const { start: startChartResize, cancel: cancelChartResize, nudge: nudgeChartResize,
+    active: chartResizeActive } = useChartResizeGesture({
+    zoom: () => zoomRef.current,
+    preview: setChartPreview,
+    commit: (_handle, edges) => resizeChartRef.current(edges),
+  });
   // logical-px preview of an arrow burst that has not landed yet.
   const [nudgeOffset, setNudgeOffset] = useState<{ x: number; y: number } | null>(null);
   const [visibleMergedRanges, setVisibleMergedRanges] = useState<readonly MergedRange[]>([]);
@@ -557,6 +617,8 @@ export function XlsxEditorContent({
   const [proposals, setProposals, proposalsRef] = useSyncedState<Proposal[]>([]);
   const [proposalsPanelOpen, setProposalsPanelOpen, proposalsPanelOpenRef] =
     useSyncedState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [replaceTarget, setReplaceTarget] = useState<ReplaceDialogTarget | null>(null);
   const [collaborationReplica, setCollaborationReplica] =
     useState<CollaborationReplica | null>(null);
   const [awarenessPeers, setAwarenessPeers] = useState<readonly AwarenessPeer[]>([]);
@@ -615,6 +677,7 @@ export function XlsxEditorContent({
     if (!settlePendingEditsRef.current()) return;
     setSelection(null);
     setSelectedChart(null);
+    setChartPreview(null);
     dropDrafts();
     setCapturedFormat(null);
     paintSourceRef.current = null;
@@ -634,9 +697,11 @@ export function XlsxEditorContent({
   const showSheet = useCallback(
     (handle: WorkbookHandle, sheet: number, next: Selection | null) => {
       handle.setActiveSheet(sheet);
+      setRenaming(null);
       setSheetInfo(handle.sheetInfo());
       setSelection(next ? structuredClone(next) : null);
       setSelectedChart(null);
+      setChartPreview(null);
       dropDrafts();
       setCapturedFormat(null);
       paintSourceRef.current = null;
@@ -645,7 +710,7 @@ export function XlsxEditorContent({
       setRefusal(null);
       commandController.refresh();
     },
-    [dropDrafts, showRejected, commandController]
+    [dropDrafts, showRejected, commandController, setRenaming]
   );
 
   const selectCells = useCallback(
@@ -732,16 +797,18 @@ export function XlsxEditorContent({
 
   useEffect(() => {
     if (!readOnly) return;
+    setRenaming(null);
     dropDrafts();
     setCapturedFormat(null);
     paintSourceRef.current = null;
     chartDragRef.current = null;
-    setChartDragOffset(null);
+    cancelChartResize();
+    setChartPreview(null);
     nudgeRef.current = null;
     setNudgeOffset(null);
     if (nudgeTimerRef.current != null) clearTimeout(nudgeTimerRef.current);
     nudgeTimerRef.current = null;
-  }, [readOnly]);
+  }, [readOnly, cancelChartResize, setRenaming]);
 
   // whether the embedded core was built with png export (raster cargo feature).
   // stable for the module's lifetime, so the export control can pre-disable.
@@ -851,7 +918,7 @@ export function XlsxEditorContent({
   const [openedHandle, setOpenedHandle] = useState<WorkbookHandle | null>(null);
   const paintWithDefaultFonts = useDefaultFonts(openedHandle, null, defaultFonts,
     () => setRevision((revision) => revision + 1),
-    () => { if (canvasRef.current) canvasRef.current.dataset.defaultFonts = 'settled'; });
+    () => { if (canvasRef.current) canvasRef.current.dataset.defaultFonts = 'settled'; }, remoteFonts, loadFontFace);
   const pluginSelection = useMemo<XlsxPluginSelection>(() => {
     const sheetId = sheetInfo?.sheetIds[activeSheet];
     if (sheetId === undefined) return null;
@@ -901,7 +968,7 @@ export function XlsxEditorContent({
 
   /** Shows a plugin refusal, or passes the inputs a gate let through. */
   const gateOutcome = useCallback((gated: CellInputEdit[] | XlsxHostRefusalError) => {
-    if (!Array.isArray(gated)) setRefusal(gated.message);
+    if (!Array.isArray(gated)) setRefusal({ message: gated.message });
     return gated;
   }, []);
   const presentGrid = pluginHost.presentGrid;
@@ -913,8 +980,11 @@ export function XlsxEditorContent({
     generationRef.current += 1;
     beginPluginLoad();
     setOpenedHandle(null);
+    setRenaming(null);
     dropDrafts();
     setSelectedChart(null);
+    cancelChartResize();
+    setChartPreview(null);
     // a burst belongs to the document it was typed on: its timer would fire
     // against whatever workbook `handleRef` holds by then.
     nudgeRef.current = null;
@@ -984,16 +1054,20 @@ export function XlsxEditorContent({
           }
           handleRef.current = handle;
           lastDocumentVersionRef.current = handle.version();
-          const offUpdates = handle.onUpdate((_update, _origin, { fromPeer }) => {
-            if (disposed || !handle) return;
+          const opened = handle;
+          const refreshAfterMutation = () => {
             cellClipboard.changed();
             mutationRef.current += 1;
+            setSheetInfo(opened.sheetInfo());
+            setRevision((current) => current + 1);
+            setStaleFor({});
+            refreshProposals();
+            setError(null);
+          };
+          const offUpdates = handle.onUpdate((_update, _origin, { fromPeer }) => {
+            if (disposed || !handle) return;
             try {
-              setSheetInfo(handle.sheetInfo());
-              setRevision((current) => current + 1);
-              setStaleFor({});
-              refreshProposals();
-              setError(null);
+              refreshAfterMutation();
               if (notifyDocumentChange(handle) && fromPeer) onChangeRef.current?.();
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -1021,7 +1095,15 @@ export function XlsxEditorContent({
           setCollaborationReplica(handle);
           setError(null);
           refreshProposals();
-          const opened = handle;
+          const save = <T,>(serialize: () => T): T => {
+            if (handleRef.current !== opened) throw new XlsxCommandAdmissionError('document-replaced');
+            if (hasRejectedRef.current()) throw new XlsxSaveRefusedError('input-failed');
+            if (coordinator.pending || compositionRef.current || chartDragRef.current || draggingRef.current) {
+              throw new XlsxSaveRefusedError('input-pending');
+            }
+            if (!settlePendingEditsRef.current()) throw new XlsxSaveRefusedError('input-failed');
+            return serialize();
+          };
           const api: XlsxEditorApi = {
             clearSelection,
             commands: commandController.store,
@@ -1051,15 +1133,7 @@ export function XlsxEditorContent({
               if (handleRef.current !== opened) throw new XlsxCommandAdmissionError('document-replaced');
             },
             getPositionAtPoint: (x, y) => handleRef.current === opened ? hostPointRef.current(x, y) : null,
-            save: () => {
-              if (handleRef.current !== opened) throw new XlsxCommandAdmissionError('document-replaced');
-              if (hasRejectedRef.current()) throw new XlsxSaveRefusedError('input-failed');
-              if (coordinator.pending || compositionRef.current || chartDragRef.current || draggingRef.current) {
-                throw new XlsxSaveRefusedError('input-pending');
-              }
-              if (!settlePendingEditsRef.current()) throw new XlsxSaveRefusedError('input-failed');
-              return opened.save();
-            },
+            save: () => save(() => opened.save()),
             selectCells,
             version: () => afterInput(opened, () => opened.version()),
             readCells: (request) => afterInput(opened, () => opened.readCells(request)),
@@ -1084,6 +1158,31 @@ export function XlsxEditorContent({
             fire: () => {
               if (disposed || handleRef.current !== opened) return;
               try {
+                if (asyncHostRef) asyncHostRef.current = {
+                  afterInput: (operation) => afterInput(opened, operation),
+                  saveWithWarnings: () => save(() => opened.saveWithWarnings()),
+                  recalculate: async () => {
+                    const assertWritable = () => {
+                      if (readOnlyRef.current) {
+                        const refusal = readOnlyRefusal(opened);
+                        throw Object.assign(new Error(refusal.failure.message), refusal, { code: refusal.failure.code });
+                      }
+                    };
+                    if (handleRef.current === opened) assertWritable();
+                    return afterInput(opened, () => {
+                      assertWritable();
+                      const before = opened.version();
+                      const result = opened.recalculate();
+                      if (opened.version() !== before) {
+                        refreshAfterMutation();
+                        notifyDocumentChange(opened);
+                        onChangeRef.current?.();
+                        commandController.refresh();
+                      }
+                      return result;
+                    });
+                  },
+                };
                 const cleanup = onReadyRef.current?.(api);
                 if (typeof cleanup === 'function') cleanupReady = cleanup;
               } catch (e) {
@@ -1131,6 +1230,7 @@ export function XlsxEditorContent({
     notifyDocumentChange,
     refreshProposals,
     selectCells,
+    setRenaming,
   ]);
 
   useEffect(() => {
@@ -1233,18 +1333,18 @@ export function XlsxEditorContent({
       } catch {}
     }
     try {
-      canvas.dataset.defaultFonts = paintWithDefaultFonts(dl, () => paintDisplayList(ctx, dl, dpr * zoom))
+      canvas.dataset.defaultFonts = paintWithDefaultFonts(dl, (list) => paintDisplayList(ctx, list, dpr * zoom))
         ? 'settled' : 'pending';
     } catch (paintError) {
       failPaint(paintError);
       return;
     }
     frameRef.current = dl;
-    paintedRef.current = { frame: dl, zoom, sheet: activeSheet, handle };
     let version: string | null = null;
     try {
       version = handle ? handle.version() : null;
     } catch {}
+    paintedRef.current = { frame: dl, zoom, sheet: activeSheet, viewport, handle, version };
     const painted: PaintMark = {
       generation: generationRef.current,
       mutation: mutationRef.current,
@@ -1266,6 +1366,7 @@ export function XlsxEditorContent({
     paintWaitersRef.current = waiters.filter((waiter) => !covers(painted, waiter.mark));
     for (const waiter of waiters) if (covers(painted, waiter.mark)) waiter.resolve(true);
     releaseReady(pendingReadyRef, handle);
+    return dl;
   }, [activeSheet, paintWithDefaultFonts, presentGrid, t, zoom]);
 
   // paint loop: repaint on scroll/resize (rAF-coalesced) and whenever the open
@@ -1273,14 +1374,17 @@ export function XlsxEditorContent({
   useEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) return;
+    const paint = () => {
+      if (doPaint()?.conditionalPending) schedulePaint();
+    };
     const schedulePaint = () => {
       if (rafRef.current != null) return;
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
-        doPaint();
+        paint();
       });
     };
-    doPaint();
+    paint();
     scroll.addEventListener('scroll', schedulePaint, { passive: true });
     const observer = new ResizeObserver(schedulePaint);
     observer.observe(scroll);
@@ -1370,16 +1474,35 @@ export function XlsxEditorContent({
     if (editing) editorInputRef.current?.focus({ preventScroll: true });
   }, [editing]);
 
+  const resetSheetView = useCallback(() => {
+    pendingSheetViewRef.current = true;
+    setSelection(selectionAt({ row: 0, col: 0 }));
+    setSelectedChart(null);
+    cancelChartResize();
+    setChartPreview(null);
+    dropDrafts();
+    setCapturedFormat(null);
+    paintSourceRef.current = null;
+    setRenaming(null);
+  }, [setSelection, setSelectedChart, cancelChartResize, dropDrafts, setCapturedFormat, setRenaming]);
+
   // fold a mutation result back into state and queue a repaint. re-reads the
   // pending proposals because structural ops and undo/redo can drop them.
   const applyResult = useCallback(
-    (result: EditResult) => {
+    (result: EditResult, resetView = false) => {
       if (result.applied) {
         cellClipboard.changed();
         setRefusal(null);
       }
       mutationRef.current += 1;
+      const tab = renamingRef.current;
+      if (tab !== null && (tab !== result.sheetInfo.activeSheet ||
+        sheetInfoRef.current?.sheetNames[tab] !== result.sheetInfo.sheetNames[tab])) setRenaming(null);
       setSheetInfo(result.sheetInfo);
+      if (resetView) {
+        resetSheetView();
+        showRejected(result.sheetInfo.activeSheet);
+      }
       setRevision((r) => r + 1);
       refreshProposals();
       if (result.applied) {
@@ -1387,8 +1510,83 @@ export function XlsxEditorContent({
         onChangeRef.current?.();
       }
     },
+    [refreshProposals, cellClipboard, notifyDocumentChange, resetSheetView, showRejected, setRenaming]
+  );
+
+  const applyReplaceResult = useCallback(
+    (result: XlsxEditResult) => {
+      const handle = handleRef.current;
+      if (!handle || !result.ok) return;
+      if (result.applied) {
+        cellClipboard.changed();
+        setRefusal(null);
+      }
+      mutationRef.current += 1;
+      setSheetInfo(handle.sheetInfo());
+      setRevision((r) => r + 1);
+      refreshProposals();
+      if (result.applied) {
+        notifyDocumentChange(handle);
+        onChangeRef.current?.();
+      }
+    },
     [refreshProposals, cellClipboard, notifyDocumentChange]
   );
+
+  const openReplaceDialog = useCallback(() => {
+    const handle = handleRef.current;
+    const sheetId = sheetInfo?.sheetIds[activeSheet];
+    const selected = selectionRef.current;
+    if (!handle || !sheetId || !selected) {
+      setReplaceTarget(null);
+      setReplaceOpen(true);
+      return;
+    }
+    const range = normalizeRange(selected);
+    const from = handle.cell(activeSheet, range.top, range.left).a1;
+    const to = handle.cell(activeSheet, range.bottom, range.right).a1;
+    setReplaceTarget({
+      sheetId,
+      range: {
+        kind: 'rowCol',
+        start: { row: range.top, col: range.left },
+        end: { row: range.bottom, col: range.right },
+      },
+      label: from === to ? from : `${from}:${to}`,
+      activeCell: { row: selected.anchor.row, col: selected.anchor.col },
+      sheets: withSheetCatalog(sheetInfo.sheetIds.map((id, index) => ({
+        sheetId: id,
+        name: sheetInfo.sheetNames[index] ?? id,
+      })), handle.readCells({ ranges: [] })),
+    });
+    setReplaceOpen(true);
+  }, [sheetInfo, activeSheet]);
+
+  const replaceApi = useMemo<ReplaceDialogApi>(() => ({
+    version: () => handleRef.current?.version() ?? '',
+    find: (request): XlsxFindResult => {
+      const handle = handleRef.current;
+      if (!handle) throw new Error('The editor is not ready.');
+      return handle.findText(request);
+    },
+    reveal: (cell) => {
+      const handle = handleRef.current;
+      if (!handle) return;
+      const sheet = handle.sheetInfo().sheetIds.indexOf(cell.sheetId);
+      if (sheet < 0) return;
+      selectCells(sheet, selectionAt({ row: cell.row, col: cell.col }));
+    },
+    validate: (request): XlsxValidationResult => {
+      const handle = handleRef.current;
+      if (!handle) throw new Error('The editor is not ready.');
+      return handle.validateEdits(request);
+    },
+    apply: (request): XlsxEditResult => {
+      const handle = handleRef.current;
+      if (!handle) throw new Error('The editor is not ready.');
+      return handle.applyEdits(request);
+    },
+  }), [selectCells]);
 
   // before a command runs, an arrow burst lands and a composition ends.
   inputHooksRef.current = {
@@ -1432,8 +1630,8 @@ export function XlsxEditorContent({
         }
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        return false;
+        reportEditFailure(e);
+        return isSheetProtectedError(e) ? new XlsxCommandAdmissionError('sheet-protected') : false;
       }
     },
     close(draft) {
@@ -1462,7 +1660,8 @@ export function XlsxEditorContent({
     if (!handleRef.current) return false;
     flushNudgeRef.current();
     chartDragRef.current = null;
-    setChartDragOffset(null);
+    cancelChartResize();
+    setChartPreview(null);
     setDragging(false);
     return coordinator.settle();
   };
@@ -1521,7 +1720,9 @@ export function XlsxEditorContent({
           applyResult(handle.fillRange(sheet, from === sourceEnd ? from : `${from}:${sourceEnd}`, `${from}:${end}`));
           return true;
         } catch (error) {
-          setRefusal(error instanceof Error ? error.message : String(error));
+          setRefusal(isSheetProtectedError(error)
+            ? { code: 'sheet-protected' }
+            : { message: error instanceof Error ? error.message : String(error) });
           return true;
         }
       });
@@ -1562,9 +1763,10 @@ export function XlsxEditorContent({
     // drop any armed drag with it.
     flushNudgeRef.current();
     chartDragRef.current = null;
-    setChartDragOffset(null);
+    cancelChartResize();
+    setChartPreview(null);
     setSelectedChart(null);
-  }, [frame, selectedChart]);
+  }, [frame, selectedChart, cancelChartResize]);
 
   // slide a chart through the engine's edit path, so the new anchor is
   // undoable and reaches the drawing part on save.
@@ -1579,13 +1781,37 @@ export function XlsxEditorContent({
           applyResult(handle.moveChart(sheet, id, dx, dy));
           return true;
         } catch (e) {
-          setError(e instanceof Error ? e.message : String(e));
+          reportEditFailure(e);
           return false;
         }
       });
     },
-    [activeSheet, applyResult, readOnly, coordinator]
+    [activeSheet, applyResult, readOnly, coordinator, reportEditFailure]
   );
+
+  // resize the selected chart's anchor as one undoable edit. every pointer
+  // gesture lands exactly one call here, so one drag is one undo step.
+  const resizeChartBy = useCallback(
+    (edges: ChartResizeEdges) => {
+      const handle = handleRef.current;
+      const chart = selectedChartRef.current;
+      if (!handle || !chart || readOnly ||
+        (edges.left === 0 && edges.top === 0 && edges.right === 0 && edges.bottom === 0)) return;
+      const sheet = activeSheet;
+      void coordinator.input(() => {
+        if (handleRef.current !== handle || readOnlyRef.current) return;
+        try {
+          applyResult(handle.resizeChart(sheet, chart.id, edges));
+          return true;
+        } catch (e) {
+          reportEditFailure(e);
+          return false;
+        }
+      });
+    },
+    [activeSheet, applyResult, readOnly, coordinator, reportEditFailure]
+  );
+  resizeChartRef.current = resizeChartBy;
 
   // land a run of arrow nudges as one edit. key repeat fires as fast as the os
   // pleases and every move is a whole-workbook semantic sync, so presses only
@@ -1636,7 +1862,7 @@ export function XlsxEditorContent({
       // any release ends the gesture; only a primary one lands it, so a
       // non-primary release cannot leave the drag armed for a later mouseup.
       chartDragRef.current = null;
-      setChartDragOffset(null);
+      setChartPreview(null);
       if (!drag || event.button !== 0) return;
       moveChartBy(
         drag.id,
@@ -1646,7 +1872,7 @@ export function XlsxEditorContent({
     };
     const cancel = () => {
       chartDragRef.current = null;
-      setChartDragOffset(null);
+      setChartPreview(null);
       flushNudgeRef.current();
     };
     window.addEventListener('mouseup', commit);
@@ -1724,6 +1950,12 @@ export function XlsxEditorContent({
     showRejected(activeSheetRef.current);
   }, [focusContainer, coordinator, showRejected]);
 
+  const rowsForSelection = useCallback((handle: WorkbookHandle, sheet: number, range: CellRange) => {
+    const painted = paintedRef.current;
+    if (painted?.sheet !== sheet || painted.handle !== handle) return undefined;
+    return selectionHidden(painted.frame.grid).workbookRows(handle, sheet, range, painted.version);
+  }, []);
+
   const captureTarget = useCallback(() => {
     const handle = handleRef.current;
     const selection = selectionRef.current;
@@ -1734,14 +1966,17 @@ export function XlsxEditorContent({
   /** The writes clearing `target` once plugins allowed them, or null when refused. */
   const gatedClear = useCallback(
     ({ handle, sheet, range }: CellTarget, source: 'clear-key' | 'cut'): CellInputEdit[] | null => {
-      const edits = clearedCells(range, () => handle.selectionData(sheet, 0, 0, 'usedRange').usedRange);
+      const runs = source === 'clear-key' ? rowsForSelection(handle, sheet, range) : undefined;
+      if (runs?.length === 0) return null;
+      const edits = clearedCells(range, () => handle.selectionData(sheet, 0, 0, 'usedRange').usedRange, runs);
       if (!edits) { setError(t('editor.clearExceedsLimit')); return null; }
+      if (runs && !edits.length) return null;
       const cleared = gateOutcome(gateClear(editGate, handle, sheet, edits, t('commands.reasons.hostRefused'),
         t('commands.reasons.hostStarting'),
         source === 'cut' ? { tooMany: t('commands.reasons.tooManyToCheck', { limit: GATE_CELL_LIMIT }) } : undefined));
       return Array.isArray(cleared) ? cleared : null;
     },
-    [t, gateOutcome, editGate]
+    [t, gateOutcome, editGate, rowsForSelection]
   );
 
   // an input write clearing `target`, while its workbook is still open and writable.
@@ -1755,11 +1990,11 @@ export function XlsxEditorContent({
         applyResult(handle.editCells(sheet, cleared));
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        reportEditFailure(e);
         return false;
       }
     },
-    [applyResult, gatedClear]
+    [applyResult, gatedClear, reportEditFailure]
   );
 
   const clearCells = useCallback(() => {
@@ -1838,7 +2073,7 @@ export function XlsxEditorContent({
         applyResult(target.handle.editCells(target.sheet, cleared));
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        reportEditFailure(e);
         return false;
       }
     };
@@ -1874,7 +2109,7 @@ export function XlsxEditorContent({
       if (write) resolve(new Blob([decided.text], { type: 'text/plain' }));
       return clear(write ?? writeText(decided.text), decided.cleared);
     });
-  }, [captureTarget, cellClipboard, copyTarget, gatedClear, applyResult, readOnly, coordinator]);
+  }, [captureTarget, cellClipboard, copyTarget, gatedClear, applyResult, readOnly, coordinator, reportEditFailure]);
 
   const pasteSelection = useCallback((plain = false) => {
     const handle = handleRef.current;
@@ -1920,11 +2155,11 @@ export function XlsxEditorContent({
         }
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        reportEditFailure(e);
         return false;
       }
     });
-  }, [selectionRef, activeSheetRef, applyResult, readOnly, coordinator, setSelection, cellClipboard, gateOutcome, editGate, t]);
+  }, [selectionRef, activeSheetRef, applyResult, readOnly, coordinator, setSelection, cellClipboard, gateOutcome, editGate, t, reportEditFailure]);
 
   useEffect(() => {
     const handle = handleRef.current;
@@ -1945,7 +2180,7 @@ export function XlsxEditorContent({
         focusContainer();
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        reportEditFailure(e);
         return false;
       }
     });
@@ -1959,6 +2194,7 @@ export function XlsxEditorContent({
     focusContainer,
     readOnly,
     coordinator,
+    reportEditFailure,
   ]);
 
   const deliverSave = useCallback(
@@ -1988,7 +2224,7 @@ export function XlsxEditorContent({
         height: scroll.clientHeight / zoom,
       },
     };
-    const fonts = await editorExportFaces(handle.renderPngFonts(target), null, defaultFonts);
+    const fonts = await editorExportFaces(handle.renderPngFonts(target), null, defaultFonts, target);
     const png = await handle.renderPng(target, { fonts });
     downloadBytes(png, pngName(fileName), 'image/png');
   }, [activeSheetRef, defaultFonts, fileName, zoom]);
@@ -2027,7 +2263,8 @@ export function XlsxEditorContent({
           // escape cancels the whole gesture, pointer or keyboard: an armed
           // drag must not land a move the user just abandoned.
           chartDragRef.current = null;
-          setChartDragOffset(null);
+          cancelChartResize();
+          setChartPreview(null);
           nudgeRef.current = null;
           setNudgeOffset(null);
           if (nudgeTimerRef.current != null) {
@@ -2130,6 +2367,197 @@ export function XlsxEditorContent({
     return false;
   }, [commitEditor, commitFormula, coordinator]);
 
+  /**
+   * A press on a header label selects that whole track; shift extends from the
+   * anchor's track. It writes the selection directly instead of going through
+   * `setSelection`: that helper snaps anchors into merged cells, which would
+   * move the anchor off the pressed header and widen a later shift-extend, and
+   * the track's first cell is already on screen, so nothing should scroll.
+   */
+  const selectHeaderTrack = useCallback(
+    (axis: 'col' | 'row', index: number, mode: 'replace' | 'extend') => {
+      if (!handleRef.current) return;
+      const current = mode === 'extend' ? selectionRef.current : null;
+      if (mode === 'extend' && !current) return;
+      const anchor = current?.anchor ?? (axis === 'col' ? { row: 0, col: index } : { row: index, col: 0 });
+      const track = axis === 'col'
+        ? { top: 0, left: Math.min(anchor.col, index), bottom: XLSX_MAX_ROWS - 1,
+            right: Math.max(anchor.col, index) }
+        : { top: Math.min(anchor.row, index), left: 0,
+            bottom: Math.max(anchor.row, index), right: XLSX_MAX_COLUMNS - 1 };
+      const next: Selection = {
+        anchor,
+        focus: axis === 'col' ? { row: 0, col: index } : { row: index, col: 0 },
+        range: track,
+      };
+      if (!settlePendingEditsRef.current()) return;
+      setRawSelection(next);
+      setSelectedChart(null);
+      setCapturedFormat(null);
+    },
+    [setRawSelection, setSelectedChart, setCapturedFormat]
+  );
+
+  /**
+   * The corner above the row numbers selects the whole sheet: an explicit
+   * range, so the selection is the sheet's own extent rather than the painted
+   * window's, and a raw write so no merge snap moves the anchor.
+   */
+  const selectAll = useCallback(() => {
+    if (readOnlyRef.current) return;
+    if (!settlePendingEditsRef.current()) return;
+    setRawSelection({
+      anchor: { row: 0, col: 0 },
+      focus: { row: 0, col: 0 },
+      range: { top: 0, left: 0, bottom: XLSX_MAX_ROWS - 1, right: XLSX_MAX_COLUMNS - 1 },
+    });
+    setSelectedChart(null);
+    setCapturedFormat(null);
+  }, [setRawSelection, setSelectedChart, setCapturedFormat]);
+
+  /**
+   * Structural insert/delete for a header track. The batch joins the input
+   * FIFO so it lands after every clipboard read and edit accepted before it;
+   * with nothing queued it applies in the same turn as a cell edit.
+   */
+  const applyHeaderOps = useCallback(
+    (ops: unknown[]): void => {
+      const handle = handleRef.current;
+      if (!handle || readOnlyRef.current || editing) return;
+      void coordinator.input(() => {
+        if (handleRef.current !== handle || readOnlyRef.current) return;
+        try {
+          const result = handle.applyOps(ops);
+          if (result.applied) applyResult(result);
+        } catch (error) {
+          setError(error instanceof Error ? error.message : String(error));
+        }
+      });
+    },
+    [applyResult, editing, coordinator]
+  );
+
+  /** A committed boundary drag: resize the whole selected run, or one track. */
+  const resizeHeaderTrack = useCallback(
+    (axis: 'col' | 'row', index: number, size: number, run?: { at: number; count: number }) => {
+      if (run && ((axis === 'row' && run.count >= XLSX_MAX_ROWS) || (axis === 'col' && run.count >= XLSX_MAX_COLUMNS))) return;
+      const sheet = activeSheetRef.current;
+      // the drag is measured in pixels; the engine stores characters and points.
+      if (run) {
+        // one batch keeps a whole-run drag a single undo step.
+        applyHeaderOps(Array.from({ length: run.count }, (_, offset) => axis === 'col'
+          ? { type: 'setColWidth', sheet, col: run.at + offset, width: columnWidthFromPx(size) }
+          : { type: 'setRowHeight', sheet, row: run.at + offset, height: rowHeightFromPx(size) }));
+        return;
+      }
+      applyHeaderOps(axis === 'col'
+        ? [{ type: 'setColWidth', sheet, col: index, width: columnWidthFromPx(size) }]
+        : [{ type: 'setRowHeight', sheet, row: index, height: rowHeightFromPx(size) }]);
+    },
+    [applyHeaderOps]
+  );
+
+  const dropChart = useCallback(() => {
+    chartDragRef.current = null;
+    cancelChartResize();
+    setChartPreview(null);
+    setSelectedChart(null);
+  }, [cancelChartResize, setSelectedChart]);
+
+  const headerHandlers = useMemo<SheetGridHeaderHandlers>(() => ({
+    onHeaderPress: dropChart,
+    onHeaderMouseDown: (axis, index, event) => {
+      if (fromPlugin(event)) return;
+      if (readOnlyRef.current) return;
+      if (!settlePendingEditsRef.current()) return;
+      selectHeaderTrack(axis, index, event.shiftKey ? 'extend' : 'replace');
+      // the key listener sits on the scroller, and the bands are its siblings,
+      // so a press here leaves focus wherever it was and the next arrow goes
+      // nowhere. `preventScroll` keeps the pressed track where it is.
+      focusContainer();
+    },
+    // a drag from an unselected header extends from the anchor the press set;
+    // the press already settled any draft, so nothing settles again here.
+    onHeaderDragSelect: (axis, index) => {
+      if (readOnlyRef.current) return;
+      selectHeaderTrack(axis, index, 'extend');
+    },
+    onHeaderResize: resizeHeaderTrack,
+    onSelectAll: selectAll,
+  }), [dropChart, selectHeaderTrack, resizeHeaderTrack, selectAll, focusContainer]);
+
+  const headerMenu = useContextMenu({
+    // the bands are siblings of the scroller, so their contextmenu never
+    // reaches a listener bound to scrollRef; the editor root sees both.
+    surface: rootRef,
+    subscribe: commandController.store.subscribe,
+    resolve: (request) => {
+      if (readOnlyRef.current || inPluginChrome(request.target)) return null;
+      const band = request.target instanceof Element
+        ? request.target.closest<HTMLElement>('[data-testid="xlsx-column-headers"], [data-testid="xlsx-row-headers"]')
+        : null;
+      if (!band) return null;
+      const axis = band.dataset.testid === 'xlsx-column-headers' ? 'col' : 'row';
+      const track = request.target instanceof Element
+        ? request.target.closest<HTMLElement>('[data-col], [data-row]') : null;
+      const index = Number(axis === 'col' ? track?.dataset.col : track?.dataset.row);
+      if (!track || !Number.isInteger(index)) return null;
+      // select the pressed track so the visible selection matches the menu's target.
+      selectHeaderTrack(axis, index, 'replace');
+      const sheet = activeSheetRef.current;
+      const disabled = !handleRef.current || readOnlyRef.current || editing !== null;
+      const structural = (op: Record<string, unknown>) => () => { applyHeaderOps([op]); };
+      const entries: OverflowMenuEntry[] = axis === 'col' ? [
+        { kind: 'item', id: 'insertColumnsLeft', label: t('commands.insertColumnsLeft'), disabled,
+          onSelect: structural({ type: 'insertCols', sheet, at: index, count: 1 }) },
+        { kind: 'item', id: 'insertColumnsRight', label: t('commands.insertColumnsRight'), disabled,
+          onSelect: structural({ type: 'insertCols', sheet, at: index + 1, count: 1 }) },
+        { kind: 'item', id: 'deleteColumns', label: t('commands.deleteColumns'), disabled,
+          onSelect: structural({ type: 'deleteCols', sheet, at: index, count: 1 }) },
+      ] : [
+        { kind: 'item', id: 'insertRowsAbove', label: t('commands.insertRowsAbove'), disabled,
+          onSelect: structural({ type: 'insertRows', sheet, at: index, count: 1 }) },
+        { kind: 'item', id: 'insertRowsBelow', label: t('commands.insertRowsBelow'), disabled,
+          onSelect: structural({ type: 'insertRows', sheet, at: index + 1, count: 1 }) },
+        { kind: 'item', id: 'deleteRows', label: t('commands.deleteRows'), disabled,
+          onSelect: structural({ type: 'deleteRows', sheet, at: index, count: 1 }) },
+      ];
+      // freezing reads the frame the bands painted, so the split matches what
+      // the user sees rather than a request the editor has not drawn yet.
+      const painted = paintedRef.current;
+      if (painted?.sheet === sheet) {
+        const grid = painted.frame.grid;
+        const freeze: XlsxContextFreezeTarget = {
+          rows: grid?.frozenRows ?? 0,
+          cols: grid?.frozenCols ?? 0,
+          index,
+          apply: (frozenRows: number, frozenCols: number) => {
+            // the menu can outlive a navigation; only the painted sheet is safe.
+            if (paintedRef.current?.sheet !== activeSheetRef.current) return;
+            applyHeaderOps([{ type: 'setFreezePane', sheet,
+              pane: frozenRows === 0 && frozenCols === 0 ? null
+                : { rows: frozenRows, cols: frozenCols, top_left: { row: frozenRows, col: frozenCols } } }]);
+          },
+        };
+        // menus.ts owns the view section: freezing to the pressed header and
+        // clearing the split.
+        const view = xlsxContextMenuSections(
+          axis === 'col' ? 'columnHeader' : 'rowHeader',
+          commandController.store,
+          t,
+          freeze
+        ).find((section) => section.id === 'view');
+        if (view) entries.push(...view.entries.map((entry) =>
+          entry.kind === 'item' ? { ...entry, disabled } : entry));
+      }
+      return {
+        label: t(axis === 'col' ? 'editor.columnHeaderMenuLabel' : 'editor.rowHeaderMenuLabel'),
+        testId: axis === 'col' ? 'xlsx-column-header-menu' : 'xlsx-row-header-menu',
+        entries: () => entries,
+      };
+    },
+  });
+
   const onMouseDown = useCallback(
     (e: React.MouseEvent) => {
       if (fromPlugin(e)) return;
@@ -2154,14 +2582,15 @@ export function XlsxEditorContent({
       }
       const chart = pointToChart(e.clientX, e.clientY);
       if (chart) {
-        setSelectedChart({ id: chart.id, movable: !readOnly && chart.movable });
+        setSelectedChart({ id: chart.id, movable: !readOnly && chart.movable,
+          resizable: !readOnly && chart.resizable, placeholder: chart.placeholder ?? false });
         // only a primary press starts a drag: a right-press opens a context
         // menu whose release this window never sees, and an armed drag would
         // then land on whatever the next unrelated click released over.
         if (!readOnly && chart.movable && e.button === 0) {
           chartDragRef.current = { id: chart.id, clientX: e.clientX, clientY: e.clientY };
         }
-        setChartDragOffset(null);
+        setChartPreview(null);
         // no click start: a press on a chart is not a cell click, so it must
         // not follow a hyperlink in whatever cell sits behind it.
         clickStartRef.current = null;
@@ -2171,7 +2600,7 @@ export function XlsxEditorContent({
       }
 
       setSelectedChart(null);
-      setChartDragOffset(null);
+      setChartPreview(null);
       // an async reopen leaves the previous frame painted, so a chart here can
       // outlive `selection` for a moment. that is fine: the chart branch has
       // already returned above, and selecting a chart the user can still see is
@@ -2202,18 +2631,21 @@ export function XlsxEditorContent({
         }
         return;
       }
+      // a captured resize handle owns hover feedback until it is released.
+      if (chartResizeActive()) return;
       if (chartDrag) {
         // the button came back up somewhere this window never heard about, so
         // the gesture is over; do not keep accumulating it.
         if (e.buttons === 0) {
           chartDragRef.current = null;
-          setChartDragOffset(null);
+          setChartPreview(null);
           return;
         }
         e.currentTarget.style.cursor = 'move';
         // a tooltip from whatever cell was hovered before must not ride along.
         e.currentTarget.title = '';
-        setChartDragOffset({
+        setChartPreview({
+          kind: 'move',
           x: e.clientX - chartDrag.clientX,
           y: e.clientY - chartDrag.clientY,
         });
@@ -2269,6 +2701,7 @@ export function XlsxEditorContent({
       if (targetSheet < 0) return true;
       try {
         handle.setActiveSheet(targetSheet);
+        setRenaming(null);
         const position = handle.cellPosition(targetSheet, destination.row, destination.col);
         setSheetInfo(handle.sheetInfo());
         requestAnimationFrame(() => {
@@ -2287,7 +2720,7 @@ export function XlsxEditorContent({
       }
       return true;
     },
-    [activeSheet, sheetInfo, zoom]
+    [activeSheet, sheetInfo, zoom, setRenaming]
   );
   const followLinkFromMirror = useCallback(
     (row: number, col: number) => {
@@ -2336,7 +2769,7 @@ export function XlsxEditorContent({
 
   const grid = frame?.grid;
   const renderedSelection = selection
-    ? expandRangeToMergedCells(normalizeRange(selection), visibleMergedRanges)
+    ? expandRangeToMergedCells(normalizeRange(selection), visibleMergedRanges, showSheetHeaders)
     : null;
   const renderedFocus = selection
     ? expandRangeToMergedCells(
@@ -2361,14 +2794,44 @@ export function XlsxEditorContent({
     selectionBottomRight ? scaledRect(selectionBottomRight, zoom) : null
   );
   const scaledFocusRect = focusRect ? scaledRect(focusRect, zoom) : null;
+  const selectionMarquee = scaledSelectionRect ? marqueeBox(scaledSelectionRect) : null;
+  const focusMarquee = scaledFocusRect ? marqueeBox(scaledFocusRect, ACTIVE_CELL_WIDTH) : null;
+  const selectionFills = showSheetHeaders && scaledSelectionRect
+    ? marqueeFills(scaledSelectionRect, scaledFocusRect)
+    : [];
   const scaledEditRect = editRect ? scaledRect(editRect, zoom) : null;
   const editColors = editRect ? cellEditorColors(frameRef.current, editRect) : null;
 
-  // the selected chart's outline, placed from the engine-published region and
-  // offset by the live drag so the box tracks the pointer before it commits.
-  const chartOutlineRect = selectedChartRegion
-    ? scaledRect(selectedChartRegion.rect, zoom)
-    : null;
+  // the selected chart's outline, placed from the engine-published region. A
+  // resize preview is clamped in sheet space, then projected back; a move
+  // preview is a plain CSS-pixel offset so the box tracks the pointer.
+  // the engine clamps to the last cell's far edge, not to the used range, so
+  // read that edge once per chart and frame rather than on every preview move.
+  const chartSheetExtent = useMemo(() => {
+    const handle = handleRef.current;
+    if (!selectedChartRegion || !handle) return undefined;
+    try {
+      const last = handle.cellRect(activeSheet, SHEET_MAX_ROW, SHEET_MAX_COL);
+      return { width: last.x + last.w, height: last.y + last.h };
+    } catch {
+      return undefined;
+    }
+  }, [selectedChartRegion, activeSheet, frame]);
+  const paintedFrame = paintedRef.current;
+  const chartSpace = selectedChartRegion && paintedFrame && paintedFrame.frame === frame && sheetInfo
+    ? chartResizeSpace(selectedChartRegion, {
+        x: paintedFrame.viewport.x, y: paintedFrame.viewport.y,
+        frozenRows: sheetInfo.frozenRows, frozenCols: sheetInfo.frozenCols,
+        sheetWidth: chartSheetExtent?.width, sheetHeight: chartSheetExtent?.height,
+      })
+    : undefined;
+  const chartPreviewRect = selectedChartRegion && chartPreview?.kind === 'resize'
+    ? chartResizeRect(selectedChartRegion.rect, chartPreview.handle, chartPreview.dx, chartPreview.dy, chartSpace)
+    : selectedChartRegion?.rect ?? null;
+  const chartOutlineRect = chartPreviewRect ? scaledRect(chartPreviewRect, zoom) : null;
+  const chartMovePreview = chartPreview?.kind === 'move' ? chartPreview : null;
+  const showChartHandles = Boolean(chartOutlineRect && selectedChart?.movable && selectedChart.resizable &&
+    !selectedChart.placeholder && !readOnly && !chartMovePreview && !nudgeOffset);
 
   const spacerWidth = sheetInfo ? sheetInfo.contentWidth * zoom : undefined;
   const spacerHeight = sheetInfo ? sheetInfo.contentHeight * zoom : undefined;
@@ -2385,17 +2848,31 @@ export function XlsxEditorContent({
     }
     try {
       handle.setActiveSheet(index);
-      pendingSheetViewRef.current = true;
-      setSelection(selectionAt({ row: 0, col: 0 }));
-      setSelectedChart(null);
-      dropDrafts();
-      setCapturedFormat(null);
-      paintSourceRef.current = null;
+      resetSheetView();
       setSheetInfo(handle.sheetInfo());
       showRejected(index);
       commandController.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const finishRename = (input: HTMLInputElement, commit: boolean, returnFocus = false) => {
+    const sheet = renamingRef.current;
+    if (sheet === null || sheet !== activeSheetRef.current || readOnlyRef.current) return;
+    setRenaming(null);
+    const generation = generationRef.current;
+    if (returnFocus) requestAnimationFrame(() => {
+      const { activeElement, body } = input.ownerDocument;
+      if (generationRef.current === generation && activeSheetRef.current === sheet &&
+        (activeElement === input || activeElement === body)) {
+        tabsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+      }
+    });
+    if (commit) {
+      void commandController.store.execute('renameSheet', { name: input.value }).then((result) => {
+        if (!result.ok && generationRef.current === generation) setRefusal({ message: result.failure.message });
+      });
     }
   };
 
@@ -2454,10 +2931,14 @@ export function XlsxEditorContent({
     coordinator,
     i18n: () => i18n,
     translate: t,
+    fontFamilies,
     apply: applyResult,
+    beginSheetRename: () => setRenaming(activeSheetRef.current),
     fail: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
+    refuse: (code, message) => setRefusal(message === undefined ? { code } : { message }),
     setZoom,
     setProposalsPanelOpen,
+    setReplaceOpen: (open) => { if (open) openReplaceDialog(); else setReplaceOpen(false); },
     setCapturedFormat: (format, source) => {
       setCapturedFormat(format);
       paintSourceRef.current = source;
@@ -2478,7 +2959,7 @@ export function XlsxEditorContent({
     afterPaint,
     focusGrid: focusContainer,
   };
-  useXlsxCommandBinding(commandController, bridge);
+  useXlsxCommandBinding(commandController, bridge, rowsForSelection);
   useCommandShortcuts(commandController, rootRef, { shortcuts, onShortcutIssue });
 
   const startComposition = (source: InputDraft['source']) => {
@@ -2615,7 +3096,6 @@ export function XlsxEditorContent({
         ...style,
       }}
     >
-      {file && !handleRef.current && !error && loadingIndicator}
       {toolbarContent != null && (
         <div
           data-testid="xlsx-toolbar"
@@ -2627,6 +3107,14 @@ export function XlsxEditorContent({
       <div ref={dockAreaRef} data-testid="xlsx-workspace" style={workspaceStyles.workspace}>
         {renderDock('left')}
         <div style={workspaceStyles.center}>
+          <ReplaceDialog
+            open={replaceOpen}
+            target={replaceTarget}
+            api={replaceApi}
+            readOnly={readOnly}
+            onClose={() => setReplaceOpen(false)}
+            onApplied={applyReplaceResult}
+          />
           {proposalsAvailable && proposalsPanelOpen && (
             <ProposalsPanel
               proposals={proposals}
@@ -2645,9 +3133,14 @@ export function XlsxEditorContent({
               index={pluginHost.rowGutter}
               painted={pluginHost.painted}
               zoom={zoom}
+              top={showSheetHeaders ? COLUMN_HEADER_HEIGHT : 0}
             />
           )}
 
+          <SheetGrid frame={frame} zoom={zoom} leadingInset={pluginHost.rowGutter ? ROW_GUTTER_WIDTH * zoom : 0}
+            showSheetHeaders={showSheetHeaders}
+            headerHandlers={headerHandlers} selection={selection} sheet={activeSheet}
+            selectAllLabel={t('commands.selectAll')}>
           <div
             ref={scrollRef}
             data-testid="xlsx-scroll"
@@ -2664,7 +3157,7 @@ export function XlsxEditorContent({
               overflow: 'auto',
               minHeight: 0,
               outline: 'none',
-              ...(pluginHost.rowGutter ? { marginLeft: ROW_GUTTER_WIDTH * zoom } : {}),
+              ...(pluginHost.rowGutter && !showSheetHeaders ? { marginLeft: ROW_GUTTER_WIDTH * zoom } : {}),
             }}
           >
             <div
@@ -2706,20 +3199,49 @@ export function XlsxEditorContent({
                   pointerEvents: 'none',
                 }}
               >
-                {scaledSelectionRect && !selectedChart && (
-                  <div
-                    data-testid="xlsx-selection"
-                    style={{
-                      position: 'absolute',
-                      left: scaledSelectionRect.x,
-                      top: scaledSelectionRect.y,
-                      width: scaledSelectionRect.w,
-                      height: scaledSelectionRect.h,
-                      boxSizing: 'border-box',
-                      border: `1px solid ${BRAND}`,
-                      background: 'rgba(33, 115, 70, 0.12)',
-                    }}
-                  />
+                {/* with headers, the marquee's edges snap to the same pixel grid
+                    as the header bands: the range ring is one pixel inside each
+                    boundary, the active-cell ring two pixels across it, and the
+                    wash stops at the active cell. */}
+                {scaledSelectionRect && selectionMarquee && !selectedChart && (
+                  <>
+                    {selectionFills.map((fill, index) => (
+                      <div
+                        key={index}
+                        data-testid="xlsx-selection-fill"
+                        style={{
+                          position: 'absolute',
+                          left: fill.x,
+                          top: fill.y,
+                          width: fill.w,
+                          height: fill.h,
+                          background: SELECTION_FILL,
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    ))}
+                    <div
+                      data-testid="xlsx-selection"
+                      style={showSheetHeaders ? {
+                        position: 'absolute',
+                        left: selectionMarquee.left,
+                        top: selectionMarquee.top,
+                        width: selectionMarquee.width,
+                        height: selectionMarquee.height,
+                        boxShadow: `inset 0 0 0 ${MARQUEE_WIDTH}px ${MARQUEE_COLOR}`,
+                        pointerEvents: 'none',
+                      } : {
+                        position: 'absolute',
+                        left: scaledSelectionRect.x,
+                        top: scaledSelectionRect.y,
+                        width: scaledSelectionRect.w,
+                        height: scaledSelectionRect.h,
+                        boxSizing: 'border-box',
+                        border: `1px solid ${BRAND}`,
+                        background: 'rgba(33, 115, 70, 0.12)',
+                      }}
+                    />
+                  </>
                 )}
                 {fillHandle && !readOnly && !editing && !coordinator.draft && !selectedChart &&
                   fillHandleRect && renderedSelection && !coversWholeTrack(renderedSelection, limits()) && (
@@ -2741,24 +3263,41 @@ export function XlsxEditorContent({
                       position: 'absolute',
                       left:
                         chartOutlineRect.x +
-                        (chartDragOffset?.x ?? 0) +
+                        (chartMovePreview?.x ?? 0) +
                         (nudgeOffset?.x ?? 0) * zoom,
                       top:
                         chartOutlineRect.y +
-                        (chartDragOffset?.y ?? 0) +
+                        (chartMovePreview?.y ?? 0) +
                         (nudgeOffset?.y ?? 0) * zoom,
                       width: chartOutlineRect.w,
                       height: chartOutlineRect.h,
                       boxSizing: 'border-box',
                       border: `2px solid ${BRAND}`,
                       boxShadow: '0 1px 6px rgba(0, 0, 0, 0.25)',
-                      background: chartDragOffset ? 'rgba(33, 115, 70, 0.08)' : 'transparent',
+                      background: chartMovePreview ? 'rgba(33, 115, 70, 0.08)' : 'transparent',
                     }}
                   />
                 )}
-                {scaledFocusRect && !selectedChart && !editing && (
+                {chartOutlineRect && showChartHandles && (
+                  <ChartResizeHandles rect={chartOutlineRect}
+                    onStart={(handle, event) => {
+                      flushNudgeRef.current();
+                      startChartResize(handle, event);
+                    }}
+                    onNudge={nudgeChartResize} />
+                )}
+                {scaledFocusRect && focusMarquee && !selectedChart && !editing && (
                   <div
-                    style={{
+                    data-testid={showSheetHeaders ? 'xlsx-active-cell' : undefined}
+                    style={showSheetHeaders ? {
+                      position: 'absolute',
+                      left: focusMarquee.left,
+                      top: focusMarquee.top,
+                      width: focusMarquee.width,
+                      height: focusMarquee.height,
+                      boxShadow: `inset 0 0 0 ${ACTIVE_CELL_WIDTH}px ${MARQUEE_COLOR}`,
+                      pointerEvents: 'none',
+                    } : {
                       position: 'absolute',
                       left: scaledFocusRect.x,
                       top: scaledFocusRect.y,
@@ -2832,9 +3371,13 @@ export function XlsxEditorContent({
               </div>
             </div>
           </div>
+          </SheetGrid>
           {renderDock('bottom')}
         </div>
         {renderDock('right')}
+        {file && !handleRef.current && !error ? (
+          <LoadingLayer>{loadingIndicator}</LoadingLayer>
+        ) : null}
       </div>
 
       {a11yGrid && (
@@ -2866,10 +3409,15 @@ export function XlsxEditorContent({
       )}
 
       {error && <WorkbookFailure kind="open" details={error} />}
-      {refusal && <div data-testid="xlsx-input-refusal" role="alert">{refusal}</div>}
+      {refusal && (
+        <div data-testid="xlsx-input-refusal" role="alert">
+          {'code' in refusal ? commandReason(refusal.code, { translate: t }).message : refusal.message}
+        </div>
+      )}
 
       {sheetInfo && sheetInfo.sheetNames.length > 0 && (
         <div
+          ref={tabsRef}
           data-testid="xlsx-sheet-tabs"
           role="tablist"
           aria-label={t('editor.sheetTabsLabel')}
@@ -2884,12 +3432,28 @@ export function XlsxEditorContent({
         >
           {sheetInfo.sheetNames.map((name, i) => {
             const active = i === sheetInfo.activeSheet;
-            return (
+            return !readOnly && renaming === i && active ? (
+              <input key={i} data-testid="xlsx-sheet-rename" aria-label={t('editor.renameSheetLabel')}
+                defaultValue={name} maxLength={31} autoFocus onFocus={(event) => event.currentTarget.select()}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    finishRename(event.currentTarget, event.key === 'Enter', true);
+                  }
+                }}
+                onBlur={(event) => finishRename(event.currentTarget, true)}
+                style={{ border: `1px solid ${BRAND}`, padding: '3px 8px', font: 'inherit', width: Math.max(80, name.length * 9) }}
+              />
+            ) : (
               <button
                 key={i}
                 role="tab"
                 aria-selected={active}
                 onClick={() => switchSheet(i)}
+                onDoubleClick={() => {
+                  if (commandController.store.getState('renameSheet').enabled) void commandController.store.execute('renameSheet', null);
+                }}
                 style={{
                   border: 'none',
                   padding: '4px 12px',
@@ -2905,6 +3469,7 @@ export function XlsxEditorContent({
           })}
         </div>
       )}
+      {headerMenu.element}
     </div>
   );
 

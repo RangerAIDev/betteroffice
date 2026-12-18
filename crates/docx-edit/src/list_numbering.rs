@@ -13,7 +13,7 @@ use crate::bridge::map_number;
 /// The kind of a list a batch creates.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ListKind {
+pub enum BatchListKind {
     Bullet,
     Number,
 }
@@ -28,7 +28,7 @@ pub(crate) const BATCH_LISTS: &str = "batchLists";
 const CLIENT_SPREAD: u64 = 1_000;
 
 /// The pilcrow properties of a list item at `level` of numbering instance `num_id`.
-pub(crate) fn list_properties(kind: ListKind, level: u8, num_id: u32) -> Vec<(String, Any)> {
+pub(crate) fn list_properties(kind: BatchListKind, level: u8, num_id: u32) -> Vec<(String, Any)> {
     let num_pr = Any::Map(std::sync::Arc::new(std::collections::HashMap::from([
         ("numId".to_owned(), Any::Number(f64::from(num_id))),
         ("ilvl".to_owned(), Any::Number(f64::from(level))),
@@ -38,7 +38,7 @@ pub(crate) fn list_properties(kind: ListKind, level: u8, num_id: u32) -> Vec<(St
         ("numPr".to_owned(), num_pr),
         (
             "listIsBullet".to_owned(),
-            Any::Bool(kind == ListKind::Bullet),
+            Any::Bool(kind == BatchListKind::Bullet),
         ),
         ("listNumFmt".to_owned(), Any::from(format)),
         ("listMarker".to_owned(), Any::from(marker)),
@@ -57,10 +57,10 @@ pub(crate) fn list_properties(kind: ListKind, level: u8, num_id: u32) -> Vec<(St
 const HANGING: u32 = 360;
 
 /// The `numFmt` and `lvlText` of `level` in a list of `kind`.
-fn level_format(kind: ListKind, level: u32) -> (&'static str, String) {
+fn level_format(kind: BatchListKind, level: u32) -> (&'static str, String) {
     match kind {
-        ListKind::Bullet => ("bullet", BULLETS[level as usize % 3].to_owned()),
-        ListKind::Number => ("decimal", format!("%{}.", level + 1)),
+        BatchListKind::Bullet => ("bullet", BULLETS[level as usize % 3].to_owned()),
+        BatchListKind::Number => ("decimal", format!("%{}.", level + 1)),
     }
 }
 
@@ -79,15 +79,15 @@ pub struct NumberingPatch {
     pub relationships: Option<String>,
 }
 
-fn batch_lists<T: ReadTxn>(txn: &T) -> BTreeMap<u32, ListKind> {
+fn batch_lists<T: ReadTxn>(txn: &T) -> BTreeMap<u32, BatchListKind> {
     let Some(map) = txn.get_map(BATCH_LISTS) else {
         return BTreeMap::new();
     };
     map.iter(txn)
         .filter_map(|(key, value)| {
             let kind = match value {
-                Out::Any(Any::String(kind)) if &*kind == "bullet" => ListKind::Bullet,
-                Out::Any(Any::String(kind)) if &*kind == "number" => ListKind::Number,
+                Out::Any(Any::String(kind)) if &*kind == "bullet" => BatchListKind::Bullet,
+                Out::Any(Any::String(kind)) if &*kind == "number" => BatchListKind::Number,
                 _ => return None,
             };
             Some((key.parse().ok()?, kind))
@@ -116,7 +116,7 @@ fn referenced_num_ids<T: ReadTxn>(txn: &T) -> BTreeSet<u32> {
 }
 
 /// The batch-created instances a paragraph references that `defined` lacks.
-fn missing_lists<T: ReadTxn>(txn: &T, defined: &BTreeSet<u32>) -> Vec<(u32, ListKind)> {
+fn missing_lists<T: ReadTxn>(txn: &T, defined: &BTreeSet<u32>) -> Vec<(u32, BatchListKind)> {
     let referenced = referenced_num_ids(txn);
     batch_lists(txn)
         .into_iter()
@@ -150,7 +150,7 @@ impl EditingDoc {
     pub(crate) fn allocate_lists(
         &self,
         txn: &mut TransactionMut<'_>,
-        kinds: &[ListKind],
+        kinds: &[BatchListKind],
         floor: u32,
     ) -> u32 {
         let floor = referenced_num_ids(txn)
@@ -164,8 +164,8 @@ impl EditingDoc {
             .expect("batch lists root is declared");
         for (offset, kind) in kinds.iter().enumerate() {
             let kind = match kind {
-                ListKind::Bullet => "bullet",
-                ListKind::Number => "number",
+                BatchListKind::Bullet => "bullet",
+                BatchListKind::Number => "number",
             };
             map.insert(txn, (first + offset as u32).to_string(), kind);
         }
@@ -286,7 +286,7 @@ pub fn numbering_part_path(document: &str, relationships: Option<&str>) -> Strin
 fn new_numbering_part(
     document: &str,
     part: &str,
-    missing: &[(u32, ListKind)],
+    missing: &[(u32, BatchListKind)],
     first_abstract: u32,
     content_types: &str,
     relationships: Option<&str>,
@@ -305,7 +305,11 @@ fn new_numbering_part(
 }
 
 /// One abstract definition and one instance per missing numbering instance.
-fn definitions(missing: &[(u32, ListKind)], first_abstract: u32, prefix: &str) -> (String, String) {
+fn definitions(
+    missing: &[(u32, BatchListKind)],
+    first_abstract: u32,
+    prefix: &str,
+) -> (String, String) {
     let p = prefix;
     let mut abstracts = String::new();
     let mut instances = String::new();

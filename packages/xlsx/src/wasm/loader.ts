@@ -1,4 +1,4 @@
-import type { ChartInfo, ChartMutation } from '../charts';
+import type { ChartInfo, ChartMutation, ChartResizeEdges } from '../charts';
 /**
  * Wasm loader for the xlsx-wasm core.
  *
@@ -24,6 +24,7 @@ import type { InitInput } from './generated/xlsx_wasm.js';
 import { copyDecodedFace, fontBytes, type FontDecoder } from '../../../../shared/office-session/fontDecoder';
 import { isEngineTrap } from '../../../../shared/office-session/trap';
 import { warnSaveWarnings, type SaveResult, type SaveWarning } from '../../../../shared/office-session/saveWarnings';
+import { cellScriptFontRequests } from '../../../../shared/office-session/xlsxScriptFonts';
 
 export const decodeFontFace: FontDecoder = async (bytes, { codec, dict, maxOutput }) => {
   await initWasm();
@@ -31,9 +32,10 @@ export const decodeFontFace: FontDecoder = async (bytes, { codec, dict, maxOutpu
     dict === undefined ? undefined : fontBytes(dict), maxOutput));
 };
 import { wasmAssetUrl } from './asset';
+import { packagedWasmError, packagedWasmInput } from '../../../../shared/office-session/readWasmAsset';
 import { pngFontReaders, workbookPngFonts } from './pngDisplayList';
 import { renderPng as renderEnginePng, type XlsxPngEngine } from './enginePng';
-import { pngDisplayList, resolvePngTarget, type ResolvedPngTarget } from './pngResolve';
+import { pngDisplayList, resolvePngTarget } from './pngResolve';
 import type { XlsxPngFont, XlsxPngOptions, XlsxPngTarget } from './pngTarget';
 import { canvasPngAvailable, sheetFonts } from '../render/png';
 export type { XlsxFontFace, XlsxPngFont, XlsxPngOptions, XlsxPngTarget, XlsxRangeAddress, XlsxSheetRef } from './pngTarget';
@@ -198,6 +200,7 @@ export type TextWrapping = 'overflow' | 'wrap' | 'clip';
 export type StyleProperty =
   | 'bold'
   | 'italic'
+  | 'underline'
   | 'strikethrough'
   | 'fontFamily'
   | 'fontSize'
@@ -217,6 +220,7 @@ export interface BorderPatch {
 export interface RangeStylePatch {
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
   strikethrough?: boolean;
   fontFamily?: string;
   fontSize?: number;
@@ -383,6 +387,12 @@ export interface OpenWorkbookOptions {
   /** Peer-unique positive safe integer. Generated securely when omitted. */
   clientId?: number;
   calculation?: WorkbookCalculationContext;
+  /**
+   * `'stale'` shows the results the file cached, recalculating every formula only when one has
+   * no cached result or `calcPr` asks for a full calculation on load. Edits still recalculate
+   * what they reach. Defaults to `'all'`. Unavailable for collaborative workbooks.
+   */
+  recalculate?: 'all' | 'stale';
 }
 
 /**
@@ -395,6 +405,16 @@ export interface CellEdit {
   input: string;
   isFormula: boolean;
   isArrayFormula?: boolean;
+}
+
+/**
+ * Options for a direct cell or format write. `protectedSheets: 'allow'` writes locked cells,
+ * formats and chart moves and resizes on protected sheets, as edit batches' opt-in does; the protection
+ * itself is kept. The default `'refuse'` throws like Excel. `'allow'` throws on a collaborative
+ * workbook, and any other value throws as an invalid request.
+ */
+export interface XlsxWriteOptions {
+  protectedSheets?: 'refuse' | 'allow';
 }
 
 export interface XlsxTextSearchOptions {
@@ -584,23 +604,36 @@ export interface WorkbookHandle extends CollaborationReplica {
    */
   chartAtPoint(viewport: Viewport, x: number, y: number): ChartRegion | null;
   /**
+   * the encoded bytes (PNG, JPEG, GIF, ...) of the image an `image` draw
+   * command names by `assetId`. throws for a part no picture draws.
+   */
+  mediaBytes(assetId: string): Uint8Array;
+  /**
    * slide the chart frame `chart` names — a {@link ChartRegion} id — by a
    * content-pixel delta, clamped to the grid, as one undo step. the new anchor
    * is written back on save. throws for a chart pinned to the sheet by an
    * absolute anchor.
    */
-  moveChart(sheet: number, chart: string, dx: number, dy: number): EditResult;
+  moveChart(sheet: number, chart: string, dx: number, dy: number, options?: XlsxWriteOptions): EditResult;
+  /**
+   * move the edges of the chart frame `chart` names — a {@link ChartRegion} id
+   * — by content-pixel deltas, clamped to the grid and a 1x1px minimum, as one
+   * undo step. the new two-cell anchor is written back on save. throws for a
+   * chart pinned by an absolute anchor or held by a one-cell extent, neither of
+   * which a save can rewrite.
+   */
+  resizeChart(sheet: number, chart: string, edges: ChartResizeEdges, options?: XlsxWriteOptions): EditResult;
   setActiveSheet(index: number): void;
   /**
    * apply one user input to a cell (parses number/bool/formula/text) and
    * recalc its transitive dependents. one undo step; moved dependents come back
    * in `EditResult.changed`.
    */
-  editCell(sheet: number, row: number, col: number, input: string): EditResult;
+  editCell(sheet: number, row: number, col: number, input: string, options?: XlsxWriteOptions): EditResult;
   /** `editCell` with the facade's stage timings attached. */
   editCellProfiled(sheet: number, row: number, col: number, input: string): ProfiledEditResult;
   /** apply a batch of inputs (paste path) as one undo step; dependents recalc. */
-  editCells(sheet: number, edits: CellInputEdit[]): EditResult;
+  editCells(sheet: number, edits: CellInputEdit[], options?: XlsxWriteOptions): EditResult;
   /**
    * Fill copies `source` over the complete rectangle `destination` as one undo
    * step. `destination` includes the source and must start at its top-left
@@ -616,6 +649,17 @@ export interface WorkbookHandle extends CollaborationReplica {
   charts(sheet: number): ChartInfo[];
   editCharts(edits: ChartMutation[]): EditResult;
   conditionalFormats(sheet: number): ConditionalFormatInfo[];
+  /**
+   * Every column and row of the inclusive A1 spans in index order, in the units `<col width>` and
+   * `<row ht>` take; a hidden track reports the size unhiding restores. An unknown sheet, an
+   * unparsable span or more than 100,000 tracks reads `ok: false` with none.
+   * @internal
+   */
+  sheetLayout?(sheet: number, request: { columns?: string; rows?: string }): {
+    ok: boolean;
+    columns: { index: number; width: number; hidden: boolean }[];
+    rows: { index: number; height: number; hidden: boolean }[];
+  };
   /** raw op-list escape hatch for structural ops (insert/delete rows, merges…). */
   applyOps(ops: unknown[]): EditResult;
   /** `applyOps` with the facade's stage timings attached. */
@@ -632,11 +676,11 @@ export interface WorkbookHandle extends CollaborationReplica {
   selectionData(sheet: number, row: number, col: number, direction?: Direction | 'usedRange' | 'rowEnd' | 'merge'): SelectionData;
   /** row-major editable views for a range, e.g. "A1:C3" (clipboard copy). */
   rangeCells(sheet: number, range: string): CellEdit[][];
-  patchRangeStyle(sheet: number, range: string, patch: RangeStylePatch): EditResult;
-  setNumberFormat(sheet: number, range: string, format: NumberFormatMutation): EditResult;
+  patchRangeStyle(sheet: number, range: string, patch: RangeStylePatch, options?: XlsxWriteOptions): EditResult;
+  setNumberFormat(sheet: number, range: string, format: NumberFormatMutation, options?: XlsxWriteOptions): EditResult;
   selectionFormatting(sheet: number, range: string): SelectionFormatting;
   captureFormat(sheet: number, range: string): CapturedFormat;
-  applyFormat(sheet: number, range: string, format: CapturedFormat): EditResult;
+  applyFormat(sheet: number, range: string, format: CapturedFormat, options?: XlsxWriteOptions): EditResult;
   mergedRanges(sheet: number, range: string): MergedRange[];
   visibleMergedRanges(sheet: number, viewport: Viewport): MergedRange[];
   historyState(): HistoryState;
@@ -695,7 +739,7 @@ export interface WorkbookHandle extends CollaborationReplica {
   listDefinedNames(request?: XlsxDefinedNamesRequest): XlsxDefinedNamesResult;
   /** Cells with the version they were read at; empty `ranges` reads the sheet catalog. */
   readCells(request: XlsxReadRequest): XlsxReadResult;
-  /** Exact, case-sensitive search over display text, one match per cell. */
+  /** Literal search over display text, one match per cell; ignores case unless `matchCase`. */
   findText(request: XlsxFindRequest): XlsxFindResult;
   /** Resolves, stages and rehearses a batch like `applyEdits`, changing nothing. */
   validateEdits(request: XlsxEditRequest): XlsxValidationResult;
@@ -771,9 +815,11 @@ export function initWasm(
   if (initialized) return Promise.resolve();
   if (initialization) return initialization;
   const png = options.png !== false;
+  let asset: URL | undefined;
+  const resolved = input ?? packagedWasmInput(asset = wasmAssetUrl(engineKind === 'native' || png));
   const source = engineKind === 'native' || (input === undefined && png)
-    ? input ?? wasmAssetUrl()
-    : compileWasmInput(input ?? wasmAssetUrl(png));
+    ? resolved
+    : compileWasmInput(resolved);
   initialization = initWasmModule({ module_or_path: source }).then(
     (output) => {
       engineMemory = output.memory;
@@ -781,7 +827,7 @@ export function initWasm(
     },
     (error: unknown) => {
       initialization = undefined;
-      throw toError(error);
+      throw asset && engineKind !== 'native' ? packagedWasmError(asset, error) : toError(error);
     }
   );
   return initialization;
@@ -947,12 +993,22 @@ function openWorkbookInternal(
       throw new TypeError('calculation context is unavailable for collaborative workbooks');
     }
   }
+  if (options.recalculate !== undefined && options.recalculate !== 'all' && options.recalculate !== 'stale') {
+    throw new TypeError("recalculate must be 'all' or 'stale'");
+  }
+  if (options.recalculate === 'stale' && options.collaborative === true) {
+    throw new TypeError("recalculate 'stale' is unavailable for collaborative workbooks");
+  }
   requireInitialized();
   const collaborativeClientId = resolveCollaborativeClientId(options);
   let doc: XlsxDocument;
   try {
     if (hydration !== undefined) {
       doc = (XlsxDocument as PeerDocumentConstructor).openWithPeerHydrationJson(bytes, hydration);
+    } else if (options.recalculate === 'stale') {
+      doc = XlsxDocument.openRecalculatingStale(
+        bytes, options.calculation === undefined ? undefined : JSON.stringify(options.calculation)
+      );
     } else if (options.calculation !== undefined) {
       doc = (XlsxDocument as CalculationDocumentConstructor).openWithCalculationJson(
         bytes, JSON.stringify(options.calculation)
@@ -1083,8 +1139,10 @@ function wrapWorkbookDocument(
     return wasmCall(() => JSON.parse(operation()) as T, drainUpdates);
   }
 
-  function pngEngine(): XlsxPngEngine {
+  function pngEngine(reportedFontCdnErrors?: Set<Error>): XlsxPngEngine {
     return {
+      reportedFontCdnErrors,
+      mediaBytes: (assetId) => handle.mediaBytes(assetId),
       doc: doc as unknown as XlsxPngEngine['doc'],
       onSheet: (sheet, read) => {
         const active = parseJson<SheetInfo>(() => doc.sheetInfoJson()).activeSheet;
@@ -1206,14 +1264,26 @@ function wrapWorkbookDocument(
     chartAtPoint(viewport: Viewport, x: number, y: number): ChartRegion | null {
       return parseJson(() => doc.chartAtPointJson(JSON.stringify({ viewport, x, y })));
     },
-    moveChart(sheet: number, chart: string, dx: number, dy: number): EditResult {
-      return parseJson(() => doc.moveChartJson(JSON.stringify({ sheet, chart, dx, dy })), true);
+    mediaBytes(assetId: string): Uint8Array {
+      return wasmCall(() => doc.mediaBytes(assetId));
+    },
+    moveChart(sheet: number, chart: string, dx: number, dy: number, options?: XlsxWriteOptions): EditResult {
+      return parseJson(() => doc.moveChartJson(JSON.stringify({
+        sheet, chart, dx, dy, protectedSheets: options?.protectedSheets,
+      })), true);
+    },
+    resizeChart(sheet: number, chart: string, edges: ChartResizeEdges, options?: XlsxWriteOptions): EditResult {
+      return parseJson(() => doc.resizeChartJson(JSON.stringify({
+        sheet, chart, ...edges, protectedSheets: options?.protectedSheets,
+      })), true);
     },
     setActiveSheet(index: number): void {
       mutatingWasmCall(() => doc.setActiveSheet(index));
     },
-    editCell(sheet: number, row: number, col: number, input: string): EditResult {
-      return parseJson(() => doc.editCellJson(JSON.stringify({ sheet, row, col, input })), true);
+    editCell(sheet: number, row: number, col: number, input: string, options?: XlsxWriteOptions): EditResult {
+      return parseJson(() => doc.editCellJson(JSON.stringify({
+        sheet, row, col, input, protectedSheets: options?.protectedSheets,
+      })), true);
     },
     editCellProfiled(sheet: number, row: number, col: number, input: string): ProfiledEditResult {
       return parseJson(
@@ -1221,8 +1291,10 @@ function wrapWorkbookDocument(
         true
       );
     },
-    editCells(sheet: number, edits: CellInputEdit[]): EditResult {
-      return parseJson(() => doc.editCellsJson(JSON.stringify({ sheet, edits })), true);
+    editCells(sheet: number, edits: CellInputEdit[], options?: XlsxWriteOptions): EditResult {
+      return parseJson(() => doc.editCellsJson(JSON.stringify({
+        sheet, edits, protectedSheets: options?.protectedSheets,
+      })), true);
     },
     fillRange(sheet: number, source: string, destination: string): EditResult {
       return parseJson(() => doc.fillRangeJson(JSON.stringify({ sheet, source, destination })), true);
@@ -1252,6 +1324,9 @@ function wrapWorkbookDocument(
     },
     conditionalFormats(sheet: number): ConditionalFormatInfo[] {
       return parseJson(() => doc.conditionalFormatsJson(sheet));
+    },
+    sheetLayout(sheet, { columns, rows }) {
+      return parseJson(() => doc.readSheetLayoutJson(sheet, JSON.stringify({ columns, rows })));
     },
     applyOps(ops: unknown[]): EditResult {
       return parseJson(() => doc.applyOpsJson(JSON.stringify({ ops })), true);
@@ -1302,20 +1377,25 @@ function wrapWorkbookDocument(
       );
       return parsed.cells;
     },
-    patchRangeStyle(sheet: number, range: string, patch: RangeStylePatch): EditResult {
+    patchRangeStyle(sheet: number, range: string, patch: RangeStylePatch, options?: XlsxWriteOptions): EditResult {
       return parseJson(
-        () => doc.patchRangeStyleJson(JSON.stringify({ sheet, range, patch })),
+        () => doc.patchRangeStyleJson(JSON.stringify({
+          sheet, range, patch, protectedSheets: options?.protectedSheets,
+        })),
         true
       );
     },
     setNumberFormat(
       sheet: number,
       range: string,
-      format: NumberFormatMutation
+      format: NumberFormatMutation,
+      options?: XlsxWriteOptions
     ): EditResult {
       const wire = typeof format === 'string' ? { type: format } : format;
       return parseJson(
-        () => doc.setRangeNumberFormatJson(JSON.stringify({ sheet, range, format: wire })),
+        () => doc.setRangeNumberFormatJson(JSON.stringify({
+          sheet, range, format: wire, protectedSheets: options?.protectedSheets,
+        })),
         true
       );
     },
@@ -1325,9 +1405,11 @@ function wrapWorkbookDocument(
     captureFormat(sheet: number, range: string): CapturedFormat {
       return parseJson(() => doc.captureFormatJson(JSON.stringify({ sheet, range })));
     },
-    applyFormat(sheet: number, range: string, format: CapturedFormat): EditResult {
+    applyFormat(sheet: number, range: string, format: CapturedFormat, options?: XlsxWriteOptions): EditResult {
       return parseJson(
-        () => doc.applyFormatJson(JSON.stringify({ sheet, range, format })),
+        () => doc.applyFormatJson(JSON.stringify({
+          sheet, range, format, protectedSheets: options?.protectedSheets,
+        })),
         true
       );
     },
@@ -1350,13 +1432,13 @@ function wrapWorkbookDocument(
       return parseJson(() => doc.historyStateJson());
     },
     renderPng(target: XlsxPngTarget, options: XlsxPngOptions = {}): Promise<Uint8Array> {
-      let resolved: ResolvedPngTarget;
       try {
-        resolved = resolvePngTarget(target, options, parseJson<SheetInfo>(() => doc.sheetInfoJson()).sheetNames);
+        const resolved = resolvePngTarget(target, options, parseJson<SheetInfo>(() => doc.sheetInfoJson()).sheetNames);
+        const reported = Object.getOwnPropertyDescriptor(target, Symbol.for('@betteroffice/xlsx/reportedFontCdnErrors'))?.value as Set<Error> | undefined;
+        return renderEnginePng(pngEngine(reported), resolved, options).catch((error: unknown) => Promise.reject(toError(error)));
       } catch (error) {
         return Promise.reject(error);
       }
-      return renderEnginePng(pngEngine(), resolved, options).catch((error: unknown) => Promise.reject(toError(error)));
     },
     renderPngFonts: (target: XlsxPngTarget, options: XlsxPngOptions = {}): XlsxPngFont[] => workbookPngFonts(handle, target, options),
     save(): Uint8Array {
@@ -1460,13 +1542,39 @@ function wrapWorkbookDocument(
       if (hasCalculationContext && request.calculation !== undefined) {
         validateCalculationOverride(request.calculation);
       }
-      return parseJson(() => doc.validateEditsJson(JSON.stringify(request)));
+      return parseJson(() => doc.validateEditsJson(editRequestJson(request)));
     },
     applyEdits(request: XlsxEditRequest): XlsxEditResult {
       if (hasCalculationContext && request.calculation !== undefined) {
         validateCalculationOverride(request.calculation);
       }
-      return parseJson(() => doc.applyEditsJson(JSON.stringify(request)), true);
+      return mutatingWasmCall(() => {
+        const result: XlsxEditResult = JSON.parse(doc.applyEditsJson(editRequestJson(request)));
+        const steps = request.steps;
+        if (result.ok && result.applied) {
+          const step = steps?.[0];
+          if (step?.op === 'addSheet') {
+            const { sheetIds }: SheetInfo = JSON.parse(doc.sheetInfoJson());
+            result.receipts[0].sheetId = sheetIds[step.index ?? sheetIds.length - 1];
+          }
+          const additions = result.receipts.filter(({ changed, stepIndex }) =>
+            changed && steps[stepIndex]?.op === 'addConditionalFormat');
+          if (additions.length > 0) {
+            const { sheetIds }: SheetInfo = JSON.parse(doc.sheetInfoJson());
+            for (const receipt of additions) {
+              const sheet = sheetIds.indexOf(receipt.target.sheetId);
+              if (sheet < 0) continue;
+              const rules: ConditionalFormatInfo[] = JSON.parse(doc.conditionalFormatsJson(sheet));
+              let added: ConditionalFormatInfo | undefined;
+              for (const rule of rules) {
+                if (!added || rule.priority > added.priority) added = rule;
+              }
+              if (added) receipt.ruleId = added.id;
+            }
+          }
+        }
+        return result;
+      });
     },
     exportStructured(options: XlsxExportOptions = {}): XlsxExportResult<XlsxStructuredContent> {
       return parseJson(() => doc.exportStructuredJson(JSON.stringify(options)));
@@ -1510,8 +1618,12 @@ function wrapWorkbookDocument(
     }
     return json;
   });
-  pngFontReaders.set(handle, (target, options) => sheetFonts(pngDisplayList(pngEngine(),
-    resolvePngTarget(target, options, parseJson<SheetInfo>(() => doc.sheetInfoJson()).sheetNames), options).list));
+  pngFontReaders.set(handle, (target, options) => {
+    const resolved = resolvePngTarget(target, options, parseJson<SheetInfo>(() => doc.sheetInfoJson()).sheetNames);
+    const { list } = pngDisplayList(pngEngine(), resolved, options);
+    const useBundledScriptFonts = engineKind === 'wasm' && cellScriptFontRequests(list, 'png').length > 0;
+    return useBundledScriptFonts ? [] : sheetFonts(list);
+  });
   recoveryReaders.set(handle, (throughSeq, preserveHistory) => wasmCall(() => doc.recoveryCheckpoint(throughSeq, preserveHistory)));
   peerHydrationReaders.set(handle, () => wasmCall(() => (doc as PeerDocument).peerHydrationJson()));
   peerVersionAdopters.set(handle, (version) => wasmCall(() => (doc as PeerDocument).adoptPeerVersion(version)));
@@ -1580,6 +1692,23 @@ function validateCalculationContext(context: unknown): void {
   ) {
     throw new TypeError('randSeed must be an integer from 0 to 4294967295');
   }
+}
+
+function editRequestJson(request: XlsxEditRequest): string {
+  const requestSteps = request?.steps;
+  if (!Array.isArray(requestSteps) || !Array.prototype.some.call(requestSteps, (step: XlsxEditRequest['steps'][number]) => {
+    const op = step?.op;
+    return op === 'setColumnWidth' || op === 'setRowHeight' || op === 'setFreezePanes';
+  })) {
+    return JSON.stringify(request);
+  }
+  const steps = new Set(requestSteps);
+  return JSON.stringify(request, function (this: XlsxEditRequest['steps'][number], key, value: unknown) {
+    const layoutNumber = steps.has(this) && (
+      this.op === 'setColumnWidth' && key === 'width' || this.op === 'setRowHeight' && key === 'height' ||
+      this.op === 'setFreezePanes' && (key === 'rows' || key === 'columns'));
+    return layoutNumber && typeof value === 'number' && !Number.isFinite(value) ? -1 : value;
+  });
 }
 
 function validateCalculationOverride(calculation: unknown): void {

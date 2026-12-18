@@ -637,6 +637,7 @@ fn layout_document_recording_columns(
     input: &mut Input,
     column_widths: Option<&mut Vec<(BlockId, f64)>>,
 ) -> Result<CheckpointedLayout, LayoutError> {
+    input.clamp_column_counts();
     let measured = &mut input.measured;
     let options = &input.options;
 
@@ -761,6 +762,28 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
     next_fingerprints: &[F],
     dirty_index: usize,
 ) -> Result<IncrementalLayout, LayoutError> {
+    layout_document_incremental_with_display_reuse(
+        input,
+        previous_layout,
+        previous_checkpoints,
+        previous_fingerprints,
+        next_fingerprints,
+        dirty_index,
+        false,
+    )
+}
+
+#[doc(hidden)]
+pub fn layout_document_incremental_with_display_reuse<F: PartialEq>(
+    input: &mut Input,
+    previous_layout: &mut Layout,
+    previous_checkpoints: &[LayoutCheckpoint],
+    previous_fingerprints: &[F],
+    next_fingerprints: &[F],
+    dirty_index: usize,
+    reuse_display: bool,
+) -> Result<IncrementalLayout, LayoutError> {
+    input.clamp_column_counts();
     let options = &input.options;
     let page_size = options.page_size.clone().unwrap_or(DEFAULT_PAGE_SIZE);
     let margins = resolve_page_margins(options.margins.as_ref());
@@ -798,6 +821,24 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
     plan.section_page_restarts = options.section_page_restarts.clone().unwrap_or_default();
     let initial_config = plan.section_configs.first().cloned().unwrap_or(body_config);
     let restart = restart_index(&plan.keep_with_next, dirty_index);
+    let follows_section_mark = |index: usize| {
+        let block = |index: usize| input.measured.get(index).map(|measured| &measured.block);
+        index.checked_sub(1).is_some_and(|mark| {
+            block(mark).is_some_and(|paragraph| {
+                crate::measure_blocks::is_section_break_mark(
+                    paragraph,
+                    mark.checked_sub(1).and_then(block),
+                    block(index),
+                )
+            })
+        })
+    };
+    // The section type decides where the mark ahead of its opening break sits.
+    let restart = if follows_section_mark(dirty_index) {
+        restart.min(restart_index(&plan.keep_with_next, dirty_index - 1))
+    } else {
+        restart
+    };
     // Balancing weighs all of a section's content, so an edit anywhere in a
     // section whose columns balance resumes before the section opens them.
     let dirty_section = plan
@@ -842,7 +883,7 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
     });
     // Clean stretches between dirty blocks are skipped only where a page start
     // alone decides what follows: one column throughout, no reserved note space,
-    // and no later section break that changed.
+    // no later section break that changed and none that ends on a section mark.
     let skippable = dirty.as_ref().is_some_and(|dirty| !dirty.is_empty())
         && plan
             .section_configs
@@ -862,7 +903,11 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
             .iter()
             .flatten()
             .skip(1)
-            .any(|&index| matches!(input.measured[index].block, LayoutBlock::SectionBreak(_)));
+            .any(|&index| matches!(input.measured[index].block, LayoutBlock::SectionBreak(_)))
+        && !changed
+            .iter()
+            .flatten()
+            .any(|&index| follows_section_mark(index));
 
     // Place each dirty stretch in turn without touching the retained pages, so
     // a failure leaves the caller's layout as it was.
@@ -968,6 +1013,35 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
         }
     }
 
+    // A segment's trailing pages that came out as their retained pages do once
+    // their positions move, and hold only clean blocks, are those retained pages
+    // and reported as retained: a page start inside a split block offers no
+    // checkpoint, so placement only meets the retained layout past it.
+    let settled: Vec<Vec<crate::types::Page>> = segments
+        .iter()
+        .map(
+            |(_, placed, converged)| match (dirty.as_deref(), converged) {
+                (
+                    Some(dirty),
+                    Some(Convergence::Skip { previous, .. } | Convergence::Suffix { previous, .. }),
+                ) if reuse_display
+                    && options
+                        .footnote_reserved_heights
+                        .as_ref()
+                        .is_none_or(|heights| heights.is_empty()) =>
+                {
+                    settled_trailing_pages(
+                        placed,
+                        &previous_layout.pages
+                            [..previous.page_index.min(previous_layout.pages.len())],
+                        &input.measured,
+                        dirty,
+                    )
+                }
+                _ => Vec::new(),
+            },
+        )
+        .collect();
     let mut retained = std::mem::take(&mut previous_layout.pages)
         .into_iter()
         .enumerate()
@@ -987,11 +1061,13 @@ pub fn layout_document_incremental_ranges<F: PartialEq>(
     take_retained(0, resume_page, &mut pages);
     let mut rebuilt_page_ranges = Vec::with_capacity(segments.len());
     let mut reused_ranges = Vec::new();
-    for (start_page, mut placed, converged) in segments {
+    for ((start_page, mut placed, converged), mut settled) in segments.into_iter().zip(settled) {
         debug_assert_eq!(pages.len(), start_page);
         let rebuilt_start = pages.len();
+        placed.truncate(placed.len() - settled.len());
         pages.append(&mut placed);
         rebuilt_page_ranges.push(rebuilt_start..pages.len());
+        pages.append(&mut settled);
         let reused_start = pages.len();
         let first_block = match &converged {
             Some(Convergence::Skip { previous, .. } | Convergence::Suffix { previous, .. }) => {
@@ -1083,7 +1159,7 @@ fn continuous_horizontal_frame(plan: &LayoutPlan, section_index: usize) -> bool 
         changed |= previous.margins.left != current.margins.left
             || previous.margins.right != current.margins.right
             || previous_columns.count != current_columns.count
-            || (0..current_columns.count as usize).any(|column| {
+            || (0..current_columns.column_count()).any(|column| {
                 let rectangle = |columns: &crate::types::ColumnLayout| {
                     crate::page_flow::column_rectangle_at(
                         current.page_size.w,
@@ -1565,6 +1641,117 @@ fn place<F: PartialEq>(
         placed_blocks,
         converged: None,
     })
+}
+
+/// The trailing run of `placed`'s pages, never its first, that each hold only
+/// blocks outside `dirty` and are, as placement gives them, the retained page
+/// at their place before the convergence point once refreshed as a retained
+/// page is: those refreshed retained pages, in page order.
+fn settled_trailing_pages(
+    placed: &[crate::types::Page],
+    retained_before_convergence: &[crate::types::Page],
+    measured: &[MeasuredBlock],
+    dirty: &[usize],
+) -> Vec<crate::types::Page> {
+    let pages = placed.get(1..).unwrap_or_default();
+    let mut settled: Vec<_> = pages
+        .iter()
+        .zip(first_blocks(pages, measured))
+        .rev()
+        .zip(retained_before_convergence.iter().rev())
+        .map_while(|((next, start), retained)| {
+            settled_as_retained(next, start?, retained, measured, dirty)
+        })
+        .collect();
+    settled.reverse();
+    settled
+}
+
+/// The index in `measured` of the block of each page's first fragment. Pages hold blocks in
+/// document order, so each page's search starts at the block the page before it starts with and
+/// the pages share one scan; a block before that, which an out-of-order fragment could name, is
+/// looked for behind it.
+fn first_blocks(pages: &[crate::types::Page], measured: &[MeasuredBlock]) -> Vec<Option<usize>> {
+    let mut from = 0;
+    pages
+        .iter()
+        .map(|page| {
+            let (id, _) = fragment_source(page.fragments.first()?);
+            let named = |block: &MeasuredBlock| block.block.block_id() == Some(id);
+            let found = measured[from..]
+                .iter()
+                .position(named)
+                .map(|index| from + index)
+                .or_else(|| measured[..from].iter().position(named))?;
+            from = from.max(found);
+            Some(found)
+        })
+        .collect()
+}
+
+/// `retained` refreshed from its blocks as a retained page after convergence
+/// is, when `next`, placed afresh, holds only blocks outside `dirty` and is
+/// that page as placement gives it, so its display is the retained one moved.
+/// `start` is the index in `measured` of the block of `next`'s first fragment.
+fn settled_as_retained(
+    next: &crate::types::Page,
+    start: usize,
+    retained: &crate::types::Page,
+    measured: &[MeasuredBlock],
+    dirty: &[usize],
+) -> Option<crate::types::Page> {
+    if next.fragments.len() != retained.fragments.len() {
+        return None;
+    }
+    let walk = || ReusedBlocks {
+        next: start,
+        current: Some(start),
+    };
+    let (mut next_blocks, mut retained_blocks) = (walk(), walk());
+    let mut refreshed = retained.clone();
+    for (fragment, retained) in next.fragments.iter().zip(&mut refreshed.fragments) {
+        let block = next_blocks.block(fragment, measured)?;
+        let clean = next_blocks
+            .current
+            .is_some_and(|index| dirty.binary_search(&index).is_err());
+        if !clean
+            || !retained_blocks
+                .block(retained, measured)
+                .is_some_and(|retained| std::ptr::eq(retained, block))
+        {
+            return None;
+        }
+        refresh_reused_fragment(retained, block, true);
+    }
+    let shape_offsets_match =
+        next.fragments
+            .iter()
+            .zip(&refreshed.fragments)
+            .all(|pair| match pair {
+                (Fragment::Shape(next), Fragment::Shape(refreshed)) => {
+                    next.wrap_offset_x == refreshed.wrap_offset_x
+                }
+                _ => true,
+            });
+    // What placement gives a page; the section, region and note stamps that
+    // later passes add are a function of the page index and these.
+    let matches = shape_offsets_match
+        && next.number == refreshed.number
+        && next.float_bands == refreshed.float_bands
+        && next.opening_fragment_geometry == refreshed.opening_fragment_geometry
+        && next.margins == refreshed.margins
+        && next.body_margins == refreshed.body_margins
+        && next.body_anchor_margins == refreshed.body_anchor_margins
+        && next.size == refreshed.size
+        && next.orientation == refreshed.orientation
+        && next.region_section_index == refreshed.region_section_index
+        && next.footnote_reserved_height == refreshed.footnote_reserved_height
+        && next.columns == refreshed.columns
+        && next.parity_filler == refreshed.parity_filler
+        && serde_json::to_vec(&next.fragments).is_ok_and(|encoded| {
+            serde_json::to_vec(&refreshed.fragments).is_ok_and(|other| other == encoded)
+        });
+    matches.then_some(refreshed)
 }
 
 fn block_id_key(id: &crate::types::BlockId) -> String {
@@ -3011,6 +3198,79 @@ mod pagination_rule_tests {
     }
 
     #[test]
+    fn a_section_type_change_repaginates_the_mark_ahead_of_the_section() {
+        let blocks = |keep: bool, kind: &str| {
+            let mut blocks = vec![paragraph(0, 5, 20.0, json!({}))];
+            if keep {
+                blocks.push(paragraph(1, 1, 20.0, json!({})));
+                blocks.push(paragraph(2, 4, 20.0, json!({"keepNext": true})));
+            } else {
+                blocks.push(paragraph(1, 5, 20.0, json!({})));
+            }
+            blocks.push(json!({
+                "block": {"kind": "paragraph", "id": 3, "runs": [],
+                          "attrs": {"spacing": {"before": 20},
+                                    "spacingExplicit": {"before": true}}},
+                "measure": {"kind": "paragraph", "lines": [], "totalHeight": 0},
+            }));
+            blocks.push(margined_section_break("a", "nextPage", Some((10, 10))));
+            blocks.push(paragraph(4, 2, 20.0, json!({})));
+            blocks.push(margined_section_break("b", kind, Some((10, 10))));
+            blocks.extend((5..9).map(|id| paragraph(id, 5, 20.0, json!({}))));
+            blocks
+        };
+        let kinds = ["nextPage", "oddPage", "evenPage", "continuous"];
+        for keep in [false, true] {
+            for before in kinds {
+                for after in kinds.into_iter().filter(|after| *after != before) {
+                    incremental_matches_full(
+                        &format!("{before} to {after}, keep {keep}"),
+                        blocks(keep, before),
+                        blocks(keep, after),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_type_change_repaginates_the_mark_that_ends_the_section() {
+        let kinds = ["nextPage", "oddPage", "evenPage", "continuous"];
+        let blocks = |kind: &str, next: &str| {
+            vec![
+                paragraph(0, 5, 20.0, json!({})),
+                paragraph(1, 5, 20.0, json!({})),
+                margined_section_break("a", "nextPage", Some((10, 10))),
+                paragraph(2, 4, 20.0, json!({})),
+                paragraph(3, 1, 20.0, json!({"keepNext": true})),
+                paragraph(4, 3, 20.0, json!({"keepNext": true})),
+                json!({
+                    "block": {"kind": "paragraph", "id": 5, "runs": [],
+                              "attrs": {"spacing": {"before": 40},
+                                        "spacingExplicit": {"before": true}}},
+                    "measure": {"kind": "paragraph", "lines": [], "totalHeight": 0},
+                }),
+                margined_section_break("b", kind, Some((10, 10))),
+                paragraph(6, 2, 20.0, json!({})),
+                margined_section_break("c", next, Some((10, 10))),
+                paragraph(7, 5, 20.0, json!({})),
+                paragraph(8, 5, 20.0, json!({})),
+            ]
+        };
+        for next in kinds {
+            for before in kinds {
+                for after in kinds.into_iter().filter(|after| *after != before) {
+                    incremental_matches_full(
+                        &format!("{before} to {after}, then {next}"),
+                        blocks(before, next),
+                        blocks(after, next),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn incremental_placement_equals_a_fresh_one_for_a_change_at_any_block() {
         let contextual = |id: u32, style: &str| {
             paragraph(
@@ -3753,47 +4013,62 @@ mod pagination_rule_tests {
         assert!(result.pages.len() <= 2);
     }
 
-    #[test]
-    fn a_paragraph_split_across_columns_paints_its_float_in_each_column() {
-        let floating = |height: f64, lines: usize| {
-            json!({
-                "block": {"kind": "paragraph", "id": format!("p{lines}"), "runs": [
-                    {"kind": "text", "text": "abcdefghij"},
-                    {"kind": "image", "src": "float", "width": 20, "height": 20,
-                     "displayMode": "float", "wrapType": "square",
-                     "position": {"vertical": {"relativeTo": "paragraph", "posOffset": 0}}},
-                ], "attrs": {"widowControl": false}},
-                "measure": {"kind": "paragraph", "totalHeight": height * lines as f64,
-                            "lines": (0..lines).map(|index| json!({
-                                "headRun": 0, "headChar": index, "tailRun": 0,
-                                "tailChar": index + 1, "width": 10, "ascent": 15,
-                                "descent": 5, "lineHeight": height,
-                            })).collect::<Vec<_>>()},
-            })
-        };
-        let mut value: Input = serde_json::from_value(json!({
-            "measured": [paragraph(1, 5, 20.0, json!({})), floating(20.0, 15)],
+    fn floating_picture(src: &str, wrap: &str) -> serde_json::Value {
+        json!({
+            "kind": "image", "src": src, "width": 20, "height": 20,
+            "displayMode": "float", "wrapType": wrap,
+            "position": {
+                "horizontal": {"relativeTo": "column", "posOffset": 0},
+                "vertical": {"relativeTo": "paragraph", "posOffset": 0},
+            },
+        })
+    }
+
+    fn float_input(
+        columns: usize,
+        lines: usize,
+        pictures: Vec<(usize, serde_json::Value)>,
+    ) -> Input {
+        let mut body = paragraph(2, lines, 20.0, json!({"widowControl": false}));
+        let text = body["block"]["runs"][0].clone();
+        let mut runs = Vec::new();
+        let mut pictures = pictures.into_iter().peekable();
+        for index in 0..lines {
+            let line = &mut body["measure"]["lines"][index];
+            line["headRun"] = json!(runs.len());
+            runs.push(text.clone());
+            while let Some((_, picture)) = pictures.next_if(|(at, _)| *at == index) {
+                runs.push(picture);
+            }
+            line["tailRun"] = json!(runs.len() - 1);
+        }
+        assert!(pictures.next().is_none());
+        body["block"]["runs"] = json!(runs);
+        serde_json::from_value(json!({
+            "measured": [paragraph(1, 5, 20.0, json!({})), body],
             "options": {
                 "pageSize": {"w": 500, "h": 492},
                 "margins": {"top": 96, "right": 96, "bottom": 96, "left": 96},
-                "columns": {"count": 2, "gap": 20},
+                "columns": {"count": columns, "gap": 20},
             },
         }))
-        .unwrap();
-        let result = layout_document(&mut value).unwrap();
-        let split: Vec<_> = result.pages[0]
-            .fragments
+        .unwrap()
+    }
+
+    fn float_fragments(page: &crate::types::Page) -> Vec<&ParagraphFragment> {
+        page.fragments
             .iter()
             .filter_map(|fragment| match fragment {
-                Fragment::Paragraph(fragment)
-                    if matches!(&fragment.block_id, crate::types::BlockId::Str(id) if id == "p15") =>
-                {
+                Fragment::Paragraph(fragment) if fragment.block_id == BlockId::Num(2.0) => {
                     Some(fragment)
                 }
                 _ => None,
             })
-            .collect();
-        assert_eq!(split.len(), 2);
+            .collect()
+    }
+
+    fn painted_images(mut value: Input) -> (Layout, Vec<Vec<serde_json::Value>>) {
+        let result = layout_document(&mut value).unwrap();
         let display: serde_json::Value = serde_json::from_str(
             &crate::display_list::build_display_list_json(
                 &json!({"measured": value.measured, "options": value.options, "layout": result})
@@ -3802,13 +4077,125 @@ mod pagination_rule_tests {
             .unwrap(),
         )
         .unwrap();
-        let images = display["pages"][0]["primitives"]
+        let images = display["pages"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|primitive| primitive["kind"] == "image")
-            .count();
-        assert_eq!(images, 2);
+            .map(|page| {
+                page["primitives"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|primitive| primitive["kind"] == "image")
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        (result, images)
+    }
+
+    #[test]
+    fn a_float_anchored_in_the_first_column_is_painted_once_by_that_part() {
+        for wrap in ["square", "behind"] {
+            let value = float_input(2, 15, vec![(0, floating_picture("a", wrap))]);
+            let (result, images) = painted_images(value);
+            let split = float_fragments(&result.pages[0]);
+            assert_eq!(split.len(), 2);
+            assert!(split[0].x < split[1].x);
+            assert!(split[0].y > split[1].y);
+            assert_eq!(images[0].len(), 1);
+            assert_eq!(images[0][0]["y"].as_f64(), Some(split[0].y));
+        }
+    }
+
+    #[test]
+    fn a_float_anchored_in_the_second_column_is_painted_once_by_that_part() {
+        for wrap in ["square", "behind"] {
+            let value = float_input(2, 15, vec![(14, floating_picture("a", wrap))]);
+            let (result, images) = painted_images(value);
+            let split = float_fragments(&result.pages[0]);
+            assert_eq!(split.len(), 2);
+            assert!(split[0].x < split[1].x);
+            assert!((split[1].from_line..split[1].to_line).contains(&14));
+            assert_eq!(images[0].len(), 1);
+            assert_eq!(images[0][0]["y"].as_f64(), Some(split[1].y));
+        }
+    }
+
+    #[test]
+    fn a_paragraph_split_across_three_columns_paints_its_float_once() {
+        let value = float_input(3, 30, vec![(0, floating_picture("a", "square"))]);
+        let (result, images) = painted_images(value);
+        let split = float_fragments(&result.pages[0]);
+        assert_eq!(split.len(), 3);
+        assert!(split[0].x < split[1].x && split[1].x < split[2].x);
+        assert_eq!(images[0].len(), 1);
+        assert_eq!(images[0][0]["y"].as_f64(), Some(split[0].y));
+    }
+
+    #[test]
+    fn a_split_paragraph_paints_each_picture_once_from_the_part_holding_its_anchor() {
+        let pictures = vec![
+            (0, floating_picture("back", "behind")),
+            (14, floating_picture("front", "square")),
+        ];
+        let (result, images) = painted_images(float_input(2, 15, pictures));
+        let split = float_fragments(&result.pages[0]);
+        assert_eq!(split.len(), 2);
+        assert_eq!(images[0].len(), 2);
+        assert_eq!(images[0][0]["relId"], "back");
+        assert_eq!(images[0][0]["y"].as_f64(), Some(split[0].y));
+        assert_eq!(images[0][1]["relId"], "front");
+        assert_eq!(images[0][1]["y"].as_f64(), Some(split[1].y));
+    }
+
+    #[test]
+    fn a_paragraph_split_across_columns_paints_both_pictures_with_the_same_media_and_size() {
+        let mut first = floating_picture("shared", "square");
+        let mut second = first.clone();
+        first["alt"] = json!("first");
+        second["alt"] = json!("second");
+        let (result, images) = painted_images(float_input(2, 15, vec![(0, first), (0, second)]));
+        let split = float_fragments(&result.pages[0]);
+        assert_eq!(split.len(), 2);
+        assert_eq!(images[0].len(), 2);
+        assert_eq!(images[0][0]["altText"], "first");
+        assert_eq!(images[0][1]["altText"], "second");
+        assert_eq!(images[0][0]["y"].as_f64(), Some(split[0].y));
+        assert_eq!(images[0][1]["y"].as_f64(), Some(split[0].y));
+    }
+
+    #[test]
+    fn an_unsplit_paragraph_paints_its_float_once() {
+        let value = float_input(1, 5, vec![(0, floating_picture("a", "square"))]);
+        let (result, images) = painted_images(value);
+        assert_eq!(result.pages.len(), 1);
+        assert_eq!(float_fragments(&result.pages[0]).len(), 1);
+        assert_eq!(images[0].len(), 1);
+    }
+
+    #[test]
+    fn a_paragraph_split_across_pages_paints_its_float_once_per_page() {
+        let value = float_input(1, 15, vec![(0, floating_picture("a", "square"))]);
+        let (result, images) = painted_images(value);
+        assert_eq!(result.pages.len(), 2);
+        for (index, page) in result.pages.iter().enumerate() {
+            assert_eq!(float_fragments(page).len(), 1);
+            assert_eq!(images[index].len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_table_cell_paints_its_float_once() {
+        let mut table = two_column_keep_table(&[(false, false)]);
+        let cell = &mut table["block"]["rows"][0]["cells"][0];
+        cell["blocks"][0]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(floating_picture("cell", "square"));
+        let (_, images) = painted_images(input(vec![table]));
+        assert_eq!(images[0].len(), 1);
+        assert_eq!(images[0][0]["relId"], "cell");
     }
 
     #[test]

@@ -15,9 +15,11 @@
  */
 
 import { withYrsSelectionCause, type DocxClipboardFragment } from '@betteroffice/docx/yrs';
-import React, { useEffect, useRef, useState, useCallback, useMemo, useId, forwardRef, memo } from 'react';
+import React, { useContext, useEffect, useRef, useState, useCallback, useMemo, useId, useSyncExternalStore, forwardRef, memo } from 'react';
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
+import { docxCommandController } from '../../commands/createDocxCommandStore';
+import { DocxCommandContext } from '../../commands/DocxCommandProvider';
 
 // Internal components
 import {
@@ -128,10 +130,12 @@ import {
 import { useLayoutTriggers } from './hooks/useLayoutTriggers';
 import { useRevisionPreview } from './hooks/useRevisionPreview';
 import { TableInsertButton } from './overlays/TableInsertButton';
+import type { TrackedChangesOptions } from '../sidebar/trackedChanges';
 import { HyperlinkPopup, type HyperlinkPopupData } from '../ui/HyperlinkPopup';
 import {
   applyYrsToolbarFormatting,
   currentYrsToolbarSelection,
+  selectedYrsToolbarCells,
   storedYrsToolbarFormatting,
   withStoredYrsFormatting,
   type FormattingAction,
@@ -254,6 +258,7 @@ export interface PagedEditorProps {
   zoom?: number;
   /** Reveal hidden text in the layout instead of hiding it. */
   showHiddenText?: boolean;
+  revisionAppearance?: TrackedChangesOptions['appearance'];
   /** Callback when Yrs content changes. */
   onYrsContentChange?: () => void;
   /** Callback when the native Yrs undo/redo availability changes. */
@@ -387,6 +392,8 @@ export interface PagedEditorProps {
   onCaretInputDispatched?(): void;
   /** Selection move / blur / IME / mode change: swap to the DOM caret now. */
   onCaretInterrupt?(): void;
+  /** A cut was refused because the clipboard cannot carry part of the selection. */
+  onCutRefused?(error: Error): void;
   /** `.canvas-pages` host element — canvas-path pointer events attach here. */
   canvasHostRef?: React.RefObject<HTMLDivElement | null>;
   /**
@@ -572,6 +579,7 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
       pageGap = DEFAULT_PAGE_GAP,
       zoom = 1,
       showHiddenText = false,
+      revisionAppearance = 'default',
       onYrsContentChange,
       onYrsHistoryChange,
       onSelectionChange,
@@ -623,6 +631,7 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
       onCaretInput,
       onCaretInputDispatched,
       onCaretInterrupt,
+      onCutRefused,
       canvasHostRef,
       canvasOverlayTarget = null,
       commandBridgeRef,
@@ -656,10 +665,20 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
     const yrsInputRef = useRef<YrsInputRef>(null);
 
     const proposalPreview = useRevisionPreview(yrsCore.session);
-    const yrsRenderEnv = useMemo<YrsRenderEnv>(() => {
+    const commands = useContext(DocxCommandContext);
+    const subscribeGridlines = useCallback((listener: () => void) => {
+      const release = commands && docxCommandController(commands)?.hold('tableGridlines');
+      const unsubscribe = commands?.subscribe(listener);
+      return () => { unsubscribe?.(); release?.(); };
+    }, [commands]);
+    const readGridlines = useCallback(() => commands?.getState('tableGridlines').active === true, [commands]);
+    const showTableGridlines = useSyncExternalStore(subscribeGridlines, readGridlines, readGridlines);
+    const yrsRenderEnv = useMemo<YrsRenderEnv & { trackedChangeAppearance?: 'word' }>(() => {
       return {
         ...documentRenderEnv(document, _theme?.colorScheme ?? {}),
         showHiddenText,
+        ...(revisionAppearance === 'word' ? { trackedChangeAppearance: revisionAppearance } : {}),
+        showTableGridlines,
         ...(proposalPreview.revisionPreview
           ? { revisionPreview: proposalPreview.revisionPreview }
           : {}),
@@ -670,6 +689,8 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
       _theme?.colorScheme,
       document?.package.settings?.defaultTabStop,
       showHiddenText,
+      revisionAppearance,
+      showTableGridlines,
       proposalPreview,
       reservations,
       reservationSets,
@@ -1170,7 +1191,11 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
             }
             return syncYrsInputState(true);
           }
-          if (selection && !selection.context.hasSelection) {
+          if (
+            selection &&
+            !selection.context.hasSelection &&
+            !selectedYrsToolbarCells(yrsCore.session, selection.range)
+          ) {
             const storedAction = storedYrsToolbarFormatting(selection.context, action);
             if (storedAction) {
               yrsInputRef.current?.applyStoredFormatting(storedAction);
@@ -1301,19 +1326,20 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
             let range = existing?.range ?? selected;
             const collapsed =
               range.start.paraId === range.end.paraId && range.start.offset === range.end.offset;
-            if ((collapsed || existing) && command.displayText) {
+            const displayText = command.displayText || (collapsed ? command.href : undefined);
+            if ((collapsed || existing) && displayText) {
               const at = { story: range.story, ...range.start };
               const insertedRange = {
                 story: at.story,
                 start: { paraId: at.paraId, offset: at.offset },
-                end: { paraId: at.paraId, offset: at.offset + command.displayText.length },
+                end: { paraId: at.paraId, offset: at.offset + displayText.length },
               };
               if (existing) {
-                const receipt = session.replaceRange(range, command.displayText, structuralAuthor);
+                const receipt = session.replaceRange(range, displayText, structuralAuthor);
                 range = receipt.range ?? insertedRange;
               } else {
                 range =
-                  session.insertText(at, command.displayText, structuralAuthor).range ??
+                  session.insertText(at, displayText, structuralAuthor).range ??
                   insertedRange;
               }
             }
@@ -2311,6 +2337,7 @@ const PagedEditorComponent = forwardRef<PagedEditorRef, PagedEditorProps>(
             onCaretInput={activeYrsRootStory === 'body' ? onCaretInput : undefined}
             onCaretInputDispatched={activeYrsRootStory === 'body' ? onCaretInputDispatched : undefined}
             onCaretInterrupt={handleLocalCaretInterrupt}
+            onCutRefused={onCutRefused}
           />
         )}
 

@@ -7,13 +7,9 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import {
-  createT,
-  deepMerge,
-  en,
-  type LocaleStrings,
-  type Translations,
-} from '@betteroffice/docx-i18n';
+import { createT, deepMerge } from '@betteroffice/docx-i18n/runtime';
+import { en } from '@betteroffice/docx-i18n/en';
+import type { LocaleStrings, Translations } from '@betteroffice/docx-i18n';
 import {
   effectiveZoom,
   resolveDisplayPageClientRect,
@@ -225,17 +221,20 @@ export function useDocxPluginHost(options: UseDocxPluginHostOptions): DocxPlugin
   useLayoutEffect(() => { host.localeChanged(locale); }, [host, locale]);
   useLayoutEffect(() => {
     if (!managed) return;
-    const tracker = trackFocus(() => {
+    const roots = (): Element[] => {
       const root = latest.current.focusRoot?.();
       if (!root) return [];
       const inputId = root.getAttribute('data-docx-input');
       const input = inputId ? root.ownerDocument.getElementById(inputId) : null;
       return input ? [root, input] : [root];
-    }, (focused) => host.focusChanged(focused));
-    host.setFocusCheck(tracker.recheck);
+    };
+    const tracker = trackFocus(roots, (focused) => host.focusChanged(focused));
+    const input = trackFocus(() => roots().slice(1), (focused) => host.inputFocusChanged(focused));
+    host.setFocusCheck(() => { tracker.recheck(); input.recheck(); });
     return () => {
       host.setFocusCheck(null);
       tracker();
+      input();
     };
   }, [host, managed]);
 

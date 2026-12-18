@@ -1,6 +1,6 @@
 use docx_edit::{
-    CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
-    EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
+    BatchListKind, CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation,
+    EditRefusal, EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput,
     ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableCellInput,
     TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
@@ -127,7 +127,7 @@ fn insert_table(id: &str, at: TargetEdge, rows: Vec<Vec<TableCellInput>>) -> Edi
     }
 }
 
-fn item(text: &str, kind: Option<ListKind>, level: u8) -> ParagraphInput {
+fn item(text: &str, kind: Option<BatchListKind>, level: u8) -> ParagraphInput {
     ParagraphInput {
         text: text.to_owned(),
         runs: None,
@@ -310,7 +310,7 @@ fn content_serializes_as_exactly_one_of_text_and_runs() {
     );
     let paragraph = ParagraphInput {
         runs: runs.clone(),
-        ..item("", Some(ListKind::Bullet), 1)
+        ..item("", Some(BatchListKind::Bullet), 1)
     };
     let steps = [
         insert_table("00000001", TargetEdge::End, vec![vec![rich, cell("")]]),
@@ -342,12 +342,12 @@ fn list_items_share_an_instance_per_run_of_one_kind() {
             target: body("00000001"),
             at: TargetEdge::End,
             paragraphs: vec![
-                item("one", Some(ListKind::Number), 0),
-                item("one.a", Some(ListKind::Number), 1),
-                item("two", Some(ListKind::Number), 0),
-                item("dot", Some(ListKind::Bullet), 0),
+                item("one", Some(BatchListKind::Number), 0),
+                item("one.a", Some(BatchListKind::Number), 1),
+                item("two", Some(BatchListKind::Number), 0),
+                item("dot", Some(BatchListKind::Bullet), 0),
                 item("plain", None, 0),
-                item("again", Some(ListKind::Number), 0),
+                item("again", Some(BatchListKind::Number), 0),
             ],
         }],
     );
@@ -428,7 +428,7 @@ fn a_document_without_numbering_gets_a_numbering_part() {
         vec![EditOperation::InsertParagraphs {
             target: body("00000001"),
             at: TargetEdge::End,
-            paragraphs: vec![item("a", Some(ListKind::Bullet), 0)],
+            paragraphs: vec![item("a", Some(BatchListKind::Bullet), 0)],
         }],
     );
     assert_eq!(read(&doc, "body")[1].list.as_ref().unwrap().num_id, "2");
@@ -462,7 +462,7 @@ fn a_document_without_numbering_gets_a_numbering_part() {
             vec![EditOperation::InsertParagraphs {
                 target: body("00000001"),
                 at: TargetEdge::End,
-                paragraphs: vec![item("deep", Some(ListKind::Bullet), 9)],
+                paragraphs: vec![item("deep", Some(BatchListKind::Bullet), 9)],
             }],
         )
         .failure
@@ -616,7 +616,7 @@ fn saving_defines_only_the_lists_batches_create() {
         vec![EditOperation::InsertParagraphs {
             target: body("00000001"),
             at: TargetEdge::End,
-            paragraphs: vec![item("new", Some(ListKind::Bullet), 0)],
+            paragraphs: vec![item("new", Some(BatchListKind::Bullet), 0)],
         }],
     );
     assert_eq!(read(&doc, "body")[1].list.as_ref().unwrap().num_id, "8");
@@ -638,7 +638,7 @@ fn concurrent_replicas_allocate_different_list_ids() {
                 vec![EditOperation::InsertParagraphs {
                     target: body("00000001"),
                     at: TargetEdge::End,
-                    paragraphs: vec![item("a", Some(ListKind::Number), 0)],
+                    paragraphs: vec![item("a", Some(BatchListKind::Number), 0)],
                 }],
             );
             read(&doc, "body")[1].list.as_ref().unwrap().num_id.clone()
@@ -655,7 +655,7 @@ fn list_items_carry_their_level_indent() {
         vec![EditOperation::InsertParagraphs {
             target: body("00000001"),
             at: TargetEdge::End,
-            paragraphs: vec![item("nested", Some(ListKind::Bullet), 1)],
+            paragraphs: vec![item("nested", Some(BatchListKind::Bullet), 1)],
         }],
     );
     let id = &applied.receipts[0].new_paragraphs[0].para_id;
@@ -762,7 +762,7 @@ fn listed(doc: &EditingDoc) {
         vec![EditOperation::InsertParagraphs {
             target: body("00000001"),
             at: TargetEdge::End,
-            paragraphs: vec![item("a", Some(ListKind::Bullet), 0)],
+            paragraphs: vec![item("a", Some(BatchListKind::Bullet), 0)],
         }],
     );
 }

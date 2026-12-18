@@ -28,6 +28,10 @@ export async function sessionWasmFactory<Client>(clientPath: string, workerPath:
             contents: `import * as client from ${JSON.stringify(entry)}; testHarness.client = client;`,
             loader: 'js',
           }));
+          build.onLoad({ filter: /\/session\/worker\.ts$/ }, () => ({
+            contents: "import { startSessionWorker } from './workerStart';\nstartSessionWorker(self);\n",
+            loader: 'ts',
+          }));
           build.onLoad({ filter: /\/wasm\/asset\.ts$/ }, () => ({
             contents: `export const shipsWasmAsset = true;
               export const wasmAssetUrl = (png = true) => new URL(png
@@ -67,7 +71,9 @@ export async function sessionWasmFactory<Client>(clientPath: string, workerPath:
                 return { font: (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).slice().buffer };
               };
               export const presentationDisplayListJson = () => { throw new Error('presentationDisplayListJson is not stubbed'); };
+              export const presentationShapeRectPreview = () => { throw new Error('presentationShapeRectPreview is not stubbed'); };
               export const presentationMetadata = () => ({ slides: [], size: { width: 0, height: 0 } });
+              export const inspectPresentationLayouts = () => [];
               export const presentationStoryFormatting = () => { throw new Error('presentationStoryFormatting is not stubbed'); };
               export const presentationDeleteTextJoiningParagraphs = () => { throw new Error('presentationDeleteTextJoiningParagraphs is not stubbed'); };
               export const workbookDisplayListJson = () => { throw new Error('workbookDisplayListJson is not stubbed'); };

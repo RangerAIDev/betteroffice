@@ -11,7 +11,7 @@ import type { PeerlessFrameGeometry } from './viewStore';
 import { CanvasPageMirror } from '../CanvasPageMirror';
 import { PeerlessPagedEditor } from './PeerlessPagedEditor';
 import { glyphChar, installGlyphPaths, testEchoGlyphLine, testEchoGlyphSet } from './echoGlyphs.testing';
-import { commandPageGeometry, frameGeometry } from './commandPageGeometry';
+import { commandPageGeometry, frameGeometry, keptFrameObjects } from './commandPageGeometry';
 import { fakeIdleScheduler } from '../__fixtures__/fakeIdleScheduler';
 
 const ownsDom = !GlobalRegistrator.isRegistered;
@@ -92,6 +92,7 @@ async function mount(zoom = 1, caretPage = 0, prefix = false, mirrors = false, p
         pixels.set(canvas, bitmap.pixels);
       },
       translate() {}, scale() {}, fill(path: unknown) { pixels.set(canvas, (pixels.get(canvas) ?? '') + glyphChar(path)); },
+      getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
       getImageData: () => {
         readbacks.count += 1;
         return { width: canvas.width, height: canvas.height, pixels: pixels.get(canvas) ?? '' };
@@ -300,8 +301,8 @@ function scrapedPrepareGeometry(dependencies: Record<string, unknown>) {
   const end = source.indexOf('\n  }, []);', start);
   const body = new Bun.Transpiler({ loader: 'tsx' }).transformSync(`function prepare(frame) {${source.slice(start, end)} }`);
   const all = { identity: { current: identity }, retained: { current: null }, prepared: { current: new WeakMap() },
-    pageIndexes: { current: new Map() }, geometrySources: { current: new WeakMap() }, rasterScale: 1,
-    CANVAS_PAGE_GAP_PX, commandPageGeometry, frameGeometry,
+    retainedObjects: { current: undefined }, pageIndexes: { current: new Map() }, geometrySources: { current: new WeakMap() }, rasterScale: 1,
+    CANVAS_PAGE_GAP_PX, commandPageGeometry, frameGeometry, keptFrameObjects,
     decodeCommandFrameDeltas: (candidate: DocxCommandFrame) =>
       [...(candidate.payload.pageFrames ?? []), candidate.payload.frame].map((bytes) =>
         (dependencies.decodeFrameDelta as (bytes: unknown) => unknown)(bytes)),

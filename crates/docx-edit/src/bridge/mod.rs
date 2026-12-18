@@ -33,7 +33,7 @@
 //! page content height, and the mapping from yrs ids to the numeric ids the
 //! layout contract uses — arrive in [`RenderEnv`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -53,23 +53,30 @@ use yrs::types::text::YChange;
 use yrs::{Any, Map, MapRef, OffsetKind, Out, ReadTxn, Text, Transact};
 
 use super::{COMMENTS, DEL, EditError, EditingDoc, INS, decode_anchor, is_pilcrow, story_ref};
+use crate::list_definitions::{effective_list_state, resolve_list_identity, written_numbering};
 use crate::list_marker::{ListState, compute_list_marker};
-use crate::seed::synthesized_cell_width;
+use crate::seed::{RAW_INLINE_KIND, synthesized_cell_width};
 use crate::sticky_positions::sticky_offset;
 
+mod cell_text;
 pub(crate) mod group_pictures;
 mod group_transforms;
 #[cfg(test)]
 mod hidden_rows_tests;
+#[cfg(test)]
+mod hide_mark_tests;
 pub(crate) mod local;
 pub(crate) mod preview;
 pub mod reservations;
+mod revision_paint;
 pub use group_pictures::GroupPictureSources;
 pub(crate) mod run_size_provenance;
 mod shapes;
 pub use shapes::ShapeStyles;
+pub(crate) use shapes::inline_wrap;
 
 pub use reservations::{Reservation, ReservationKind, ReservationSide, Reservations};
+use revision_paint::TrackedChangeAppearance;
 
 /// Document-level values lowering cannot read off a story. Every field
 /// defaults, so an empty env lowers a story with built-in fallbacks.
@@ -156,11 +163,42 @@ pub struct RenderEnv {
     /// View-only layout space and hidden ranges, by host key. Never saved.
     #[serde(skip_serializing_if = "Reservations::is_empty")]
     pub reservations: Reservations,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "TrackedChangeAppearance::is_default")]
+    pub tracked_change_appearance: TrackedChangeAppearance,
     #[serde(skip)]
     pub group_pictures: GroupPictureSources,
     /// Package style context for display-only shape text.
     #[serde(skip)]
     pub shape_styles: ShapeStyles,
+}
+
+fn math_run_size(omml: &str) -> Option<f64> {
+    let limits = docx_parse::xml::ParseLimits::default();
+    let document = docx_parse::xml::parse_xml(
+        omml.as_bytes(),
+        "math.xml",
+        &mut docx_parse::xml::ParseBudget::new(&limits),
+    )
+    .ok()?;
+    let mut nodes = vec![document.root()?];
+    while let Some(node) = nodes.pop() {
+        if node.local_name() == "rPr" {
+            for size in node.children_by_local_name("sz") {
+                let half = size.attributes.iter().find_map(|(key, value)| {
+                    (key.rsplit(':').next() == Some("val"))
+                        .then(|| value.parse::<f64>().ok())
+                        .flatten()
+                });
+                if let Some(half) = half.filter(|value| value.is_finite() && *value > 0.0) {
+                    return Some(half / 2.0);
+                }
+            }
+        }
+        let children: Vec<_> = node.child_elements().collect();
+        nodes.extend(children.into_iter().rev());
+    }
+    None
 }
 
 pub(crate) fn package_font_theme(
@@ -185,6 +223,13 @@ pub(crate) fn source_font_theme(doc: &EditingDoc) -> Option<docx_parse::Theme> {
         return Some(index.render_theme().clone());
     }
     package_font_theme(doc.media_table()?.retained_package())
+}
+
+pub(crate) fn group_picture_sources(doc: &EditingDoc, env: &RenderEnv) -> GroupPictureSources {
+    doc.source_index()
+        .map(|index| index.group_picture_sources())
+        .or_else(|| doc.source_metadata()?.preview_shape_sources.clone())
+        .unwrap_or_else(|| env.group_pictures.clone())
 }
 
 pub(crate) fn parse_font_theme(value: Value) -> Result<docx_parse::Theme, serde_json::Error> {
@@ -326,6 +371,11 @@ pub enum BridgeError {
 impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Edit(EditError::InvalidUpdate(message))
+                if docx_parse::nesting::nesting_depth_part(message).is_some() =>
+            {
+                f.write_str(message)
+            }
             Self::Edit(error) => error.fmt(f),
             Self::WrongOffsetKind => write!(f, "render bridge requires OffsetKind::Utf16"),
             Self::UnterminatedStory(story) => {
@@ -492,16 +542,16 @@ fn yrs_doc_to_mapped_layout_blocks_inner(
     let source_theme = source_font_theme(doc);
     local.source_font_scheme = source_theme.as_ref().map(|theme| theme.font_scheme.clone());
     let with_sources = RenderEnv {
+        doc_grid_pitch_px: env
+            .doc_grid_pitch_px
+            .filter(|_| !story_id.starts_with("hf:")),
         font_theme: env.font_theme.clone().or(source_theme),
         media: if env.media_tokens && env.media.is_empty() {
             doc.media_sources()
         } else {
             env.media.clone()
         },
-        group_pictures: doc
-            .source_index()
-            .map(|index| index.group_picture_sources())
-            .unwrap_or_else(|| env.group_pictures.clone()),
+        group_pictures: group_picture_sources(doc, env),
         shape_styles: shapes::ShapeStyles::new(doc),
         ..env.clone()
     };
@@ -519,15 +569,14 @@ fn yrs_doc_to_mapped_layout_blocks_inner(
             .run_revision_stories()
             .any(|story| story == "body" || story.starts_with("body:"))
     }));
-    let numbering = source.as_ref().map(|source| source.numbering());
-    let mut list_state = ListState::new(numbering);
-    local.block(story_id == "body" && list_state.first_picture_bullet().is_some());
     let txn = doc.yrs_doc().transact();
+    let mut list_state = effective_list_state(source.as_deref(), &txn);
+    local.block(story_id == "body" && list_state.first_picture_bullet().is_some());
     local.block(
         txn.get_map(COMMENTS)
             .is_some_and(|comments| comments.len(&txn) != 0),
     );
-    let mut active_stories = BTreeSet::new();
+    let mut stories = StoryWalk::default();
     let mut map = preview::LoweringOutput::default();
     let session = txn.get_map(crate::identity::SESSION);
     let has_sequence_metadata = session
@@ -552,19 +601,43 @@ fn yrs_doc_to_mapped_layout_blocks_inner(
         None
     };
     let _reads = recording.as_ref().map(preview::UnitRecorder::read_guard);
+    let repeat_bases = || {
+        story_id
+            .rmatch_indices(":repeat:")
+            .map(|(end, _)| &story_id[..end])
+    };
+    let inside_cell = std::iter::once(story_id)
+        .chain(
+            story_id
+                .rmatch_indices(":sdt")
+                .map(|(end, _)| &story_id[..end]),
+        )
+        .chain(repeat_bases())
+        .any(|id| crate::structured::source::cell_table(id).is_some())
+        || (story_id.contains(":repeat:")
+            && (repeat_bases().any(|base| crate::story_text(&txn, base).is_none())
+                || crate::policy::Ownership::build(doc, &txn)
+                    .chain(story_id)
+                    .map_or(true, |owners| {
+                        owners.is_empty() || owners.iter().any(|owner| owner.cell)
+                    })));
     let (mut blocks, _) = lower_story_with_preview(
         &txn,
         story_id,
         env,
         0,
-        &mut active_stories,
+        &mut stories,
         &mut list_state,
-        CellEdges::default(),
+        CellEdges {
+            inside_cell,
+            ..CellEdges::default()
+        },
         &mut map,
         &mut opaque_sequences,
         revealable,
         local,
         recording.as_mut(),
+        None,
     )?;
     *preview_units = recording.map(|recording| recording.finish(has_sequence_metadata));
     // Word numbers SEQ fields in the main text only.
@@ -582,9 +655,38 @@ fn yrs_doc_to_mapped_layout_blocks_inner(
 }
 
 #[derive(Clone, Copy, Default)]
-struct CellEdges {
+struct CellEdges<'a> {
     before: bool,
     after: bool,
+    inside_cell: bool,
+    contextual_styles: Option<&'a crate::seed::SourceMetadata>,
+}
+
+#[derive(Default)]
+struct StoryWalk {
+    active: BTreeSet<String>,
+    raw_inline_stories: Option<HashSet<Arc<str>>>,
+}
+
+impl StoryWalk {
+    fn has_raw_inlines<T: ReadTxn>(&mut self, txn: &T, story: &str) -> bool {
+        let stories = self.raw_inline_stories.get_or_insert_with(|| {
+            #[cfg(test)]
+            hide_mark_tests::RAW_INLINE_SCANS.with(|count| count.set(count.get() + 1));
+            let mut stories = HashSet::new();
+            if let Some(marks) = txn.get_map(crate::RAW_INLINES) {
+                for (_, value) in marks.iter(txn) {
+                    if let Out::Any(Any::Map(mark)) = value
+                        && let Some(Any::String(story)) = mark.get("story")
+                    {
+                        stories.insert(story.clone());
+                    }
+                }
+            }
+            stories
+        });
+        stories.contains(story)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,9 +695,9 @@ fn lower_story<T: ReadTxn>(
     story_id: &str,
     env: &RenderEnv,
     pm_base: u64,
-    active_stories: &mut BTreeSet<String>,
+    stories: &mut StoryWalk,
     list_state: &mut ListState,
-    cell_edges: CellEdges,
+    cell_edges: CellEdges<'_>,
     map: &mut preview::LoweringOutput,
     opaque_sequences: &mut BTreeSet<String>,
     revealable: &mut Option<Vec<LayoutBlock>>,
@@ -606,7 +708,7 @@ fn lower_story<T: ReadTxn>(
         story_id,
         env,
         pm_base,
-        active_stories,
+        stories,
         list_state,
         cell_edges,
         map,
@@ -614,7 +716,14 @@ fn lower_story<T: ReadTxn>(
         revealable,
         local,
         None,
+        None,
     )
+}
+
+struct CellProperties<'a> {
+    table: &'a HashMap<String, Any>,
+    row: &'a HashMap<String, Any>,
+    cell: &'a HashMap<String, Any>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -623,16 +732,17 @@ fn lower_story_with_preview<T: ReadTxn>(
     story_id: &str,
     env: &RenderEnv,
     pm_base: u64,
-    active_stories: &mut BTreeSet<String>,
+    stories: &mut StoryWalk,
     list_state: &mut ListState,
-    cell_edges: CellEdges,
+    cell_edges: CellEdges<'_>,
     map: &mut preview::LoweringOutput,
     opaque_sequences: &mut BTreeSet<String>,
     revealable: &mut Option<Vec<LayoutBlock>>,
     local: &mut local::LocalLowering,
     mut recording: Option<&mut preview::UnitRecorder>,
+    cell_properties: Option<CellProperties<'_>>,
 ) -> Result<(Vec<LayoutBlock>, u64), BridgeError> {
-    if !active_stories.insert(story_id.to_owned()) {
+    if !stories.active.insert(story_id.to_owned()) {
         return Err(BridgeError::RecursiveStory(story_id.to_owned()));
     }
     let story_slot = map.story_count();
@@ -657,11 +767,11 @@ fn lower_story_with_preview<T: ReadTxn>(
             .as_ref()
             .map_or(owned_chunks.as_slice(), |chunks| chunks.diffs.as_slice());
         let initial = preview::WalkPosition::new(story_slot, pm_base, map);
-        let (blocks, after, _) = walk_story_chunks(
+        let (mut blocks, after, _) = walk_story_chunks(
             txn,
             story_id,
             env,
-            active_stories,
+            stories,
             list_state,
             cell_edges,
             map,
@@ -675,6 +785,18 @@ fn lower_story_with_preview<T: ReadTxn>(
             BTreeSet::new(),
             recording.as_deref_mut(),
         )?;
+        if let Some(properties) = cell_properties {
+            suppress_hidden_cell_mark(
+                txn,
+                story_id,
+                stories,
+                properties,
+                chunks,
+                &comments,
+                local,
+                &mut blocks,
+            );
+        }
         if let Some(recording) = recording {
             recording.save_chunks(chunks, comments);
         }
@@ -683,7 +805,7 @@ fn lower_story_with_preview<T: ReadTxn>(
     if story_id == "body" {
         local.chunks = None;
     }
-    active_stories.remove(story_id);
+    stories.active.remove(story_id);
     result
 }
 
@@ -770,9 +892,9 @@ fn walk_story_chunks<T: ReadTxn>(
     txn: &T,
     story_id: &str,
     env: &RenderEnv,
-    active_stories: &mut BTreeSet<String>,
+    stories: &mut StoryWalk,
     list_state: &mut ListState,
-    cell_edges: CellEdges,
+    cell_edges: CellEdges<'_>,
     map: &mut preview::LoweringOutput,
     opaque_sequences: &mut BTreeSet<String>,
     revealable: &mut Option<Vec<LayoutBlock>>,
@@ -831,8 +953,8 @@ fn walk_story_chunks<T: ReadTxn>(
                     && pending_hidden_field_blocks.is_empty()
                     && pending_code_join.is_none()
                     && field_join.is_none()
-                    && active_stories.len() == 1
-                    && active_stories.contains(story_id),
+                    && stories.active.len() == 1
+                    && stories.active.contains(story_id),
             }
         };
     }
@@ -841,12 +963,14 @@ fn walk_story_chunks<T: ReadTxn>(
     let mut paragraph_at_unit_start = at_unit_boundary;
     let mut paragraph_has_hyperlink_size = false;
     let mut paragraph_has_toc_field = false;
+    let mut cell_paragraph: Option<Option<cell_text::CellParagraph>> = None;
     for (chunk_index, diff) in chunks.iter().enumerate() {
         if at_block_boundary && paragraph_start == story_index {
             paragraph_chunk_start = chunk_index;
             paragraph_at_unit_start = at_unit_boundary;
             paragraph_has_hyperlink_size = false;
             paragraph_has_toc_field = false;
+            cell_paragraph = None;
         }
         let local_safe = !local.legacy
             && !local.blocked
@@ -854,8 +978,8 @@ fn walk_story_chunks<T: ReadTxn>(
             && pending_code_join.is_none()
             && field_join.is_none()
             && story_id == "body"
-            && active_stories.len() == 1
-            && active_stories.contains("body");
+            && stories.active.len() == 1
+            && stories.active.contains("body");
         if !local.legacy && !local.blocked && at_block_boundary && paragraph_start == story_index {
             plain.start(local_safe && paragraph_runs.is_empty() && paragraph_drawings.is_empty());
         }
@@ -884,11 +1008,23 @@ fn walk_story_chunks<T: ReadTxn>(
         match &diff.insert {
             Out::Any(Any::String(text)) => {
                 let text = text.as_ref();
+                let styled = local
+                    .cell_text
+                    .as_ref()
+                    .filter(|cell| cell.story == story_id)
+                    .and_then(|cell| {
+                        cell_paragraph
+                            .get_or_insert_with(|| {
+                                next_cell_paragraph(cell, story_id, &chunks[chunk_index..], txn)
+                            })
+                            .as_ref()?
+                            .run_attrs(cell, attributes)
+                    });
                 paragraph_has_hyperlink_size |= push_text_chunks(
                     &mut paragraph_runs,
                     text,
                     story_index,
-                    attributes,
+                    styled.as_ref().or(attributes),
                     comments,
                     env,
                     paragraph_pm_units,
@@ -898,7 +1034,23 @@ fn walk_story_chunks<T: ReadTxn>(
                 at_block_boundary = false;
             }
             Out::YMap(pilcrow) if is_pilcrow(pilcrow, txn) => {
-                let values = pilcrow_values(pilcrow, txn);
+                let values = local
+                    .cell_text
+                    .as_ref()
+                    .filter(|cell| cell.story == story_id)
+                    .and_then(|cell| {
+                        cell_paragraph.take().unwrap_or_else(|| {
+                            cell_text::CellParagraph::new(
+                                cell,
+                                story_id,
+                                pilcrow_values(pilcrow, txn),
+                            )
+                        })
+                    })
+                    .map_or_else(
+                        || pilcrow_values(pilcrow, txn),
+                        cell_text::CellParagraph::into_values,
+                    );
                 let para_id = value_string(values.get("paraId")).unwrap_or_default();
                 let proof = (paragraph_has_hyperlink_size
                     && (paragraph_has_toc_field
@@ -1038,6 +1190,7 @@ fn walk_story_chunks<T: ReadTxn>(
                         CellEdges {
                             before: cell_edges.before,
                             after: false,
+                            ..cell_edges
                         },
                         opaque_sequences,
                         revealable,
@@ -1077,6 +1230,7 @@ fn walk_story_chunks<T: ReadTxn>(
                     segments.push((source, std::mem::take(&mut paragraph_runs)));
                     field_join = Some(FieldJoin {
                         pilcrow: pilcrow.clone(),
+                        values,
                         attributes: attributes.cloned(),
                         segments,
                         pm_start: block_pm_start,
@@ -1099,6 +1253,7 @@ fn walk_story_chunks<T: ReadTxn>(
                     paragraph_runs,
                     paragraph_drawings,
                     pilcrow,
+                    &values,
                     attributes,
                     txn,
                     story_id,
@@ -1118,6 +1273,7 @@ fn walk_story_chunks<T: ReadTxn>(
                     CellEdges {
                         before: cell_edges.before && block_start == 0,
                         after: cell_edges.after && story_index + 1 == story.len(txn),
+                        ..cell_edges
                     },
                 );
                 let paragraph_blocks: Vec<LayoutBlock> = placed
@@ -1164,6 +1320,7 @@ fn walk_story_chunks<T: ReadTxn>(
                         CellEdges {
                             before: cell_edges.before,
                             after: false,
+                            ..cell_edges
                         },
                         opaque_sequences,
                         revealable,
@@ -1194,8 +1351,9 @@ fn walk_story_chunks<T: ReadTxn>(
                         story_id,
                         story_index,
                         pm_cursor,
+                        cell_edges.inside_cell,
                         env,
-                        active_stories,
+                        stories,
                         unnumbered.as_mut().unwrap_or(&mut *list_state),
                         map,
                         opaque_sequences,
@@ -1203,6 +1361,12 @@ fn walk_story_chunks<T: ReadTxn>(
                         local,
                     )?;
                     let rows_shown = !lowered.rows.is_empty();
+                    if story_id == "body"
+                        && stories.active.len() == 1
+                        && let BlockId::Str(id) = &lowered.id
+                    {
+                        local.table_embeds.insert(id.clone(), table.clone());
+                    }
                     if rows_shown && !hidden {
                         blocks.push(LayoutBlock::Table(lowered));
                     } else if rows_shown
@@ -1242,6 +1406,7 @@ fn walk_story_chunks<T: ReadTxn>(
                         CellEdges {
                             before: cell_edges.before,
                             after: false,
+                            ..cell_edges
                         },
                         opaque_sequences,
                         revealable,
@@ -1326,6 +1491,7 @@ fn walk_story_chunks<T: ReadTxn>(
                         CellEdges {
                             before: cell_edges.before,
                             after: false,
+                            ..cell_edges
                         },
                         opaque_sequences,
                         revealable,
@@ -1354,11 +1520,12 @@ fn walk_story_chunks<T: ReadTxn>(
                     &child_story,
                     env,
                     pm_cursor + 1,
-                    active_stories,
+                    stories,
                     unnumbered.as_mut().unwrap_or(&mut *list_state),
                     CellEdges {
                         before: cell_edges.before && story_index == 0,
                         after: cell_edges.after && story_index + 1 == story.len(txn),
+                        ..cell_edges
                     },
                     map,
                     opaque_sequences,
@@ -1449,7 +1616,7 @@ fn walk_story_chunks<T: ReadTxn>(
                     pending_hidden_field_blocks.append(&mut hidden_field_result_blocks(field, txn));
                 }
                 if joins_field_code_paragraphs(story_id)
-                    && let Some(join) = field_code_join(field, txn)
+                    && let Some(join) = field_code_join(field, txn, env.shape_styles.package_depth)
                     && !env.revision_hidden(attributes)
                     && pending_code_join
                         .as_ref()
@@ -1475,7 +1642,14 @@ fn walk_story_chunks<T: ReadTxn>(
                         fallback: Some(if hidden {
                             String::new()
                         } else {
-                            shared_map_string(field, txn, "displayText").unwrap_or_default()
+                            revealed_field_text(
+                                || shared_map_string(field, txn, "fieldData"),
+                                shared_any(field, txn, "resultProjection").is_some(),
+                                env,
+                            )
+                            .unwrap_or_else(|| {
+                                shared_map_string(field, txn, "displayText").unwrap_or_default()
+                            })
                         }),
                         source: field_join
                             .as_ref()
@@ -1593,11 +1767,19 @@ fn walk_story_chunks<T: ReadTxn>(
                 let text = shared_map_string(math, txn, "plainText")
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "[equation]".to_owned());
+                let omml = shared_map_string(math, txn, "ommlXml").unwrap_or_default();
+                let display = shared_map_string(math, txn, "display").as_deref() == Some("block");
+                let font_size = math_run_size(&omml);
                 paragraph_runs.push(RawRun {
-                    kind: RawRunKind::Text(text),
+                    kind: RawRunKind::Math {
+                        omml,
+                        display,
+                        fallback: text,
+                    },
                     formatting: RunFormatting {
                         italic: Some(true),
                         font_family: Some("Cambria Math".to_owned()),
+                        font_size,
                         hidden: mark_bool(attributes, "hidden"),
                         // Sentinel consumed by `stamp_logical_order`: a
                         // math fallback run gets no logical order.
@@ -1648,7 +1830,8 @@ fn walk_story_chunks<T: ReadTxn>(
                     paragraph_pm_start + 1 + u64::from(pm_offset),
                     env,
                     story_id,
-                ) else {
+                )?
+                else {
                     return Err(BridgeError::UnsupportedEmbed {
                         story: story_id.to_owned(),
                         index: story_index,
@@ -1693,12 +1876,15 @@ fn walk_story_chunks<T: ReadTxn>(
                         hyperlink: formatting.hyperlink.clone(),
                         inline_shape: Some(Box::new(block)),
                         inline_chart: None,
+                        inline_math: None,
+                        baseline_depth: None,
                         horizontal_rule: None,
                         is_insertion: formatting.is_insertion,
                         is_deletion: formatting.is_deletion,
                         change_author: formatting.change_author.clone(),
                         change_date: formatting.change_date.clone(),
                         change_revision_id: formatting.change_revision_id,
+                        revision_paint: formatting.revision_paint.clone(),
                         pm_start: None,
                         pm_end: None,
                     };
@@ -1756,7 +1942,7 @@ fn walk_story_chunks<T: ReadTxn>(
                     paragraph_pm_start + 1 + u64::from(paragraph_pm_units),
                     env,
                     story_id,
-                ) {
+                )? {
                     paragraph_drawings.push(DrawingMarker {
                         pm_offset: paragraph_pm_units,
                         story_index,
@@ -1799,7 +1985,8 @@ fn walk_story_chunks<T: ReadTxn>(
                     &values,
                     Some(paragraph_pm_start + 1 + u64::from(pm_offset)),
                     env,
-                ) else {
+                )?
+                else {
                     return Err(BridgeError::UnsupportedEmbed {
                         story: story_id.to_owned(),
                         index: story_index,
@@ -1823,6 +2010,13 @@ fn walk_story_chunks<T: ReadTxn>(
                         provenance.as_ref(),
                     ),
                 });
+                story_index += 1;
+                paragraph_pm_units += 1;
+                at_block_boundary = false;
+            }
+            Out::YMap(raw)
+                if shared_map_string(raw, txn, "_kind").as_deref() == Some(RAW_INLINE_KIND) =>
+            {
                 story_index += 1;
                 paragraph_pm_units += 1;
                 at_block_boundary = false;
@@ -1965,28 +2159,43 @@ pub fn yrsDocToLayoutBlocks(
     yrs_doc_to_layout_blocks(doc, story_id, env)
 }
 
+fn drawing_payload(json: &str, depth: usize) -> Result<Option<Value>, BridgeError> {
+    match docx_parse::json::reparse_scanned_model(json, depth) {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ docx_parse::ParseError::ResourceLimit { .. }) => {
+            Err(EditError::InvalidUpdate(error.to_string()).into())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// The display-only shape a legacy VML text box carries next to its verbatim markup.
 fn opaque_text_box(
     values: &HashMap<String, Any>,
     pm_start: u64,
     env: &RenderEnv,
     story_id: &str,
-) -> Option<ShapeBlock> {
+) -> Result<Option<ShapeBlock>, BridgeError> {
     // Pictures shown as runs already hold the drawing's source position.
     if !opaque_image_previews(values).is_empty() {
-        return None;
+        return Ok(None);
     }
     let Some(Any::String(source)) = values.get("textBoxJson") else {
-        return None;
+        return Ok(None);
     };
-    let value = serde_json::from_str::<Value>(&env.media.tokenized_json(source)).ok()?;
+    let source = env
+        .media
+        .tokenized_json(source, env.shape_styles.package_depth);
+    let Some(value) = drawing_payload(&source, env.shape_styles.package_depth)? else {
+        return Ok(None);
+    };
     if value.get("hidden").and_then(Value::as_bool) == Some(true) {
-        return None;
+        return Ok(None);
     }
     let projected =
         group_pictures::project(&value, story_id, &env.group_pictures, env.media_tokens);
     let rendered = projected.unwrap_or_else(|| group_pictures::raw_projection(&value));
-    shapes::lower_shape_json(&rendered, pm_start, env)
+    Ok(shapes::lower_shape_json(&rendered, pm_start, env))
 }
 
 fn opaque_image_previews(values: &HashMap<String, Any>) -> Vec<&HashMap<String, Any>> {
@@ -2000,37 +2209,45 @@ fn opaque_image_previews(values: &HashMap<String, Any>) -> Vec<&HashMap<String, 
     previews
 }
 
+fn revealed_field_text(
+    source: impl FnOnce() -> Option<String>,
+    projected_children: bool,
+    env: &RenderEnv,
+) -> Option<String> {
+    if !env.show_hidden_text {
+        return None;
+    }
+    let value =
+        docx_parse::json::reparse_scanned_model(&source()?, env.shape_styles.package_depth).ok()?;
+    crate::seed::nested_field_display_text(&value, projected_children)
+}
+
 /// The paragraph a field's paragraph joins because the field's code hides its mark, and the
 /// paragraphs in between, which the code hides whole; bound at seed time.
 fn field_code_join<T: ReadTxn>(
     field: &MapRef,
     txn: &T,
+    depth: usize,
 ) -> Option<(Vec<FieldCodeParagraph>, String)> {
     let target = shared_map_string(field, txn, "fieldCodeTarget")?;
-    let data = shared_map_string(field, txn, "fieldData")
-        .and_then(|data| serde_json::from_str::<Value>(&data).ok());
-    let code = data
-        .as_ref()
-        .and_then(|data| data.get("structuredCode"))
-        .and_then(|code| code.get("blocks"))
-        .and_then(Value::as_array);
+    let fields: Vec<Vec<CodeField>> = match shared_any(field, txn, "fieldCodeFields") {
+        Some(Any::Array(paragraphs)) => paragraphs
+            .iter()
+            .map(|fields| match fields {
+                Any::Array(fields) => fields.iter().filter_map(any_code_field).collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => copied_code_fields(field, txn, depth),
+    };
+    let mut fields = fields.into_iter();
     let hidden = match shared_any(field, txn, "fieldCodeMarks") {
         Some(Any::Array(ids)) => ids
             .iter()
             .filter_map(any_str)
-            .enumerate()
-            .map(|(index, id)| {
-                let mut fields = Vec::new();
-                if let Some(content) = code
-                    .and_then(|blocks| blocks.get(index))
-                    .and_then(|block| block.get("content"))
-                {
-                    nested_code_fields(content, &mut fields);
-                }
-                FieldCodeParagraph {
-                    id: id.to_owned(),
-                    fields,
-                }
+            .map(|id| FieldCodeParagraph {
+                id: id.to_owned(),
+                fields: fields.next().unwrap_or_default(),
             })
             .collect(),
         _ => Vec::new(),
@@ -2038,16 +2255,63 @@ fn field_code_join<T: ReadTxn>(
     Some((hidden, target))
 }
 
-fn nested_code_fields(value: &Value, fields: &mut Vec<Value>) {
+/// The fields of each hidden code paragraph, read from the copies of those paragraphs a field's
+/// data holds when its code paragraphs were bound without their fields.
+fn copied_code_fields<T: ReadTxn>(field: &MapRef, txn: &T, depth: usize) -> Vec<Vec<CodeField>> {
+    let data = shared_map_string(field, txn, "fieldData")
+        .and_then(|data| docx_parse::json::reparse_scanned_model::<Value>(&data, depth).ok());
+    let copies = data
+        .as_ref()
+        .and_then(|data| data.get("structuredCode"))
+        .and_then(|code| code.get("blocks"))
+        .and_then(Value::as_array);
+    copies
+        .into_iter()
+        .flatten()
+        .map(|block| {
+            let mut fields = Vec::new();
+            if let Some(content) = block.get("content") {
+                nested_code_fields(content, &mut fields);
+            }
+            fields
+        })
+        .collect()
+}
+
+/// A field's kind and instruction, as the seeds record each field of a hidden code paragraph.
+pub(crate) type CodeField = (String, String);
+
+/// The kind and instruction of a field value, or `None` for anything else.
+fn code_field(value: &Value) -> Option<CodeField> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "simpleField" | "complexField"))?;
+    let instruction = value.get("instruction").and_then(Value::as_str);
+    Some((kind.to_owned(), instruction.unwrap_or_default().to_owned()))
+}
+
+/// A field's kind and instruction as `fieldCodeFields` stores them.
+fn any_code_field(value: &Any) -> Option<CodeField> {
     match value {
-        Value::Object(object)
-            if matches!(
-                object.get("type").and_then(Value::as_str),
-                Some("simpleField" | "complexField")
-            ) =>
-        {
-            fields.push(value.clone());
-        }
+        Any::Array(parts) => match &parts[..] {
+            [kind, instruction] => {
+                Some((any_str(kind)?.to_owned(), any_str(instruction)?.to_owned()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The kind and instruction of each field a code paragraph's content holds, outermost first,
+/// in order.
+pub(crate) fn nested_code_fields(value: &Value, fields: &mut Vec<CodeField>) {
+    if let Some(field) = code_field(value) {
+        fields.push(field);
+        return;
+    }
+    match value {
         Value::Object(object) => {
             if let Some(content) = object
                 .get("structuredChildren")
@@ -2072,12 +2336,14 @@ fn joins_field_code_paragraphs(story_id: &str) -> bool {
     story_id.starts_with("hf:")
 }
 
+/// A hidden code paragraph and the fields it held when the field was bound.
 struct FieldCodeParagraph {
     id: String,
-    fields: Vec<Value>,
+    fields: Vec<CodeField>,
 }
 
 impl FieldCodeParagraph {
+    /// Whether the paragraph shows nothing but the fields it held when the field was bound.
     fn allows(&self, runs: &[RawRun], env: &RenderEnv) -> bool {
         let mut fields = self.fields.iter();
         runs.iter()
@@ -2086,9 +2352,13 @@ impl FieldCodeParagraph {
                 RawRunKind::Field {
                     source: Some(source),
                     ..
-                } => serde_json::from_str::<Value>(source)
-                    .ok()
-                    .is_some_and(|source| fields.any(|field| *field == source)),
+                } => docx_parse::json::reparse_scanned_model::<Value>(
+                    source,
+                    env.shape_styles.package_depth,
+                )
+                .ok()
+                .and_then(|source| code_field(&source))
+                .is_some_and(|source| fields.any(|field| *field == source)),
                 _ => false,
             })
     }
@@ -2098,6 +2368,7 @@ impl FieldCodeParagraph {
 struct FieldJoin {
     /// The last held paragraph, whose properties apply if the join is cut short.
     pilcrow: MapRef,
+    values: BTreeMap<String, Any>,
     attributes: Option<Attrs>,
     /// Each held paragraph's source and runs, relative to `pm_start`, with its run defaults
     /// applied.
@@ -2122,7 +2393,7 @@ impl FieldJoin {
         list_state: &mut ListState,
         map: &mut preview::LoweringOutput,
         story_slot: u32,
-        cell_edges: CellEdges,
+        cell_edges: CellEdges<'_>,
         opaque_sequences: &mut BTreeSet<String>,
         revealable: &mut Option<Vec<LayoutBlock>>,
     ) -> Vec<LayoutBlock> {
@@ -2130,6 +2401,7 @@ impl FieldJoin {
             Vec::new(),
             Vec::new(),
             &self.pilcrow,
+            &self.values,
             self.attributes.as_ref(),
             txn,
             story_id,
@@ -2145,10 +2417,11 @@ impl FieldJoin {
         );
         suppress_cell_edge_spacing(
             &mut blocks,
-            &pilcrow_values(&self.pilcrow, txn),
+            &self.values,
             CellEdges {
                 before: cell_edges.before && self.story_start == 0,
                 after: cell_edges.after,
+                ..cell_edges
             },
         );
         blocks
@@ -2205,14 +2478,135 @@ fn note_ref_label(id: f64) -> String {
 const UNAVAILABLE_TABLE_NODE_SIZE: u64 = 2;
 
 #[allow(clippy::too_many_arguments)]
+fn suppress_hidden_cell_mark<T: ReadTxn>(
+    txn: &T,
+    story: &str,
+    stories: &mut StoryWalk,
+    CellProperties { table, row, cell }: CellProperties<'_>,
+    chunks: &[yrs::types::text::Diff<YChange>],
+    comments: &CommentIntervals,
+    local: &local::LocalLowering,
+    blocks: &mut [LayoutBlock],
+) {
+    use crate::format::RPR_CHANGE;
+    use crate::structured::source::InlineSource;
+
+    let ([chunk], [LayoutBlock::Paragraph(paragraph)]) = (chunks, blocks) else {
+        return;
+    };
+    let Out::YMap(mark) = &chunk.insert else {
+        return;
+    };
+    let Some(attrs) = paragraph.attrs.as_mut() else {
+        return;
+    };
+    let hide_mark = cell
+        .get("_originalFormatting")
+        .and_then(any_map)
+        .and_then(|format| map_bool(format, "hideMark"));
+    let present = |value: Option<&Any>| value.is_some_and(|value| !is_nullish(value));
+    if hide_mark != Some(true)
+        || !matches!(
+            cell.get("textDirection").and_then(any_str),
+            None | Some("lrTb")
+        )
+        || table.get("tblPrChange").is_some_and(|change| match change {
+            Any::Array(changes) => !changes.is_empty(),
+            _ => !is_nullish(change),
+        })
+        || ["trIns", "trDel", "trPrChange"]
+            .iter()
+            .any(|key| present(row.get(*key)))
+        || ["cellMarker", "tcPrChange"]
+            .iter()
+            .any(|key| present(cell.get(*key)))
+        || !is_pilcrow(mark, txn)
+        || !paragraph.runs.is_empty()
+        || !comments.boundaries.is_empty()
+        || attrs.num_pr.is_some()
+        || attrs.list_marker.is_some()
+        || attrs.borders.is_some()
+        || attrs.shading.is_some()
+    {
+        return;
+    }
+    let excluded = [
+        "bookmarks",
+        "numPr",
+        "borders",
+        "shading",
+        "pPrChange",
+        "pPrIns",
+        "pPrDel",
+        RPR_CHANGE,
+    ];
+    let revisions = [INS, DEL, RPR_CHANGE];
+    if excluded
+        .iter()
+        .any(|key| present(shared_any(mark, txn, key).as_ref()))
+        || revisions
+            .iter()
+            .any(|key| attribute(chunk.attributes.as_deref(), key).is_some())
+        || shared_any(mark, txn, "defaultTextFormatting")
+            .as_ref()
+            .and_then(any_map)
+            .is_some_and(|format| revisions.iter().any(|key| present(format.get(*key))))
+    {
+        return;
+    }
+    if let Some(Any::Array(runs)) = shared_any(mark, txn, "_originalRunBoundaries")
+        && runs.iter().any(|run| {
+            any_map(run)
+                .and_then(|run| run.get("text"))
+                .and_then(any_str)
+                == Some("")
+        })
+    {
+        return;
+    }
+    if stories.has_raw_inlines(txn, story) {
+        return;
+    }
+    if let Some(source) = local.source.upgrade() {
+        let provenance = &source.read().provenance;
+        if provenance.raw_blocks.contains_key(story)
+            || provenance.by_story.get(story).is_some_and(|(inline, _)| {
+                inline.iter().any(|&index| {
+                    let record = &provenance.inline[index];
+                    matches!(record.content, InlineSource::Omitted { .. })
+                        && record
+                            .pin
+                            .position
+                            .as_ref()
+                            .and_then(|at| sticky_offset(at, txn))
+                            .is_some()
+                })
+            })
+        {
+            return;
+        }
+    }
+    attrs.suppress_empty_paragraph_height = Some(true);
+    let spacing = attrs.spacing.get_or_insert_default();
+    spacing.before = Some(0.0);
+    spacing.after = Some(0.0);
+    spacing.before_lines = Some(0.0);
+    spacing.after_lines = Some(0.0);
+    spacing.line = Some(0.0);
+    spacing.line_rule = Some("exact".to_owned());
+    spacing.line_unit = Some("px".to_owned());
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_table<T: ReadTxn>(
     payload: &crate::unavailable_tables::TablePayload,
     txn: &T,
     parent_story: &str,
     story_index: u32,
     pm_start: u64,
+    inside_cell: bool,
     env: &RenderEnv,
-    active_stories: &mut BTreeSet<String>,
+    stories: &mut StoryWalk,
     list_state: &mut ListState,
     map: &mut preview::LoweringOutput,
     opaque_sequences: &mut BTreeSet<String>,
@@ -2271,11 +2665,33 @@ fn lower_table<T: ReadTxn>(
 
     let original = tbl_pr.get("_originalFormatting").and_then(any_map);
     let table_margins = tbl_pr.get("cellMargins").and_then(any_map);
-    let default_margins = style_cell_margins(tbl_pr, env, local.source.upgrade().as_deref());
+    let source = local.source.upgrade();
+    let default_margins = style_cell_margins(tbl_pr, env, source.as_deref());
+    let style_source = source.as_ref().filter(|_| original.is_none());
+    let style = style_source.map(|source| {
+        let theme = (!env.theme_colors.is_empty())
+            .then(|| serde_json::json!({ "colorScheme": env.theme_colors }));
+        source.unseeded_table_style(unseeded_style_table(tbl_pr, grid, row_values), theme)
+    });
+    let mut cell_text = style
+        .as_ref()
+        .filter(|style| style.styled())
+        .and(style_source.cloned())
+        .map(|source| {
+            cell_text::CellText::new(
+                crate::seed::CellTextStyle::new(source),
+                env.font_theme.as_ref(),
+            )
+        });
+    let contextual_styles = source
+        .as_deref()
+        .filter(|_| original.is_some() || cell_text.is_some());
     let grid_widths: Vec<Option<f64>> = grid.iter().map(any_number).collect();
     let total_grid_width: f64 = grid_widths.iter().flatten().sum();
     let mut column_row_ends = vec![0usize; grid_widths.len()];
     let mut rows = Vec::with_capacity(row_values.len());
+    let mut excluded_rows = Vec::with_capacity(row_values.len());
+    let mut vertical_merge_end = 0;
     let mut row_pm_start = pm_start + 1;
 
     for (row_index, row_value) in row_values.iter().enumerate() {
@@ -2323,6 +2739,7 @@ fn lower_table<T: ReadTxn>(
         };
 
         let mut cells = Vec::with_capacity(cell_values.len());
+        let mut has_vertical_merge = row_index < vertical_merge_end;
         let mut cell_pm_start = row_pm_start + 1;
         let mut column = grid_before.unwrap_or(0) as usize;
         for (cell_index, cell_value) in cell_values.iter().enumerate() {
@@ -2347,24 +2764,63 @@ fn lower_table<T: ReadTxn>(
                     format!("row {row_index} cell {cell_index} is missing story"),
                 )
             })?;
+            while column_row_ends
+                .get(column)
+                .is_some_and(|end| *end > row_index)
+            {
+                column += 1;
+            }
+            let col_span = map_number(tc_pr, "colspan").map(|span| span.min(16_384.0));
+            let row_span = map_number(tc_pr, "rowspan");
+            let rowspan = row_span.unwrap_or(1.0) as usize;
+            let v_merge = tc_pr
+                .get("_originalFormatting")
+                .and_then(any_map)
+                .and_then(|formatting| formatting.get("vMerge"))
+                .and_then(any_str);
+            has_vertical_merge |= matches!(v_merge, Some("restart" | "continue"));
+            if rowspan > 1 {
+                has_vertical_merge = true;
+                vertical_merge_end = vertical_merge_end.max(row_index.saturating_add(rowspan));
+            }
+            let colspan = col_span.unwrap_or(1.0) as usize;
             let cell_edges = CellEdges {
                 before: true,
                 after: true,
+                inside_cell: true,
+                contextual_styles,
             };
-            let (mut blocks, content_size) = if crate::story_text(txn, &cell_story).is_some() {
-                lower_story(
+            let outer_cell_text = cell_text
+                .take()
+                .zip(style.as_ref())
+                .map(|(mut text, style)| {
+                    let start = column.saturating_sub(grid_before.unwrap_or(0) as usize);
+                    text.enter(
+                        cell_story.clone(),
+                        style.cell_text(row_index, start, start + colspan),
+                    );
+                    local.cell_text.replace(text)
+                });
+            let lowered = if crate::story_text(txn, &cell_story).is_some() {
+                lower_story_with_preview(
                     txn,
                     &cell_story,
                     env,
                     cell_pm_start + 1,
-                    active_stories,
+                    stories,
                     list_state,
                     cell_edges,
                     map,
                     opaque_sequences,
                     revealable,
                     local,
-                )?
+                    None,
+                    (!inside_cell).then_some(CellProperties {
+                        table: tbl_pr,
+                        row: tr_pr,
+                        cell: tc_pr,
+                    }),
+                )
             } else {
                 local.block(true);
                 let cell = crate::empty_cells::EmptyCell::new(&cell_story);
@@ -2374,15 +2830,19 @@ fn lower_table<T: ReadTxn>(
                     &cell_story,
                     env,
                     cell_pm_start + 1,
-                    active_stories,
+                    stories,
                     list_state,
                     cell_edges,
                     map,
                     opaque_sequences,
                     revealable,
                     local,
-                )?
+                )
             };
+            if let Some(outer) = outer_cell_text {
+                cell_text = std::mem::replace(&mut local.cell_text, outer);
+            }
+            let (mut blocks, content_size) = lowered?;
 
             for block in &mut blocks {
                 if let LayoutBlock::Paragraph(paragraph) = block
@@ -2396,15 +2856,33 @@ fn lower_table<T: ReadTxn>(
                     }
                 }
             }
-            while column_row_ends
-                .get(column)
-                .is_some_and(|end| *end > row_index)
-            {
-                column += 1;
-            }
-            let col_span = map_number(tc_pr, "colspan").map(|span| span.min(16_384.0));
-            let row_span = map_number(tc_pr, "rowspan");
-            let colspan = col_span.unwrap_or(1.0) as usize;
+            let style_cell = style.as_ref().map(|style| {
+                let start = column.saturating_sub(grid_before.unwrap_or(0) as usize);
+                style.cell(
+                    row_index,
+                    start,
+                    start + colspan,
+                    row_span.unwrap_or(1.0) as usize,
+                )
+            });
+            let style_background = style_cell
+                .as_ref()
+                .and_then(|(_, background)| background.clone());
+            let style_borders = style_cell
+                .and_then(|(borders, _)| borders)
+                .map(|mut borders| {
+                    if let (Some(sides), Some(Value::Object(own))) = (
+                        borders.as_object_mut(),
+                        tc_pr.get("borders").and_then(any_json),
+                    ) {
+                        sides.extend(own);
+                    }
+                    borders
+                })
+                .and_then(|borders| {
+                    crate::session::args::json_to_any(&serde_json::json!({ "borders": borders }))
+                        .ok()
+                });
             let width_type = map_string(tc_pr, "widthType");
             let width_value = map_number(tc_pr, "width");
             let authored_width = tc_pr
@@ -2431,7 +2909,9 @@ fn lower_table<T: ReadTxn>(
                         _ => None,
                     }
                 });
-            let background = map_string(tc_pr, "backgroundColor").map(|value| format!("#{value}"));
+            let background = map_string(tc_pr, "backgroundColor")
+                .or(style_background)
+                .map(|value| format!("#{value}"));
             for block in &mut blocks {
                 if let LayoutBlock::Paragraph(paragraph) = block {
                     resolve_paragraph_auto_text_color(paragraph, background.as_deref(), None);
@@ -2455,25 +2935,24 @@ fn lower_table<T: ReadTxn>(
                 max_content_width: None,
                 vertical_align: map_string(tc_pr, "verticalAlign"),
                 background,
-                borders: lower_cell_borders(tc_pr, env),
+                borders: match style_borders.as_ref().and_then(any_map) {
+                    Some(merged) => lower_cell_borders(merged, env),
+                    None => lower_cell_borders(tc_pr, env),
+                },
                 padding: Some(lower_cell_padding(tc_pr, table_margins, default_margins)),
                 no_wrap: (map_bool(tc_pr, "noWrap") == Some(true)).then_some(true),
                 tracked_marker: tc_pr.get("cellMarker").and_then(any_json),
-                merge_continuation: tc_pr
-                    .get("_originalFormatting")
-                    .and_then(any_map)
-                    .and_then(|formatting| map_string(formatting, "vMerge"))
-                    .is_some_and(|merge| merge == "continue")
-                    .then_some(true),
+                merge_continuation: (v_merge == Some("continue")).then_some(true),
             });
             for end in column_row_ends.iter_mut().skip(column).take(colspan) {
-                *end = row_index.saturating_add(row_span.unwrap_or(1.0) as usize);
+                *end = row_index.saturating_add(rowspan);
             }
             column = column.saturating_add(colspan);
             cell_pm_start += content_size + 2;
         }
 
         let row_node_size = cell_pm_start + 1 - row_pm_start;
+        excluded_rows.push(has_vertical_merge);
         rows.push(TableRow {
             id: BlockId::Str(format!("{table_id}:r{row_index}")),
             cells,
@@ -2573,6 +3052,39 @@ fn lower_table<T: ReadTxn>(
     if !env.show_hidden_text {
         docx_layout::table_grid::drop_hidden_rows(&mut block);
     }
+    if !inside_cell {
+        for (index, row) in block.rows.iter_mut().enumerate() {
+            let source_index = row.source_row.map_or(index, |source| source as usize);
+            if excluded_rows.get(source_index).copied().unwrap_or(true)
+                || !matches!(row.height_rule.as_deref(), None | Some("auto" | "atLeast"))
+                || (row.height_rule.as_deref() == Some("auto") && row.height.is_some())
+                || row.cells.iter().any(|cell| {
+                    !matches!(cell.text_direction.as_deref(), None | Some("lr" | "lrTb"))
+                })
+            {
+                continue;
+            }
+            let (top, bottom) = row
+                .cells
+                .iter()
+                .filter_map(|cell| cell.padding.as_ref())
+                .fold((0.0_f64, 0.0_f64), |(top, bottom), padding| {
+                    (top.max(padding.top), bottom.max(padding.bottom))
+                });
+            for padding in row
+                .cells
+                .iter_mut()
+                .filter_map(|cell| cell.padding.as_mut())
+            {
+                if padding.top < top {
+                    padding.top = top;
+                }
+                if padding.bottom < bottom {
+                    padding.bottom = bottom;
+                }
+            }
+        }
+    }
     Ok((block, node_size))
 }
 
@@ -2582,13 +3094,22 @@ fn table_look_first_column(tbl_pr: &std::collections::HashMap<String, Any>) -> b
     let Some(look) = tbl_pr.get("look").and_then(any_map) else {
         return false;
     };
-    map_bool(look, "firstColumn")
-        .or_else(|| {
-            map_string(look, "value")
-                .and_then(|value| u32::from_str_radix(value.trim(), 16).ok())
-                .map(|bits| bits & 0x0080 != 0)
-        })
-        .unwrap_or(false)
+    let named = [
+        "firstRow",
+        "lastRow",
+        "firstColumn",
+        "lastColumn",
+        "noHBand",
+        "noVBand",
+    ]
+    .into_iter()
+    .any(|key| map_bool(look, key).is_some());
+    if named {
+        return map_bool(look, "firstColumn") == Some(true);
+    }
+    map_string(look, "value")
+        .and_then(|value| u32::from_str_radix(value.trim(), 16).ok())
+        .is_some_and(|bits| bits & 0x0080 != 0)
 }
 
 fn resolve_paragraph_auto_text_color(
@@ -2642,7 +3163,8 @@ fn resolve_auto_text_color(
 fn automatic_text_needs_white(color: &str) -> bool {
     let Some(value) = color
         .strip_prefix('#')
-        .filter(|value| value.len() == 6)
+        .filter(|value| matches!(value.len(), 6 | 8))
+        .and_then(|value| value.get(..6))
         .and_then(|value| u32::from_str_radix(value, 16).ok())
     else {
         return false;
@@ -2855,12 +3377,15 @@ fn lower_image_values(
         hyperlink: None,
         inline_shape: None,
         inline_chart: None,
+        inline_math: None,
+        baseline_depth: None,
         horizontal_rule: map_bool(values, "horizontalRule").filter(|rule| *rule),
         is_insertion: formatting.is_insertion,
         is_deletion: formatting.is_deletion,
         change_author: formatting.change_author.clone(),
         change_date: formatting.change_date.clone(),
         change_revision_id: formatting.change_revision_id,
+        revision_paint: formatting.revision_paint.clone(),
         pm_start: None,
         pm_end: None,
     }
@@ -2926,7 +3451,10 @@ fn preset_geometry(shape_type: &str) -> Option<Vec<Value>> {
     })
 }
 
-fn shape_fill(values: &std::collections::HashMap<String, Any>) -> Option<Value> {
+fn shape_fill(
+    values: &std::collections::HashMap<String, Any>,
+    depth: usize,
+) -> Result<Value, BridgeError> {
     let fill_type = map_string(values, "fillType").unwrap_or_else(|| "solid".to_owned());
     let color = map_string(values, "fillColor");
     let mut fill = JsonMap::new();
@@ -2942,13 +3470,12 @@ fn shape_fill(values: &std::collections::HashMap<String, Any>) -> Option<Value> 
             fill.insert("gradientAngle".to_owned(), Value::from(value));
         }
         if let Some(stops) = map_string(values, "gradientStops")
-            .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-            .filter(Value::is_array)
+            && let Some(stops) = drawing_payload(&stops, depth)?.filter(Value::is_array)
         {
             fill.insert("gradientStops".to_owned(), stops);
         }
     }
-    Some(Value::Object(fill))
+    Ok(Value::Object(fill))
 }
 
 fn shape_stroke(values: &std::collections::HashMap<String, Any>) -> Option<Value> {
@@ -3003,35 +3530,39 @@ fn lower_shape_block<T: ReadTxn>(
     pm_start: u64,
     env: &RenderEnv,
     story_id: &str,
-) -> Option<(ShapeBlock, bool, Option<DrawingProvenance>)> {
+) -> Result<Option<(ShapeBlock, bool, Option<DrawingProvenance>)>, BridgeError> {
     let values = shared_values(shape, txn);
-    if let Some((block, text_box, provenance)) = values
-        .get("shapeJson")
-        .and_then(|value| match value {
-            Any::String(source) => Some(env.media.tokenized_json(source)),
-            _ => None,
-        })
-        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-        .and_then(|value| {
-            let provenance = shape_drawing_provenance(&value);
-            let projected =
-                group_pictures::project(&value, story_id, &env.group_pictures, env.media_tokens);
-            let rendered = projected.unwrap_or_else(|| group_pictures::raw_projection(&value));
-            let text_box = rendered.get("textBox").and_then(Value::as_bool) == Some(true)
-                || rendered.get("shapeType").and_then(Value::as_str) == Some("textBox");
-            shapes::lower_shape_json(&rendered, pm_start, env)
-                .map(|block| (block, text_box, provenance))
-        })
-    {
-        return Some((block, text_box, provenance));
+    let value = match values.get("shapeJson") {
+        Some(Any::String(source)) => {
+            let source = env
+                .media
+                .tokenized_json(source, env.shape_styles.package_depth);
+            drawing_payload(&source, env.shape_styles.package_depth)?
+        }
+        _ => None,
+    };
+    if let Some((block, text_box, provenance)) = value.and_then(|value| {
+        let provenance = shape_drawing_provenance(&value);
+        let projected =
+            group_pictures::project(&value, story_id, &env.group_pictures, env.media_tokens);
+        let rendered = projected.unwrap_or_else(|| group_pictures::raw_projection(&value));
+        let text_box = rendered.get("textBox").and_then(Value::as_bool) == Some(true)
+            || rendered.get("shapeType").and_then(Value::as_str) == Some("textBox");
+        shapes::lower_shape_json(&rendered, pm_start, env)
+            .map(|block| (block, text_box, provenance))
+    }) {
+        return Ok(Some((block, text_box, provenance)));
     }
     let shape_type = map_string(&values, "shapeType").unwrap_or_else(|| "rect".to_owned());
-    let geometry_path = values
+    let Some(geometry_path) = values
         .get("geometryPath")
         .and_then(any_json)
         .and_then(|value| value.as_array().cloned())
         .filter(|value| !value.is_empty())
-        .or_else(|| preset_geometry(&shape_type))?;
+        .or_else(|| preset_geometry(&shape_type))
+    else {
+        return Ok(None);
+    };
     let (width, height) = constrain_to_page(
         map_number(&values, "width")
             .filter(|value| *value != 0.0)
@@ -3042,13 +3573,13 @@ fn lower_shape_block<T: ReadTxn>(
         env,
     );
     let text_box = map_bool(&values, "textBox") == Some(true) || shape_type == "textBox";
-    Some((
+    Ok(Some((
         ShapeBlock {
             sdt_groups: None,
             id: BlockId::Str(format!("shape:{pm_start}")),
             shape_type,
             geometry_path,
-            fill: shape_fill(&values),
+            fill: Some(shape_fill(&values, env.shape_styles.package_depth)?),
             stroke: shape_stroke(&values),
             transform: shape_transform(&values),
             width,
@@ -3078,7 +3609,7 @@ fn lower_shape_block<T: ReadTxn>(
         },
         text_box,
         None,
-    ))
+    )))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3245,7 +3776,7 @@ fn chart_drawing_anchored(chart: &Value) -> bool {
             .get("wrap")
             .and_then(|wrap| wrap.get("type"))
             .and_then(Value::as_str)
-            .is_some_and(|wrap_type| wrap_type != "inline")
+            .is_some_and(|wrap_type| !inline_wrap(Some(wrap_type)))
 }
 
 /// Replaces `+mj-*` and `+mn-*` typefaces in a chart's layout copy with the
@@ -3273,9 +3804,13 @@ fn lower_chart_block(
     values: &std::collections::HashMap<String, Any>,
     pm_start: Option<u64>,
     env: &RenderEnv,
-) -> Option<ChartBlock> {
-    let mut chart = map_string(values, "chartJson")
-        .and_then(|value| serde_json::from_str::<Value>(&value).ok())?;
+) -> Result<Option<ChartBlock>, BridgeError> {
+    let Some(json) = map_string(values, "chartJson") else {
+        return Ok(None);
+    };
+    let Some(mut chart) = drawing_payload(&json, env.shape_styles.package_depth)? else {
+        return Ok(None);
+    };
     resolve_chart_theme_fonts(&mut chart, env.font_theme.as_ref());
     let (width, height) = constrain_to_page(
         map_number(values, "width")
@@ -3286,7 +3821,7 @@ fn lower_chart_block(
             .unwrap_or(220.0),
         env,
     );
-    Some(ChartBlock {
+    Ok(Some(ChartBlock {
         sdt_groups: None,
         id: BlockId::Str(
             pm_start
@@ -3305,7 +3840,7 @@ fn lower_chart_block(
         doc_end: pm_start.map(|start| (start + 1) as f64),
         pm_start: pm_start.map(|start| start as f64),
         pm_end: pm_start.map(|start| (start + 1) as f64),
-    })
+    }))
 }
 
 fn repeating_sdt_item(raw: Option<&str>) -> Option<bool> {
@@ -3414,9 +3949,11 @@ fn inherit_inline_revision(runs: &mut [RawRun], attrs: Option<&Attrs>, env: &Ren
             run.formatting.change_revision_id = inherited.change_revision_id;
             run.formatting.change_author = inherited.change_author.clone();
             run.formatting.change_date = inherited.change_date.clone();
+            run.formatting.revision_paint = inherited.revision_paint.clone();
             if let RawRunKind::Image(image) = &mut run.kind {
                 image.is_insertion = inherited.is_insertion;
                 image.is_deletion = inherited.is_deletion;
+                image.revision_paint = inherited.revision_paint.clone();
                 image.change_revision_id = inherited.change_revision_id;
                 image.change_author = inherited.change_author.clone();
                 image.change_date = inherited.change_date.clone();
@@ -3597,9 +4134,18 @@ fn lower_inline_sdt_values(
                         raw_type: (field_type != mapped_type).then_some(field_type),
                         instruction,
                         fallback: Some(
-                            payload
-                                .and_then(|payload| map_string(payload, "displayText"))
-                                .unwrap_or_default(),
+                            revealed_field_text(
+                                || payload.and_then(|payload| map_string(payload, "fieldData")),
+                                payload.is_some_and(|payload| {
+                                    payload.contains_key("resultProjection")
+                                }),
+                                env,
+                            )
+                            .unwrap_or_else(|| {
+                                payload
+                                    .and_then(|payload| map_string(payload, "displayText"))
+                                    .unwrap_or_default()
+                            }),
                         ),
                         source: payload.and_then(|payload| map_string(payload, "fieldData")),
                         locked: payload
@@ -3624,15 +4170,29 @@ fn lower_inline_sdt_values(
                     .and_then(|payload| map_string(payload, "plainText"))
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "[equation]".to_owned());
+                let omml = payload
+                    .and_then(|payload| map_string(payload, "ommlXml"))
+                    .unwrap_or_default();
+                let display = payload
+                    .and_then(|payload| map_string(payload, "display"))
+                    .as_deref()
+                    == Some("block");
+                let font_size = math_run_size(&omml).or(formatting.font_size);
                 runs.push(RawRun {
-                    kind: RawRunKind::Text(text),
+                    kind: RawRunKind::Math {
+                        omml,
+                        display,
+                        fallback: text,
+                    },
                     formatting: RunFormatting {
                         italic: Some(true),
                         font_family: Some("Cambria Math".to_owned()),
+                        font_size,
                         logical_order: Some(u64::MAX),
                         is_insertion: formatting.is_insertion,
                         is_deletion: formatting.is_deletion,
                         change_revision_id: formatting.change_revision_id,
+                        revision_paint: formatting.revision_paint.clone(),
                         change_author: formatting.change_author,
                         change_date: formatting.change_date,
                         ..RunFormatting::default()
@@ -3793,6 +4353,51 @@ fn style_cell_margins(
     DefaultCellMargins(sides.map(|side| side.unwrap_or(0.0)))
 }
 
+/// A table the seed never projected, in the parsed model shape its style resolution reads.
+fn unseeded_style_table(
+    tbl_pr: &std::collections::HashMap<String, Any>,
+    grid: &[Any],
+    rows: &[Any],
+) -> Value {
+    let formatting: serde_json::Map<String, Value> = ["styleId", "look", "bidi", "borders"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), tbl_pr.get(key).and_then(any_json)?)))
+        .collect();
+    let rows: Vec<Value> = rows
+        .iter()
+        .filter_map(any_map)
+        .map(|row| {
+            let formatting = row
+                .get("trPr")
+                .and_then(any_map)
+                .and_then(|tr_pr| tr_pr.get("_originalFormatting"))
+                .and_then(any_json)
+                .unwrap_or_else(|| Value::Object(Default::default()));
+            let cells: Vec<Value> = match row.get("cells") {
+                Some(Any::Array(cells)) => cells
+                    .iter()
+                    .filter_map(any_map)
+                    .map(|cell| {
+                        let span = cell
+                            .get("tcPr")
+                            .and_then(any_map)
+                            .and_then(|tc_pr| map_number(tc_pr, "colspan"))
+                            .unwrap_or(1.0);
+                        serde_json::json!({ "formatting": { "gridSpan": span } })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            serde_json::json!({ "formatting": formatting, "cells": cells })
+        })
+        .collect();
+    let widths: Vec<Value> = grid
+        .iter()
+        .map(|width| any_number(width).map_or(Value::Null, Value::from))
+        .collect();
+    serde_json::json!({ "formatting": formatting, "columnWidths": widths, "rows": rows })
+}
+
 fn lower_cell_borders(
     tc_pr: &std::collections::HashMap<String, Any>,
     env: &RenderEnv,
@@ -3914,6 +4519,13 @@ enum RawRunKind {
         nested_sequences: Vec<String>,
     },
     Reserved(docx_layout::types::ReservedRun),
+    /// OMML equation, resolved to an inline image or its plain text once the
+    /// paragraph's default font size is known.
+    Math {
+        omml: String,
+        display: bool,
+        fallback: String,
+    },
 }
 
 /// One run before coalescing and before its position is made absolute.
@@ -4342,12 +4954,15 @@ fn inline_drawing_run(drawing: DrawingMarker, show_hidden_text: bool) -> RawRun 
         hyperlink: formatting.hyperlink.clone(),
         inline_shape,
         inline_chart,
+        inline_math: None,
+        baseline_depth: None,
         horizontal_rule: None,
         is_insertion: formatting.is_insertion,
         is_deletion: formatting.is_deletion,
         change_author: formatting.change_author.clone(),
         change_date: formatting.change_date.clone(),
         change_revision_id: formatting.change_revision_id,
+        revision_paint: formatting.revision_paint.clone(),
         pm_start: None,
         pm_end: None,
     };
@@ -4467,6 +5082,7 @@ fn flush_paragraph_parts<T: ReadTxn>(
     mut raw_runs: Vec<RawRun>,
     mut drawings: Vec<DrawingMarker>,
     pilcrow: &MapRef,
+    values: &BTreeMap<String, Any>,
     pilcrow_attributes: Option<&Attrs>,
     txn: &T,
     story_id: &str,
@@ -4533,9 +5149,8 @@ fn flush_paragraph_parts<T: ReadTxn>(
     if drawings.is_empty() {
         let mut paragraph = flush_paragraph(
             raw_runs,
-            pilcrow,
+            values,
             pilcrow_attributes,
-            txn,
             story_id,
             env,
             paragraph_pm_start,
@@ -4555,8 +5170,8 @@ fn flush_paragraph_parts<T: ReadTxn>(
             && (hides_mark
                 || (!env.show_hidden_text
                     && mark_bool(pilcrow_attributes, "hidden").or_else(|| {
-                        shared_any(pilcrow, txn, "defaultTextFormatting")
-                            .as_ref()
+                        values
+                            .get("defaultTextFormatting")
                             .and_then(any_map)
                             .and_then(|defaults| map_bool(defaults, "hidden"))
                     }) == Some(true)))
@@ -4581,9 +5196,8 @@ fn flush_paragraph_parts<T: ReadTxn>(
             blocks.push(LayoutBlock::Paragraph(split_part(
                 flush_paragraph(
                     segment,
-                    pilcrow,
+                    values,
                     pilcrow_attributes,
-                    txn,
                     story_id,
                     env,
                     paragraph_pm_start + u64::from(segment_start),
@@ -4608,9 +5222,8 @@ fn flush_paragraph_parts<T: ReadTxn>(
         blocks.push(LayoutBlock::Paragraph(split_part(
             flush_paragraph(
                 raw_runs,
-                pilcrow,
+                values,
                 pilcrow_attributes,
-                txn,
                 story_id,
                 env,
                 paragraph_pm_start + u64::from(segment_start),
@@ -4631,9 +5244,8 @@ fn flush_paragraph_parts<T: ReadTxn>(
         // A preview that hides every drawing leaves the paragraph itself.
         revealed.push(LayoutBlock::Paragraph(flush_paragraph(
             Vec::new(),
-            pilcrow,
+            values,
             pilcrow_attributes,
-            txn,
             story_id,
             env,
             paragraph_pm_start,
@@ -4675,11 +5287,10 @@ thread_local! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_paragraph<T: ReadTxn>(
+fn flush_paragraph(
     mut raw_runs: Vec<RawRun>,
-    pilcrow: &MapRef,
+    values: &BTreeMap<String, Any>,
     pilcrow_attributes: Option<&Attrs>,
-    txn: &T,
     story_id: &str,
     env: &RenderEnv,
     paragraph_pm_start: u64,
@@ -4690,15 +5301,14 @@ fn flush_paragraph<T: ReadTxn>(
 ) -> ParagraphBlock {
     #[cfg(test)]
     PARAGRAPHS_FLUSHED.with(|flushed| flushed.set(flushed.get() + 1));
-    let values = pilcrow_values(pilcrow, txn);
     let para_id = value_string(values.get("paraId")).unwrap_or_default();
     let generated_prefix = format!("{story_id}:p");
     let para_id_is_generated = para_id
         .strip_prefix(&generated_prefix)
         .is_some_and(|suffix| suffix.parse::<usize>().is_ok());
-    let style_id = paragraph_style_id(&values);
-    let chain_size = paragraph_chain_size(env, &values);
-    let defaults = paragraph_run_defaults(&values, chain_size, env);
+    let style_id = paragraph_style_id(values);
+    let chain_size = paragraph_chain_size(env, values);
+    let defaults = paragraph_run_defaults(values, chain_size, env);
     let semantic_toc = style_id
         .as_ref()
         .is_some_and(|id| env.toc_style_ids.contains(id));
@@ -4722,6 +5332,19 @@ fn flush_paragraph<T: ReadTxn>(
             );
         }
         apply_run_defaults(&mut run.formatting, &defaults);
+        if let RawRunKind::Math {
+            omml,
+            display,
+            fallback,
+        } = &mut run.kind
+        {
+            run.kind = lower_math_kind(
+                omml,
+                *display,
+                std::mem::take(fallback),
+                run.formatting.font_size,
+            );
+        }
     }
     if toc_entry {
         clamp_toc_auxiliary_sizes(&mut raw_runs, defaults.font_size);
@@ -4762,7 +5385,7 @@ fn flush_paragraph<T: ReadTxn>(
         .collect();
     let can_start_page = story_id == "body" || story_id.starts_with("body:");
     let mut attrs =
-        lower_paragraph_attrs(&values, pilcrow_attributes, env, list_state, can_start_page);
+        lower_paragraph_attrs(values, pilcrow_attributes, env, list_state, can_start_page);
     attrs.leading_inline_box = leading_box.map(|size| docx_layout::types::LeadingInlineBox {
         width: size.width * 96.0 / 72.0,
         height: size.height * 96.0 / 72.0,
@@ -4792,6 +5415,20 @@ fn flush_paragraph<T: ReadTxn>(
     };
     resolve_paragraph_auto_text_color(&mut paragraph, None, None);
     paragraph
+}
+
+/// The styled cell paragraph whose pilcrow is the first one in `chunks`.
+fn next_cell_paragraph<T: ReadTxn>(
+    cell: &cell_text::CellText,
+    story_id: &str,
+    chunks: &[yrs::types::text::Diff<YChange>],
+    txn: &T,
+) -> Option<cell_text::CellParagraph> {
+    let values = chunks.iter().find_map(|diff| match &diff.insert {
+        Out::YMap(pilcrow) if is_pilcrow(pilcrow, txn) => Some(pilcrow_values(pilcrow, txn)),
+        _ => None,
+    })?;
+    cell_text::CellParagraph::new(cell, story_id, values)
 }
 
 fn pilcrow_values<T: ReadTxn>(pilcrow: &MapRef, txn: &T) -> BTreeMap<String, Any> {
@@ -5109,6 +5746,13 @@ fn raw_run_to_layout(raw: RawRun, paragraph_pm_start: u64) -> Run {
             pm_end,
             inline_sdt_widget: raw.inline_sdt_widget,
         }),
+        RawRunKind::Math { fallback, .. } => Run::Text(TextRun {
+            fmt: raw.formatting,
+            text: fallback,
+            pm_start,
+            pm_end,
+            inline_sdt_widget: raw.inline_sdt_widget,
+        }),
         RawRunKind::Text(text) => {
             let mut fmt = raw.formatting;
             let text = symbol_display_run(&mut fmt, text);
@@ -5205,6 +5849,7 @@ fn lower_run_formatting(attributes: Option<&Attrs>, env: &RenderEnv) -> RunForma
                             author,
                             date,
                             kind: docx_layout::display_list::RevisionKind::Format,
+                            revision_color: None,
                         });
                     }
                 }
@@ -5476,6 +6121,7 @@ struct RevisionMeta {
     id: f64,
     author: Option<String>,
     date: Option<String>,
+    is_move: bool,
 }
 
 fn revision_meta(value: &Any, env: &RenderEnv) -> Option<RevisionMeta> {
@@ -5491,7 +6137,17 @@ fn revision_meta(value: &Any, env: &RenderEnv) -> Option<RevisionMeta> {
         id,
         author: map_string(map, "author"),
         date: map_string(map, "date"),
+        is_move: env.tracked_change_appearance.is_word()
+            && matches!(map.get("isMovePair"), Some(Any::Bool(true))),
     })
+}
+
+fn revision_color(revision: &RevisionMeta) -> String {
+    if revision.is_move {
+        revision_paint::MOVE_COLOR.to_owned()
+    } else {
+        revision_paint::author_color(revision.author.as_deref()).to_owned()
+    }
 }
 
 fn lower_revisions(attributes: Option<&Attrs>, env: &RenderEnv, result: &mut RunFormatting) {
@@ -5507,6 +6163,13 @@ fn lower_revisions(attributes: Option<&Attrs>, env: &RenderEnv, result: &mut Run
     }
     if deletion.is_some() {
         result.is_deletion = Some(true);
+    }
+    if env.tracked_change_appearance.is_word() && (insertion.is_some() || deletion.is_some()) {
+        let paint = result.revision_paint.get_or_insert_default();
+        paint.insertion_color = insertion.as_ref().map(revision_color);
+        paint.deletion_color = deletion.as_ref().map(revision_color);
+        paint.insertion_move = insertion.as_ref().is_some_and(|revision| revision.is_move);
+        paint.deletion_move = deletion.as_ref().is_some_and(|revision| revision.is_move);
     }
     // The layout contract has one metadata triple even when both flags are present. Preserve the
     // insertion triple in the nested ins+del case; use deletion metadata when it is the only site.
@@ -5554,7 +6217,7 @@ fn lower_paragraph_attrs(
     result.doc_grid_pitch_px = env
         .doc_grid_pitch_px
         .filter(|pitch| pitch.is_finite() && *pitch > 0.0);
-    lower_paragraph_indent(values, &mut result);
+    lower_paragraph_indent(values, list_state, &mut result);
     lower_paragraph_tabs(values, &mut result);
 
     result.has_source_content = true_property(values, "hasSourceContent");
@@ -5586,18 +6249,13 @@ fn lower_paragraph_attrs(
         .get("shading")
         .and_then(|shading| resolve_paragraph_shading(shading, env));
 
-    if let Some(Any::Map(num_pr)) = values.get("numPr") {
-        result.num_pr = Some(ListNumPr {
-            num_id: map_number(num_pr, "numId"),
-            ilvl: map_number(num_pr, "ilvl"),
-        });
-    }
+    result.num_pr = written_numbering(values).map(|(num_id, ilvl)| ListNumPr { num_id, ilvl });
     result.list_marker = compute_list_marker(values, list_state);
     result.list_is_bullet = values.get("listIsBullet").and_then(any_bool);
     result.list_marker_hidden = true_property(values, "listMarkerHidden");
     result.list_marker_font_family = value_string(values.get("listMarkerFontFamily"));
     if let Some(fonts) = result.num_pr.as_ref().and_then(|properties| {
-        list_state.marker_fonts(properties.num_id?, properties.ilvl.unwrap_or(0.0))
+        list_state.marker_fonts(values, properties.num_id?, properties.ilvl.unwrap_or(0.0))
     }) && result
         .list_marker_font_family
         .as_deref()
@@ -5688,6 +6346,19 @@ fn lower_paragraph_attrs(
         };
     }
 
+    if env.tracked_change_appearance.is_word() {
+        for revision in result.p_pr_ins.iter_mut().chain(result.p_pr_del.iter_mut()) {
+            revision["changeBarOnly"] = Value::Bool(true);
+        }
+        if let Some(Any::Array(changes)) = values.get("pPrChange") {
+            let mut pending = false;
+            for change in changes.iter() {
+                pending |= env.revision_decision(change).is_none();
+            }
+            result.p_pr_change = pending.then_some(true);
+        }
+    }
+
     result
 }
 
@@ -5775,25 +6446,55 @@ fn paragraph_auto_spacing(values: &BTreeMap<String, Any>, key: &str) -> bool {
 fn suppress_cell_edge_spacing(
     blocks: &mut [LayoutBlock],
     values: &BTreeMap<String, Any>,
-    edges: CellEdges,
+    edges: CellEdges<'_>,
 ) {
+    if !edges.before && !edges.after {
+        return;
+    }
+    let Some(attrs) = blocks.iter().find_map(|block| match block {
+        LayoutBlock::Paragraph(paragraph) => paragraph.attrs.as_ref(),
+        _ => None,
+    }) else {
+        return;
+    };
+    let style_id = attrs
+        .effective_style_id
+        .as_deref()
+        .or(attrs.style_id.as_deref())
+        .filter(|id| !id.is_empty());
+    let contextual = attrs.contextual_spacing == Some(true)
+        && values
+            .get("_originalFormatting")
+            .and_then(any_map)
+            .and_then(|original| map_bool(original, "contextualSpacing"))
+            == Some(true)
+        && edges
+            .contextual_styles
+            .and_then(|source| source.cell_spacing_normal_style_id())
+            .is_some_and(|normal| style_id.is_none_or(|id| id == normal));
     if edges.before
-        && paragraph_auto_spacing(values, "beforeAutospacing")
+        && (contextual || paragraph_auto_spacing(values, "beforeAutospacing"))
         && let Some(spacing) = blocks.iter_mut().find_map(|block| match block {
             LayoutBlock::Paragraph(paragraph) => paragraph.attrs.as_mut()?.spacing.as_mut(),
             _ => None,
         })
     {
         spacing.before = Some(0.0);
+        if contextual {
+            spacing.before_lines = None;
+        }
     }
     if edges.after
-        && paragraph_auto_spacing(values, "afterAutospacing")
+        && (contextual || paragraph_auto_spacing(values, "afterAutospacing"))
         && let Some(spacing) = blocks.iter_mut().rev().find_map(|block| match block {
             LayoutBlock::Paragraph(paragraph) => paragraph.attrs.as_mut()?.spacing.as_mut(),
             _ => None,
         })
     {
         spacing.after = Some(0.0);
+        if contextual {
+            spacing.after_lines = None;
+        }
     }
 }
 
@@ -5894,7 +6595,16 @@ fn lower_paragraph_spacing(
     }
 }
 
-fn lower_paragraph_indent(values: &BTreeMap<String, Any>, result: &mut ParagraphAttrs) {
+/// The indent of the paragraph with `values`. A paragraph on a list with no left indent of its own
+/// takes the indent of Word's default lists. One put on its list in this session instead takes
+/// what it has no value of its own for from the definition of its list level, and the default
+/// where the definition gives none or the paragraph states that indent in character units, which
+/// layout does not read.
+fn lower_paragraph_indent(
+    values: &BTreeMap<String, Any>,
+    list_state: &ListState,
+    result: &mut ParagraphAttrs,
+) {
     let indent_map = values.get("indent").and_then(any_map);
     let mut left = value_number(values.get("indentLeft"))
         .or_else(|| indent_map.and_then(|map| map_number(map, "left")));
@@ -5908,14 +6618,34 @@ fn lower_paragraph_indent(values: &BTreeMap<String, Any>, result: &mut Paragraph
         .or_else(|| indent_map.and_then(|map| map_bool(map, "hanging")))
         .unwrap_or(false);
 
-    if let Some(Any::Map(num_pr)) = values.get("numPr") {
-        let num_id = map_number(num_pr, "numId").unwrap_or(0.0);
-        if num_id != 0.0 && left.is_none() {
-            let level = map_number(num_pr, "ilvl").unwrap_or(0.0);
-            left = Some((level + 1.0) * 720.0);
-            if first_line.is_none() {
-                first_line = Some(-360.0);
-                hanging = true;
+    let joined = true_property(values, crate::list_definitions::LIST_LEVEL_INDENTS).is_some();
+    if let (Some(list), None, false) = (resolve_list_identity(values), left, joined) {
+        left = Some((list.level() + 1.0) * 720.0);
+        if first_line.is_none() {
+            first_line = Some(-360.0);
+            hanging = true;
+        }
+    } else if let (Some(list), true) = (resolve_list_identity(values), joined) {
+        let original = values.get("_originalFormatting").and_then(any_map);
+        let in_characters = |key: &str| {
+            [
+                values.get(key),
+                original.and_then(|original| original.get(key)),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| !matches!(value, Any::Null))
+        };
+        let (level_left, level_first) = list_state.level_indent(values);
+        let level_left = level_left.filter(|_| !in_characters("indentLeftChars"));
+        let level_first = level_first.filter(|_| !in_characters("indentFirstLineChars"));
+        let own_left = left.is_some();
+        left = left.or(level_left).or(Some((list.level() + 1.0) * 720.0));
+        if first_line.is_none() {
+            let default = (!own_left && level_left.is_none()).then_some((-360.0, true));
+            if let Some((first, hangs)) = level_first.or(default) {
+                first_line = Some(first);
+                hanging = hangs;
             }
         }
     }
@@ -5968,6 +6698,87 @@ fn lower_paragraph_tabs(values: &BTreeMap<String, Any>, result: &mut ParagraphAt
     if !tabs.is_empty() {
         result.tabs = Some(tabs);
     }
+}
+
+fn lower_math_kind(
+    omml: &str,
+    display: bool,
+    fallback: String,
+    size_pt: Option<f64>,
+) -> RawRunKind {
+    let size = match size_pt {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1638.0 => v as f32,
+        Some(_) => return RawRunKind::Text(fallback),
+        None => 10.0,
+    };
+    let Some(layout) = ooxml_text::math::layout_omml(omml, size, display)
+        .filter(|layout| !layout.items.is_empty())
+    else {
+        return RawRunKind::Text(fallback);
+    };
+    let (width, height, depth) = (
+        f64::from(layout.width),
+        f64::from(layout.ascent + layout.depth),
+        f64::from(layout.depth),
+    );
+    if !width.is_finite()
+        || !height.is_finite()
+        || !depth.is_finite()
+        || width < 0.0
+        || height < 0.0
+        || depth < 0.0
+    {
+        return RawRunKind::Text(fallback);
+    }
+    RawRunKind::Image(ImageRun {
+        src: String::new(),
+        relationship_id: None,
+        width,
+        height,
+        alt: None,
+        shape_type: None,
+        transform: None,
+        position: None,
+        wrap_type: Some("inline".to_owned()),
+        display_mode: Some("inline".to_owned()),
+        css_float: None,
+        dist_top: None,
+        dist_bottom: None,
+        dist_left: None,
+        dist_right: None,
+        crop_top: None,
+        crop_right: None,
+        crop_bottom: None,
+        crop_left: None,
+        opacity: None,
+        rotation_deg: None,
+        flip_h: None,
+        flip_v: None,
+        rotation_bounds: None,
+        wrap_text: None,
+        wrap_polygon: None,
+        allow_overlap: None,
+        layout_in_cell: None,
+        no_change_aspect: None,
+        effect_extent: None,
+        effects: None,
+        outline: None,
+        decorative: None,
+        hyperlink: None,
+        inline_shape: None,
+        inline_chart: None,
+        inline_math: Some(Box::new(layout)),
+        baseline_depth: Some(depth),
+        horizontal_rule: None,
+        is_insertion: None,
+        is_deletion: None,
+        change_author: None,
+        change_date: None,
+        change_revision_id: None,
+        revision_paint: None,
+        pm_start: None,
+        pm_end: None,
+    })
 }
 
 fn paragraph_default_font_size(values: &BTreeMap<String, Any>) -> f64 {
@@ -6574,6 +7385,24 @@ fn half_points_to_pixels(half_points: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn math_size_reads_xml_attributes() {
+        assert_eq!(
+            super::math_run_size("<m:oMath><m:r><w:rPr><w:sz w:val='48'/></w:rPr></m:r></m:oMath>"),
+            Some(24.0)
+        );
+        assert_eq!(
+            super::math_run_size(
+                "<m:oMath><m:r><x:rPr><x:sz\n x:val=\"20\"/></x:rPr></m:r></m:oMath>"
+            ),
+            Some(10.0)
+        );
+        assert_eq!(
+            super::math_run_size("<m:oMath><w:sz w:val='48'/></m:oMath>"),
+            None
+        );
+    }
+
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -6585,9 +7414,104 @@ mod tests {
 
     const DATE: &str = "2026-07-13T12:00:00Z";
 
+    #[test]
+    fn equation_image_has_only_inline_math_and_dimensions() {
+        let omml = "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>";
+        let layout = ooxml_text::math::layout_omml(omml, 12.0, false).unwrap();
+        let RawRunKind::Image(image) = lower_math_kind(omml, false, "x".to_owned(), Some(12.0))
+        else {
+            panic!("expected an inline equation");
+        };
+        assert_eq!(
+            serde_json::to_value(image).unwrap(),
+            json!({
+                "src": "",
+                "width": f64::from(layout.width),
+                "height": f64::from(layout.ascent + layout.depth),
+                "wrapType": "inline",
+                "displayMode": "inline",
+                "inlineMath": layout,
+                "baselineDepth": f64::from(layout.depth),
+            })
+        );
+    }
+
     fn yrs_attrs(value: Value) -> Attrs {
         let value = crate::seed::any_from_value(value).unwrap();
         attrs_from_any(Some(&value))
+    }
+
+    #[test]
+    fn nested_revisions_use_insertion_metadata_in_both_looks() {
+        let attrs = yrs_attrs(json!({
+            "ins": { "id": 5, "author": "Ada", "date": DATE },
+            "del": { "id": 7, "author": "Bea", "date": "2026-07-14T12:00:00Z" }
+        }));
+        for appearance in [
+            TrackedChangeAppearance::Default,
+            TrackedChangeAppearance::Word,
+        ] {
+            let env = RenderEnv {
+                tracked_change_appearance: appearance,
+                ..Default::default()
+            };
+            let run = lower_run_formatting(Some(&attrs), &env);
+            assert_eq!(run.is_insertion, Some(true));
+            assert_eq!(run.is_deletion, Some(true));
+            assert_eq!(run.change_author.as_deref(), Some("Ada"));
+            assert_eq!(run.change_revision_id, Some(5.0));
+            assert_eq!(run.change_date.as_deref(), Some(DATE));
+        }
+    }
+
+    #[test]
+    fn a_field_without_nested_results_renders_its_stored_label_in_both_modes() {
+        let result = json!([{"type": "run", "content": [{"type": "text", "text": 42}]}]);
+        let field = json!({
+            "type": "simpleField", "instruction": "QUOTE", "fieldType": "QUOTE",
+            "content": result, "structuredResult": {"inline": result}
+        });
+        let doc = EditingDoc::new(63);
+        doc.create_story("body", "", "Normal", "left").unwrap();
+        doc.apply_raw_ops(
+            "body",
+            vec![RawOp::InsertEmbed {
+                index: 0,
+                kind: "field".to_owned(),
+                payload: vec![
+                    ("instruction".to_owned(), Any::from("QUOTE")),
+                    ("fieldType".to_owned(), Any::from("QUOTE")),
+                    ("displayText".to_owned(), Any::from("42")),
+                    ("fieldData".to_owned(), Any::from(field.to_string())),
+                ],
+                attrs: Attrs::new(),
+            }],
+            &EditCtx::local("", DATE),
+        )
+        .unwrap();
+        for show_hidden_text in [false, true] {
+            let blocks = yrs_doc_to_layout_blocks(
+                &doc,
+                "body",
+                &RenderEnv {
+                    show_hidden_text,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let LayoutBlock::Paragraph(paragraph) = &blocks[0] else {
+                panic!("expected paragraph");
+            };
+            let [Run::Field(field)] = paragraph.runs.as_slice() else {
+                panic!("expected field");
+            };
+            assert_eq!(field.fallback.as_deref(), Some("42"), "{show_hidden_text}");
+        }
+    }
+
+    #[test]
+    fn hostile_colour_value_does_not_panic() {
+        assert!(!automatic_text_needs_white("#abcde\u{20ac}"));
     }
 
     #[test]
@@ -6610,7 +7534,7 @@ mod tests {
             "chartJson".to_owned(),
             Any::from(chart.to_string()),
         )]);
-        let block = lower_chart_block(&values, None, &env).unwrap();
+        let block = lower_chart_block(&values, None, &env).unwrap().unwrap();
         assert_eq!(block.chart["text"]["font"], json!("Theme Minor"));
         assert_eq!(block.chart["titleText"]["font"], json!("Theme Major"));
         assert_eq!(block.chart["legend"]["text"]["font"], json!("Georgia"));

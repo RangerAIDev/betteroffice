@@ -19,6 +19,7 @@ from betteroffice_docx import (
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 LAYOUT_TESTS = Path(__file__).resolve().parents[3] / "crates" / "docx-layout" / "tests"
+FONT_FIXTURES = Path(__file__).resolve().parents[3] / "crates/betteroffice-fonts/tests/fixtures"
 
 
 def _page(width: int, height: int) -> DisplayList:
@@ -112,6 +113,30 @@ def test_rendering_uses_the_bundled_fonts_without_registration(
     assert len(png) == len(png.bytes) > 1000
 
 
+def test_arabic_in_arial_uses_naskh_glyphs(minimal_bytes: bytes) -> None:
+    document = Document.open(minimal_bytes)
+
+    def glyphs(family: str) -> list[int]:
+        envelope = {
+            "measured": [{
+                "block": {"kind": "paragraph", "id": 1, "pmStart": 0, "pmEnd": 7, "runs": [{
+                    "kind": "text", "text": "مرحبا", "pmStart": 1, "pmEnd": 6,
+                    "fontFamily": family, "fontSize": 12,
+                }]},
+                "measure": {"kind": "paragraph", "lines": [], "totalHeight": 0},
+            }],
+            "options": {"pageSize": {"w": 816, "h": 1056},
+                        "margins": {"top": 96, "right": 96, "bottom": 96, "left": 96}},
+        }
+        page = document.layout(envelope).display_list.to_dict()["pages"][0]
+        return [glyph["id"] for item in page["primitives"] if item["kind"] == "glyphRun"
+                for glyph in item["glyphs"]]
+
+    naskh = glyphs("Noto Naskh Arabic")
+    assert naskh
+    assert glyphs("Arial") == naskh
+
+
 @pytest.mark.without_font_packs
 def test_rendering_text_needs_the_family_registered(
     minimal_bytes: bytes, layout_input: "dict[str, Any]", font_bytes: bytes
@@ -129,6 +154,13 @@ def test_rendering_text_needs_the_family_registered(
     assert png.bytes[:8] == PNG_MAGIC
     assert len(png) == len(png.bytes) > 1000
     assert png.skipped_images == 0
+
+
+@pytest.mark.without_font_packs
+def test_render_png_needs_the_family_registered(minimal_bytes: bytes) -> None:
+    document = Document.open(minimal_bytes)
+    with pytest.raises(RenderError, match="missing font chain"):
+        document.render_png({"page": 0})
 
 
 def test_a_rendered_page_can_be_written(
@@ -247,6 +279,32 @@ def test_registering_a_font_validates_its_bytes(minimal_bytes: bytes) -> None:
         document.register_font("Calibri", b"not a font")
 
 
+@pytest.mark.without_font_packs
+def test_registering_woff2_renders_like_the_ttf(minimal_bytes: bytes) -> None:
+    display_list = DisplayList.from_json(json.dumps({
+        "pages": [{"pageIndex": 0, "width": 160, "height": 60, "primitives": [{
+            "kind": "text", "text": "ABC CBA", "x": 5, "baselineY": 30, "width": 100,
+            "font": "24px Calibri", "color": "#000000",
+        }]}],
+    }))
+
+    def render(suffix: str) -> bytes:
+        document = Document.open(minimal_bytes)
+        document.register_font("Calibri", (FONT_FIXTURES / f"Synthetic-Regular.{suffix}").read_bytes())
+        return document.render_display_list_png(display_list).bytes
+
+    reference = render("ttf")
+    assert any(min(pixel) < 200 for pixel in _png_rgb_pixels(reference))
+    assert render("woff2") == reference
+
+
+def test_registering_truncated_woff2_raises_the_sfnt_error(minimal_bytes: bytes) -> None:
+    document = Document.open(minimal_bytes)
+    corrupt = (FONT_FIXTURES / "Synthetic-Regular.woff2").read_bytes()[:64]
+    with pytest.raises(ValueError, match="^font parse error: Invalid sfnt version 0x774F4632$"):
+        document.register_font("Calibri", corrupt)
+
+
 def _solid_png() -> bytes:
     """A 4x4 opaque red PNG."""
     return bytes.fromhex(
@@ -359,3 +417,105 @@ def test_layout_reads_whole_number_floats_from_a_parsed_model(minimal_bytes: byt
 
     with pytest.raises(ValueError, match="gridBefore must be a nonnegative integer, got 0.5"):
         document.layout(_with_table_row_grid(envelope, 0.5))
+
+
+def test_a_layout_hands_out_one_display_list(
+    minimal_bytes: bytes, layout_input: "dict[str, Any]"
+) -> None:
+    layout = Document.open(minimal_bytes).layout(layout_input)
+
+    first = layout.display_list
+    assert layout.display_list is first
+    del layout
+    assert len(first) == 1
+
+
+def _layout_envelopes(layout_input: "dict[str, Any]") -> "list[dict[str, Any]]":
+    table = LAYOUT_TESTS / "fixtures" / "table-splits-with-repeated-header.input.json"
+    return [layout_input, json.loads(table.read_text())]
+
+
+def test_every_display_list_reader_agrees_on_a_layout(
+    minimal_bytes: bytes,
+    layout_input: "dict[str, Any]",
+    tmp_path: Path,
+) -> None:
+    document = Document.open(minimal_bytes)
+    for index, envelope in enumerate(_layout_envelopes(layout_input)):
+        display_list = document.layout(envelope).display_list
+        text = display_list.json
+
+        assert display_list.json == text
+        assert document.layout(envelope).display_list.json == text
+        assert DisplayList.from_json(text).json == text
+        assert display_list.to_dict() == json.loads(text)
+
+        target = tmp_path / f"display-list-{index}.json"
+        display_list.write(target)
+        assert target.read_bytes() == text.encode()
+
+        pages = json.loads(text)["pages"]
+        primitives = sum(len(page["primitives"]) for page in pages)
+        assert len(display_list) == len(pages) > 0
+        assert display_list.primitives == primitives > 0
+        assert repr(display_list) == f"DisplayList(pages={len(pages)}, primitives={primitives})"
+
+        png = document.render_display_list_png(display_list, len(pages) - 1)
+        assert png.bytes[:8] == PNG_MAGIC
+
+
+def test_a_display_list_keeps_its_json_for_every_reader(
+    minimal_bytes: bytes,
+    layout_input: "dict[str, Any]",
+    tmp_path: Path,
+) -> None:
+    overflow = LAYOUT_TESTS / "fixtures" / "multi-page-paragraph-overflow.input.json"
+    envelopes = [*_layout_envelopes(layout_input), json.loads(overflow.read_text())]
+    document = Document.open(minimal_bytes)
+    for index, envelope in enumerate(envelopes):
+        layout = document.layout(envelope)
+        display_list = layout.display_list
+        text = display_list.json
+
+        assert display_list.json == text
+        assert display_list.json is text
+        assert layout.display_list.json is text
+        assert display_list.to_dict() == json.loads(display_list.json)
+
+        target = tmp_path / f"kept-display-list-{index}.json"
+        display_list.write(target)
+        assert target.read_bytes() == display_list.json.encode()
+        assert display_list.json is text
+
+
+def _mark_kinds(display_list: DisplayList) -> "list[str]":
+    return [
+        primitive["kind"]
+        for page in display_list.to_dict()["pages"]
+        for primitive in page["primitives"]
+        if primitive["kind"] in ("text", "glyphRun")
+        and (primitive.get("structuralRevision") or {}).get("scope") == "pmark"
+    ]
+
+
+@pytest.mark.parametrize(("default_family", "expected"), [(None, "glyphRun"), ("Arial", "text")])
+def test_a_tracked_paragraph_mark_keeps_its_kind_once_its_page_is_rendered(
+    minimal_bytes: bytes,
+    layout_input: "dict[str, Any]",
+    default_family: "str | None",
+    expected: str,
+) -> None:
+    envelope = json.loads(json.dumps(layout_input))
+    revision = {"revisionId": 1, "author": "Ada", "date": "2026-01-01T00:00:00Z"}
+    envelope["measured"][0]["block"]["attrs"]["pPrIns"] = revision
+    if default_family is not None:
+        for measured in envelope["measured"]:
+            measured["block"]["attrs"]["defaultFontFamily"] = default_family
+            for run in measured["block"]["runs"]:
+                run["fontFamily"] = default_family
+    document = Document.open(minimal_bytes)
+    first = document.layout(envelope).display_list
+    document.render_display_list_png(first, 0)
+    second = document.layout(envelope).display_list
+
+    assert (_mark_kinds(first), _mark_kinds(second)) == ([expected], [expected])

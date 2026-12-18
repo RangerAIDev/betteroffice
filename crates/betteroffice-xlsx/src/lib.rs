@@ -4,14 +4,20 @@
 pub use betteroffice_fonts as fonts;
 #[cfg(feature = "fonts")]
 pub use fonts::OpenOptions;
+pub use fonts::{FontNeed, FontPolicy, SubstitutionReason};
 #[cfg(not(feature = "fonts"))]
 pub use open_options::OpenOptions;
 
 mod authority;
+mod conditional;
+#[cfg(feature = "raster")]
+mod embedded_report;
 mod error;
 mod fill;
 #[cfg(all(feature = "fonts", feature = "raster"))]
 mod font;
+#[cfg(feature = "fonts")]
+mod fonts_used;
 mod move_range;
 mod sheet_json;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -26,6 +32,11 @@ pub mod fuzzing {
     pub use crate::workbook::recovery::decode as recovery_decode;
 }
 
+#[doc(hidden)]
+pub use conditional::{
+    CONDITIONAL_FRAME_BUDGET, CONDITIONAL_FRAME_MS, CONDITIONAL_RESULT_CAP, ConditionalStats,
+    FrameClock,
+};
 pub use error::Error;
 pub use snapshot::{
     HydratedWorkbook, SnapshotBudget, SnapshotError, SnapshotProgress, SnapshotResult,
@@ -49,9 +60,9 @@ pub use structured::{
 pub use types::{
     CalculationOptions, CalculationResult, CellAddress, CellEdit, CellInput, EditProfile,
     EditStage, HistoryState, MutationResult, NumberFormatKind, PngFontFace, PngTarget,
-    ProposalAcceptance, ProposalEditInput, ProposalRequest, RenderOptions, RenderedPng,
-    SaveWarning, SaveWarningCode, SelectionFormatting, SheetInfo, TextSearchMatch, UnevaluatedCell,
-    UpdateEvent, UpdateOrigin,
+    ProposalAcceptance, ProposalEditInput, ProposalPreview, ProposalRequest, ProposedCellChange,
+    RecalculatedCell, RenderOptions, RenderedPng, SaveWarning, SaveWarningCode,
+    SelectionFormatting, SheetInfo, TextSearchMatch, UnevaluatedCell, UpdateEvent, UpdateOrigin,
 };
 #[doc(hidden)]
 pub use workbook::PeerHydration;
@@ -59,7 +70,8 @@ pub use workbook::batch::{
     CalculationRequest, CellGuard, DocumentVersion, EditApplication, EditCalculation, EditFailure,
     EditFailureCode, EditHistory, EditOperation, EditOutcome, EditPreview, EditReceipt,
     EditRefusal, EditRequest, EditSource, EditStep, EditValidation, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, StepGuard, ValidationOutcome, outcome_json,
+    MAX_RESPONSE_BYTES, RefusedCell, ReplaceLookIn, ReplaceStats, ReplaceWithin, StepGuard,
+    ValidationOutcome, outcome_json,
 };
 #[doc(hidden)]
 pub use workbook::reads::SheetInfoWire;
@@ -70,8 +82,8 @@ pub use workbook::reads::{
 pub use workbook::selection::{SelectionData, SelectionDirection, SelectionRegion};
 pub use workbook::target::{
     CellPosition, CellRead, CellTarget, CellsRead, FindMatch, FindOutcome, FindRequest,
-    RangeAddress, RangeRead, RangeTarget, ReadCalculation, ReadOutcome, ReadRequest, SheetEntry,
-    TextFound, UnevaluatedTarget,
+    ProtectedSheets, RangeAddress, RangeRead, RangeTarget, ReadCalculation, ReadOutcome,
+    ReadRequest, SheetEntry, TextFound, UnevaluatedTarget,
 };
 pub use workbook::{
     DEFAULT_TEXT_SEARCH_LIMIT, MAX_COLLABORATION_BYTES, MAX_COLLABORATION_CLIENT_ID,
@@ -101,9 +113,10 @@ pub use xlsx_ops::{
 };
 pub use xlsx_parse::translate_formula;
 pub use xlsx_render::{
-    Align, ChartA11yAttrs, ChartRegion, DisplayList, DrawCmd, GridGeometry, GridMeta,
-    HyperlinkRegion, PathStroke, PrintMetrics, Rect, RenderError, Viewport, viewport_for_range,
-    viewport_for_used_range, viewport_for_used_range_within,
+    Align, ChartA11yAttrs, ChartRegion, ChartResize, DisplayList, DrawCmd, GridGeometry, GridMeta,
+    HyperlinkRegion, ImageCrop, PathStroke, PrintMetrics, Rect, RenderError, Viewport,
+    resolve_chart_anchor, viewport_for_range, viewport_for_used_range,
+    viewport_for_used_range_within,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

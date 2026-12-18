@@ -5,6 +5,8 @@ mod order;
 
 #[cfg(test)]
 mod criteria_index_differential;
+#[cfg(test)]
+mod full_rebuild_differential;
 
 use order::{Step, topo_order};
 
@@ -22,9 +24,9 @@ use xlsx_model::{
 use crate::array::{Spill, charged_spill, evaluate_spill};
 use crate::deps::reads_other_workbook;
 use crate::eval::{
-    EvalContext, EvaluationBudget, HeldCells, MAX_RECALCULATION_CELL_VISITS, evaluate,
+    EvalContext, EvaluationBudget, HeldCells, MAX_RECALCULATION_CELL_VISITS, evaluate_cell_formula,
 };
-use crate::graph::{Answer, DepGraph, ReaderIndex, UnevaluatedCell};
+use crate::graph::{Answer, DepGraph, Gap, ReaderIndex, UnevaluatedCell};
 
 #[cfg(feature = "test-counters")]
 thread_local! {
@@ -177,7 +179,10 @@ pub fn rebuild_and_recalc_all_after(
     now_serial: Option<f64>,
     rand_seed: Option<u32>,
 ) -> (DepGraph, RecalcResult) {
-    let mut graph = DepGraph::build(wb);
+    let mut graph = match previous {
+        Some(previous) => DepGraph::build_reusing(wb, previous),
+        None => DepGraph::build(wb),
+    };
     if let Some(previous) = previous {
         graph.adopt_answered(previous);
     }
@@ -191,6 +196,107 @@ pub fn rebuild_and_recalc_all_after(
     graph.refresh_spills(wb);
     xlsx_model::progress::pulse();
     (graph, result)
+}
+
+/// [`rebuild_and_recalc_all_after`] over `graph`, still current for `wb`, without rebuilding it.
+pub fn recalc_all_kept(
+    wb: &mut Workbook,
+    graph: &mut DepGraph,
+    now_serial: Option<f64>,
+    rand_seed: Option<u32>,
+) -> RecalcResult {
+    graph.clear_unevaluated();
+    graph.computed_with_currency_of(wb);
+    graph.refresh_spills(wb);
+    let recompute: HashSet<Key> = graph.formula_cells().map(|(s, c)| key(s, c)).collect();
+    let context = RecalcContext {
+        now_serial,
+        rand_seed,
+    };
+    let result = run_recalc(wb, graph, recompute, context, None);
+    xlsx_model::progress::pulse();
+    graph.refresh_spills(wb);
+    xlsx_model::progress::pulse();
+    result
+}
+
+/// [`rebuild_and_recalc_all_after`] leaving `previous` intact and recording no evaluations.
+#[cfg(feature = "test-counters")]
+#[doc(hidden)]
+pub fn rebuild_and_recalc_all_beside(
+    wb: &mut Workbook,
+    previous: Option<&DepGraph>,
+    now_serial: Option<f64>,
+    rand_seed: Option<u32>,
+) -> (DepGraph, RecalcResult) {
+    let tracked = EVALUATED_FORMULAS.with(|cells| cells.borrow_mut().take());
+    let mut graph = DepGraph::build(wb);
+    if let Some(previous) = previous {
+        graph.adopt_answered(previous);
+    }
+    let recompute: HashSet<Key> = graph.formula_cells().map(|(s, c)| key(s, c)).collect();
+    let context = RecalcContext {
+        now_serial,
+        rand_seed,
+    };
+    let result = run_recalc(wb, &graph, recompute, context, None);
+    graph.refresh_spills(wb);
+    EVALUATED_FORMULAS.with(|cells| *cells.borrow_mut() = tracked);
+    (graph, result)
+}
+
+/// how full recalculations over `kept` and a fresh build differ; `evaluated` adds what runs decide.
+#[cfg(feature = "test-counters")]
+#[doc(hidden)]
+pub fn full_recalculation_difference(
+    kept: (&Workbook, &DepGraph),
+    fresh: (&Workbook, &DepGraph),
+    evaluated: bool,
+) -> Option<String> {
+    let ((kept_wb, kept), (fresh_wb, fresh)) = (kept, fresh);
+    if let Some(part) = kept.structural_difference(fresh, evaluated) {
+        return Some(format!("the graphs differ in their {part}"));
+    }
+    if !evaluated {
+        return None;
+    }
+    let every: HashSet<Key> = kept.formula_cells().map(|(s, c)| key(s, c)).collect();
+    if topo_order(kept, &every) != topo_order(fresh, &every) {
+        return Some("the evaluation orders differ".to_owned());
+    }
+    if kept_wb.sheets.len() != fresh_wb.sheets.len() {
+        return Some("the sheet counts differ".to_owned());
+    }
+    let sheets = kept_wb.sheets.iter().zip(&fresh_wb.sheets);
+    for (index, (kept, fresh)) in sheets.enumerate() {
+        let mut fresh_cells = fresh.iter_cells();
+        for (at, cell) in kept.iter_cells() {
+            let same = fresh_cells
+                .next()
+                .is_some_and(|(fresh_at, fresh)| fresh_at == at && same_cell(cell, fresh));
+            if !same {
+                return Some(format!("sheet {index} differs at {}", at.to_a1()));
+            }
+        }
+        if fresh_cells.next().is_some() {
+            return Some(format!("sheet {index} holds more cells afresh"));
+        }
+        if !kept.array_formulas().eq(fresh.array_formulas()) {
+            return Some(format!("sheet {index} spills differently"));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "test-counters")]
+fn same_cell(left: &xlsx_model::Cell, right: &xlsx_model::Cell) -> bool {
+    let value = match (&left.value, &right.value) {
+        (CellValue::Number { value: left }, CellValue::Number { value: right }) => {
+            left.to_bits() == right.to_bits()
+        }
+        (left, right) => left == right,
+    };
+    value && left.formula == right.formula
 }
 
 /// marks what a recalculation would leave unevaluated on a graph built over
@@ -973,7 +1079,7 @@ impl<'g> Pass<'g> {
             watch.as_ref().map(|watch| watch as &dyn HeldCells),
         );
         self.note_early(watch);
-        self.write(wb, u, evaluated);
+        self.write(wb, u, evaluated, false);
     }
 
     /// the watch over what `u` reads, when it reads through computed
@@ -1145,7 +1251,8 @@ impl<'g> Pass<'g> {
     /// the first of them runs again with that value. a cycle one of whose
     /// members holds or reached an uncomputable call settles at nothing: what
     /// it would settle at hangs on values no engine computes, so every member
-    /// keeps what it holds and is listed with the calls.
+    /// keeps what it holds and is listed with the calls. iterative cycles also
+    /// keep their values and are listed as unevaluated.
     fn settle(&mut self, wb: &mut Workbook, members: &[Key]) {
         self.budget.set_settling(true);
         let ids: HashMap<Key, usize> = members.iter().enumerate().map(|(id, &u)| (u, id)).collect();
@@ -1187,7 +1294,7 @@ impl<'g> Pass<'g> {
                 self.note_early(watch);
                 reached[id].extend(evaluated.gap.iter().flatten().cloned());
                 let Some(target) = target else {
-                    self.write(wb, u, evaluated);
+                    self.write(wb, u, evaluated, false);
                     settled[id] = true;
                     on_chain[id] = None;
                     chain.pop();
@@ -1210,20 +1317,21 @@ impl<'g> Pass<'g> {
                 }
                 functions.sort_unstable();
                 functions.dedup();
+                let iterate = wb.iterate;
                 for member in circular {
                     #[cfg(test)]
                     SCHEDULER_STEPS.with(|count| count.set(count.get() + 1));
                     let u = members[member];
                     settled[member] = true;
                     on_chain[member] = None;
-                    if !functions.is_empty() {
+                    if iterate || !functions.is_empty() {
                         let kept = Evaluated {
                             value: None,
                             limited: false,
                             gap: Some(functions.clone()),
                             reach: None,
                         };
-                        self.write(wb, u, kept);
+                        self.write(wb, u, kept, iterate);
                         continue;
                     }
                     if write_if_changed(wb, u, circular_value(wb, u), &self.budget) {
@@ -1245,7 +1353,7 @@ impl<'g> Pass<'g> {
     /// engine's answer stands and the formula is listed all the same. once a
     /// gap keeps a formula's value, what an earlier round of this recalc wrote
     /// for it is put back as it was before the recalc.
-    fn write(&mut self, wb: &mut Workbook, u: Key, evaluated: Evaluated) {
+    fn write(&mut self, wb: &mut Workbook, u: Key, evaluated: Evaluated, iterative: bool) {
         let Evaluated {
             mut value,
             limited,
@@ -1255,9 +1363,15 @@ impl<'g> Pass<'g> {
         if let Some(inherited) = self.inherited.get(&u) {
             note_functions(gap.get_or_insert_with(Vec::new), inherited);
         }
-        let keeps = gap.as_ref().is_some_and(|functions| {
-            !functions.is_empty() && !answers(self.graph, wb, u, functions)
-        });
+        let iterative =
+            iterative || (wb.iterate && limited && self.graph.is_iterative_gap(u.0, cell_of(u)));
+        let keeps = iterative
+            || gap.as_ref().is_some_and(|functions| {
+                !functions.is_empty() && !answers(self.graph, wb, u, functions)
+            });
+        if iterative {
+            gap.get_or_insert_with(Vec::new);
+        }
         if let Some(reads) = self.answered_reads.get(&u) {
             note_functions(gap.get_or_insert_with(Vec::new), reads);
         }
@@ -1317,7 +1431,8 @@ impl<'g> Pass<'g> {
                                 gap: Some(held),
                                 reach: None,
                             };
-                            self.write(wb, u, kept);
+                            let iterative = wb.iterate && self.graph.is_iterative_gap(u.0, at.1);
+                            self.write(wb, u, kept, iterative);
                             return;
                         }
                         self.refuse(wb, u, log.as_mut());
@@ -1328,6 +1443,10 @@ impl<'g> Pass<'g> {
             None => {}
         }
         let held = gap.clone().filter(|functions| !functions.is_empty());
+        let gap = gap.map(|functions| Gap {
+            functions,
+            iterative,
+        });
         self.graph.set_unevaluated(u.0, at.1, gap);
         let wrote = answered.then(|| Answer {
             formula: wb.formula(u.0, at.1).unwrap_or_default().to_owned(),
@@ -1598,7 +1717,11 @@ fn eval_node_with(
     ctx.held_cells = watch;
     let value = match authored {
         Some(_) => NodeValue::Spill(evaluate_spill(&expr, &ctx, cell, authored)),
-        None => NodeValue::Scalar(computed(evaluate(&expr, &ctx))),
+        None => NodeValue::Scalar(computed(evaluate_cell_formula(
+            &expr,
+            &ctx,
+            wb.formula(u.0, cell),
+        ))),
     };
     if ctx.read_other_workbook() {
         return Evaluated {
@@ -2316,6 +2439,51 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_whole_row_sheet_spans_keep_cached_values() {
+        let mut workbook = Workbook {
+            sheets: [
+                "Sheet1", "Sheet2", "Sheet3", "Q1_Sales", "Q2_Sales", "Report",
+            ]
+            .into_iter()
+            .map(Sheet::new)
+            .collect(),
+            ..Workbook::default()
+        };
+        let report = SheetId(5);
+        for (source, cache) in [
+            ("SUM(Sheet1:Sheet3!1:2)", 42.0),
+            ("SUM(Sheet1:Sheet2!$1:$5)", 43.0),
+            ("Sheet1:Sheet3!1:1", 44.0),
+            ("SUM(Q1_Sales:Q2_Sales!1:10)", 45.0),
+        ] {
+            put_cached_formula(&mut workbook, report, "A1", source, num(cache));
+            rebuild_and_recalc_all(&mut workbook, None);
+            assert_eq!(value(&workbook, report, "A1"), num(cache), "{source}");
+        }
+    }
+
+    #[test]
+    fn let_range_joins_recalculate_across_unquoted_reference_shaped_sheet_names() {
+        for sheet in ["R2C3", "A1", "TRUE"] {
+            let (mut workbook, report) = one_sheet();
+            let input = SheetId(1);
+            workbook.sheets.push(Sheet::new(sheet));
+            put_num(&mut workbook, input, "A1", 2.0);
+            put_num(&mut workbook, input, "A2", 3.0);
+            let source = format!("_xlfn.LET(_xlpm.c, {sheet}!A1, SUM(_xlpm.c:{sheet}!A2))");
+            put_formula(&mut workbook, report, "A1", &source);
+            let (mut graph, _) = rebuild_and_recalc_all(&mut workbook, None);
+            assert_eq!(value(&workbook, report, "A1"), num(5.0), "{source}");
+            put_num(&mut workbook, input, "A2", 7.0);
+            recalc_after(&mut workbook, &mut graph, &[(input, a1("A2"))], None);
+            assert_eq!(value(&workbook, report, "A1"), num(9.0), "{source}");
+            put_num(&mut workbook, input, "A1", 11.0);
+            recalc_after(&mut workbook, &mut graph, &[(input, a1("A1"))], None);
+            assert_eq!(value(&workbook, report, "A1"), num(18.0), "{source}");
+        }
+    }
+
+    #[test]
     fn an_unknown_function_without_a_cached_value_reports_name() {
         let (mut wb, s) = one_sheet();
         put_formula(&mut wb, s, "A1", "REPRO_UNKNOWN_FUNCTION(1)");
@@ -2508,6 +2676,29 @@ mod tests {
         assert_eq!(value(&wb, s, "B4"), num(5.0));
         assert_eq!(value(&wb, s, "B5"), reference);
         assert_eq!(value(&wb, s, "B6"), num(0.25));
+    }
+
+    #[test]
+    fn indirect_into_another_workbook_preserves_cached_and_blank_results() {
+        let (mut wb, s) = one_sheet();
+        for (address, source) in [
+            ("A1", r#"IFERROR(INDIRECT("'[1]Data'!A1"),0)"#),
+            ("A2", r#"INDIRECT("'[1]Data'!R1C1",FALSE)"#),
+            ("A3", r#"IFERROR(INDIRECT("'[1]Data'!Rate"),0)"#),
+            ("A4", r#"IFERROR(INDIRECT("[1]Data!A1"),0)"#),
+            ("A6", r#"IFERROR(INDIRECT("[1]Data!R1C1",FALSE),0)"#),
+        ] {
+            put_cached_formula(&mut wb, s, address, source, num(42.0));
+        }
+        put_formula(&mut wb, s, "A5", r#"INDIRECT("'[1]Data'!A1")"#);
+        rebuild_and_recalc_all(&mut wb, None);
+        for address in ["A1", "A2"] {
+            assert_eq!(value(&wb, s, address), num(42.0), "{address}");
+        }
+        for address in ["A3", "A4", "A6"] {
+            assert_eq!(value(&wb, s, address), num(0.0), "{address}");
+        }
+        assert_eq!(value(&wb, s, "A5"), CellValue::Empty);
     }
 
     #[test]
@@ -3650,6 +3841,27 @@ mod tests {
         assert_eq!(stepped.unevaluated_cells(), marked);
     }
 
+    /// once the walk indexes a sheet, a cell read by a range filed by column
+    /// and one filed by column block passes its functions on in edge order.
+    #[test]
+    fn an_indexed_derivation_visits_tall_readers_in_edge_order() {
+        let (mut wb, s) = one_sheet();
+        let source = "WEBSERVICE(\"x\")";
+        for row in std::iter::once(2).chain(301..=300 + SCANNED_LOOKUPS) {
+            put_cached_formula(&mut wb, s, &format!("A{row}"), source, num(1.0));
+        }
+        put_cached_formula(&mut wb, s, "R1", "RTD(\"x\",,\"y\")+SUM(A1:Q300)", num(1.0));
+        put_cached_formula(&mut wb, s, "S1", "SUM(A1:A300)", num(1.0));
+        put_cached_formula(&mut wb, s, "T1", "R1+S1", num(2.0));
+        put_cached_formula(&mut wb, s, "U1", "T1", num(2.0));
+        let graph = DepGraph::build(&wb);
+        let mut derivation = Derivation::new(None, None);
+        let step = derivation.advance(&wb, &graph, usize::MAX);
+        assert!(step.done);
+        assert_eq!(step.work, 48);
+        assert_eq!(graph.unevaluated_cells().len(), 21);
+    }
+
     #[test]
     fn a_computable_workbook_reports_no_unevaluated_cells() {
         let (mut wb, s) = one_sheet();
@@ -3724,6 +3936,61 @@ mod tests {
         assert_eq!(value(&wb, s, "B1"), num(11.0));
         assert_eq!(value(&wb, s, "C1"), num(12.0));
         assert_eq!(changed_a1(&r), vec!["B1", "C1"]);
+    }
+
+    #[test]
+    fn indexed_edits_match_a_fresh_recalc_after_graph_changes() {
+        let (mut wb, s) = one_sheet();
+        let other = SheetId(1);
+        wb.sheets.push(Sheet::new("Data"));
+        put_num(&mut wb, s, "A1", 1.0);
+        for row in 2..=21 {
+            put_formula(&mut wb, s, &format!("B{row}"), "A1+1");
+        }
+        let (mut graph, _) = rebuild_and_recalc_all(&mut wb, None);
+
+        // The worklist pops the input after the scan budget is spent.
+        let mut seeds = vec![(s, a1("A1"))];
+        seeds.extend((1..=SCANNED_LOOKUPS).map(|row| (s, a1(&format!("D{row}")))));
+        let edit = |wb: &mut Workbook, graph: &mut DepGraph, input| {
+            put_num(wb, s, "A1", input);
+            graph.set_formula(s, a1("A1"), None);
+            let mut fresh = wb.clone();
+            let (expected, _) = rebuild_and_recalc_all(&mut fresh, None);
+            let (_, recomputed) = recalc_after_with_recomputed(wb, graph, &seeds, None, None);
+            assert_eq!(recomputed.len(), expected.formula_cells().count());
+            for (sheet, at) in expected.formula_cells() {
+                assert_eq!(
+                    wb.value(sheet, at),
+                    fresh.value(sheet, at),
+                    "{sheet:?} {at:?}"
+                );
+            }
+        };
+        edit(&mut wb, &mut graph, 2.0);
+        edit(&mut wb, &mut graph, 3.0);
+
+        put_formula(&mut wb, other, "B1", "Sheet1!A1*2");
+        graph.set_formula(other, a1("B1"), Some("Sheet1!A1*2"));
+        edit(&mut wb, &mut graph, 4.0);
+
+        wb.sheets[0].set_cell(a1("B2"), Cell::default());
+        graph.set_formula(s, a1("B2"), None);
+        edit(&mut wb, &mut graph, 5.0);
+
+        wb.sheets[0].remap_cells(|mut at| {
+            if at.row > 0 {
+                at.row += 1;
+            }
+            Some(at)
+        });
+        graph = rebuild_and_recalc_all_after(&mut wb, Some(&graph), None, None).0;
+        edit(&mut wb, &mut graph, 6.0);
+
+        wb.sheets[0].name = "Inputs".into();
+        put_formula(&mut wb, other, "B1", "Inputs!A1*2");
+        graph.rename_sheets(&wb, &[(other, a1("B1"))]);
+        edit(&mut wb, &mut graph, 7.0);
     }
 
     #[test]
@@ -3926,6 +4193,67 @@ mod tests {
         assert!(r.cycle_cells.is_empty());
         assert_eq!(value(&wb, s, "B1"), num(5.0));
         assert_eq!(value(&wb, s, "A1"), num(6.0));
+    }
+
+    #[test]
+    fn iterative_cycles_keep_caches_and_their_readers_recalculate() {
+        let (mut wb, sheet) = one_sheet();
+        wb.iterate = true;
+        wb.sheets.push(Sheet::new("Sheet2"));
+        let other = SheetId(1);
+        put_cached_formula(&mut wb, sheet, "A1", "B1+1", num(10.0));
+        put_cached_formula(&mut wb, sheet, "B1", "A1+1", num(20.0));
+        put_cached_formula(&mut wb, sheet, "C1", "A1*3", num(70.0));
+        put_cached_formula(&mut wb, sheet, "D1", "C1+SEQUENCE(2)", num(80.0));
+        put_num(&mut wb, sheet, "D2", 81.0);
+        wb.sheet_mut(sheet)
+            .unwrap()
+            .set_array_formula(a1("D1"), CellRange::parse_a1("D1:D2").unwrap());
+        put_cached_formula(&mut wb, other, "A1", "SUM(Sheet1!D2:D3)", num(90.0));
+        put_formula(&mut wb, other, "B1", "INDIRECT(\"Sheet1!D2\")");
+        put_formula(&mut wb, other, "C1", "C1+REPRO_UNKNOWN(1)");
+
+        let (_, result) = rebuild_and_recalc_all(&mut wb, None);
+        assert!(
+            result.cycle_cells.is_empty(),
+            "iterative cycles are unevaluated"
+        );
+        for (at, cell, expected) in [
+            (sheet, "A1", 10.0),
+            (sheet, "B1", 20.0),
+            (sheet, "C1", 30.0),
+            (sheet, "D1", 31.0),
+            (sheet, "D2", 32.0),
+            (other, "A1", 32.0),
+            (other, "B1", 32.0),
+        ] {
+            assert_eq!(value(&wb, at, cell), num(expected), "sheet {} {cell}", at.0);
+        }
+        assert_eq!(
+            result.unevaluated_cells,
+            [
+                UnevaluatedCell {
+                    sheet,
+                    cell: a1("A1"),
+                    functions: Vec::new(),
+                },
+                UnevaluatedCell {
+                    sheet,
+                    cell: a1("B1"),
+                    functions: Vec::new(),
+                },
+                UnevaluatedCell {
+                    sheet: other,
+                    cell: a1("C1"),
+                    functions: vec!["REPRO_UNKNOWN".into()],
+                },
+            ]
+        );
+        assert_eq!(
+            value(&wb, other, "C1"),
+            CellValue::Empty,
+            "an unknown-function answer cannot replace a cycle member's blank"
+        );
     }
 
     #[test]

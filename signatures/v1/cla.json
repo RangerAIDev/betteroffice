@@ -113,6 +113,102 @@
       "id": 53054099,
       "signed_at": "2026-11-11T17:42:42Z",
       "pull_request_no": 2485
+    },
+    {
+      "name": "marsimon",
+      "id": 20870550,
+      "signed_at": "2026-11-15T14:49:24Z",
+      "pull_request_no": 2618
+    },
+    {
+      "name": "deungjaho",
+      "id": 282940667,
+      "signed_at": "2026-11-17T02:04:14Z",
+      "pull_request_no": 2647
+    },
+    {
+      "name": "davidranaway",
+      "id": 130706097,
+      "signed_at": "2026-11-19T23:51:32Z",
+      "pull_request_no": 2698
+    },
+    {
+      "name": "bored-again",
+      "id": 200449216,
+      "signed_at": "2026-11-26T05:45:02Z",
+      "pull_request_no": 2854
+    },
+    {
+      "name": "yoke233",
+      "id": 2161917,
+      "signed_at": "2026-11-27T02:33:43Z",
+      "pull_request_no": 2859
+    },
+    {
+      "name": "Eliseowzy",
+      "id": 34345860,
+      "signed_at": "2026-11-29T13:13:08Z",
+      "pull_request_no": 2891
+    },
+    {
+      "name": "Joakim-T",
+      "id": 9702419,
+      "signed_at": "2026-12-02T18:12:11Z",
+      "pull_request_no": 3003
+    },
+    {
+      "name": "RuneStone0",
+      "id": 6630442,
+      "signed_at": "2026-12-05T19:57:08Z",
+      "pull_request_no": 3029
+    },
+    {
+      "name": "discordwell",
+      "id": 2106325,
+      "signed_at": "2026-12-06T10:03:16Z",
+      "pull_request_no": 3052
+    },
+    {
+      "name": "morki",
+      "id": 3584190,
+      "signed_at": "2026-12-10T10:04:18Z",
+      "pull_request_no": 3172
+    },
+    {
+      "name": "Just-Hammad",
+      "id": 142727701,
+      "signed_at": "2026-12-12T16:58:23Z",
+      "pull_request_no": 3180
+    },
+    {
+      "name": "rmorgans",
+      "id": 2200240,
+      "signed_at": "2026-12-16T06:43:14Z",
+      "pull_request_no": 3310
+    },
+    {
+      "name": "BjoernRave",
+      "id": 36173920,
+      "signed_at": "2026-12-17T14:38:39Z",
+      "pull_request_no": 3379
+    },
+    {
+      "name": "ben-ward",
+      "id": 396847,
+      "signed_at": "2026-12-17T21:06:53Z",
+      "pull_request_no": 3387
+    },
+    {
+      "name": "yipoai",
+      "id": 38052736,
+      "signed_at": "2026-12-18T03:53:45Z",
+      "pull_request_no": 3371
+    },
+    {
+      "name": "KrzysiekMazurkiewicz",
+      "id": 78723511,
+      "signed_at": "2026-12-18T06:59:53Z",
+      "pull_request_no": 3393
     }
   ]
 }

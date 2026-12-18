@@ -1,23 +1,34 @@
 import { engines } from '#agents-engines';
-import type { DocxDroppedStructure, DocxKeptParagraph, DocxCommentSaveBaseline, DocxCommentSaveIdentity, DocxParagraphTarget, DocxProposalInput, DocxProposalRecord, DocxProposalSnapshot, DocxProposalResult, DocxProposalStateRequest, YrsInlineFormatDelta, YrsSession, YrsStorySegment } from '@betteroffice/docx/yrs';
+import type { DocxDroppedStructure, DocxExportOptions, DocxKeptParagraph, DocxCommentSaveBaseline, DocxCommentSaveIdentity, DocxParagraphInput, DocxParagraphTarget, DocxProposalInput, DocxProposalRecord, DocxProposalSnapshot, DocxProposalResult, DocxProposalStateRequest, DocxTextMarks, DocxTextRun, YrsInlineFormatDelta, YrsSession, YrsStorySegment } from '@betteroffice/docx/yrs';
+import { initializeEngine, type Engine, type EngineModules } from './engine-loader';
+import { bindEngine, engineFor } from './handle-engine';
 import { readCommentPart, readSavedCommentIdentities, verifyCommentOutput, type CommentSource } from './comment-output';
-import { cellPosition, commentBody, commentRanges, commentRoot, commentText, continueList, deleteParagraph, deleteTableRow, formatParagraph, hostEdit, insertParagraphsBefore, insertParagraphsWithAnchorFormat, insertSectionBreak, replaceCommentText, setSection, insertTableRow, lineText, listLevel, mergeCells, notInTable, requireParagraph, resolveStyle, tableCells, type ParagraphStyle } from './docx-edits';
-import { createDocxBatchSchema, type DocxAgentBatch, type DocxAgentEdit, type DocxEditOutcome } from './docx-schema';
+import { cellPosition, commentBody, commentRanges, commentRoot, commentText, continueList, deleteParagraph, deleteTableRow, formatParagraph, hostEdit, insertParagraphsBefore, insertParagraphsWithAnchorFormat, insertSectionBreak, insertTable, replaceCommentText, setSection, insertTableRow, lineText, listLevel, mergeCells, notInTable, requireParagraph, resolveStyle, tableCells, type ParagraphStyle } from './docx-edits';
+import { createDocxBatchSchema, type DocxAgentBatchInput, type DocxAgentEdit, type DocxAgentEditInput, type DocxEditOutcome } from './docx-schema';
 import { compareDocxStructure, docxModelCounts, type DocxModelCounts } from './docx-structure';
 import { editLimit } from './edit-limits';
 import { cleanupGuard } from './cleanup';
+import { boundary, MAX_PROPOSAL_STEPS, spliceChange, trimChange } from './proposal-splices';
 import {
   DocumentToolError,
-  TrackedRevisionConflictError,
   AcceptDateUnsupportedError,
+  TrackedRevisionConflictError,
   ProposalDecidedInEditorError,
   unknownMatchError,
   type DocumentOptions,
+  type EngineChoice,
   type DocxRunPage,
   type ExactTextEdit,
   type GrepMatch,
   type GrepOptions,
-  type ParagraphRead,
+  type ReadResult,
+  type GrepResult,
+  type EditReceipt,
+  type ProposalList,
+  type AcceptResult,
+  type RejectResult,
+  type VerifyReport,
+  type MarkdownExport,
   type ParagraphRef,
   type Proposal,
   type ProposalChange,
@@ -80,51 +91,33 @@ interface SectionPage {
   total: number;
 }
 
+export type DocxOutlinePage<T extends 'paragraphs' | 'comments' = 'paragraphs' | 'comments'> =
+  T extends 'comments' ? OutlinePage<CommentSummary> : OutlinePage<ParagraphSummary> & { sections: SectionPage };
+
 const BLOCK_EMBEDS = new Set(['table', 'blockSdt', 'pageBreak', 'columnBreak']);
 
 type EditStep = (draft: YrsSession) => { result: Omit<DocxEditOutcome, 'index' | 'op' | 'refs'>; created?: DocxParagraphTarget[] };
 
 interface HeldProposal {
   value: Proposal;
+  splices: ProposalChange[];
+  spliceGroups: { splices: ProposalChange[]; pendingSpan: ReturnType<typeof spliceSpan>; oldText: string; insertionContext?: ProposalChange }[];
   targets: Map<string, { story: string; paraId: string; fingerprint: string }>;
   engine: DocxProposalRecord[];
   registered: Set<string>;
   editorDecisions: Map<string, 'accepted' | 'rejected'>;
+  suggest?: DocxProposalInput['suggest'];
+  localDecision?: 'accepted' | 'rejected';
 }
 
 const MAX_TEXT = 16_000;
+const MAX_OWN_STATE_VERSIONS = 256;
 
 function integer(value: number, min: number, max: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new DocumentToolError('INVALID_ARGUMENT', `${name} must be an integer from ${min} to ${max}.`);
   }
   return value;
-}
-
-function boundary(text: string, offset: number): boolean {
-  return offset === 0 || offset === text.length ||
-    !(text.charCodeAt(offset - 1) >= 0xd800 && text.charCodeAt(offset - 1) <= 0xdbff &&
-      text.charCodeAt(offset) >= 0xdc00 && text.charCodeAt(offset) <= 0xdfff);
-}
-
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-
-function graphemeCuts(text: string): Set<number> {
-  const cuts = new Set([text.length]);
-  for (const { index } of graphemes.segment(text)) cuts.add(index);
-  return cuts;
-}
-
-function trimChange(change: ProposalChange): ProposalChange {
-  const { oldText, newText } = change;
-  let left = 0;
-  while (left < oldText.length && left < newText.length && oldText[left] === newText[left]) left++;
-  const oldCuts = graphemeCuts(oldText), newCuts = graphemeCuts(newText);
-  while (left > 0 && !(oldCuts.has(left) && newCuts.has(left))) left--;
-  let right = 0;
-  while (right < oldText.length - left && right < newText.length - left && oldText[oldText.length - right - 1] === newText[newText.length - right - 1]) right++;
-  while (right > 0 && !(oldCuts.has(oldText.length - right) && newCuts.has(newText.length - right))) right--;
-  return { ...change, start: change.start + left, oldText: oldText.slice(left, oldText.length - right), newText: newText.slice(left, newText.length - right) };
 }
 
 function visibleFormatting(attributes: Record<string, unknown>): Record<string, unknown> {
@@ -148,18 +141,48 @@ function literal(query: string, caseSensitive: boolean): RegExp {
   return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
 }
 
+function spliceSpan(splices: ProposalChange[]) {
+  const { ref, start } = splices[0]!;
+  const last = splices[splices.length - 1]!;
+  return { ref, start, end: last.start + last.oldText.length };
+}
+
+function touchesChange(left: ReturnType<typeof spliceSpan>, right: ReturnType<typeof spliceSpan>): boolean {
+  if (left.ref !== right.ref) return false;
+  if (left.start === left.end && right.start === right.end) return left.start === right.start;
+  return left.start < right.end && right.start < left.end;
+}
+
+function matchesOldText(text: string, { start, oldText }: ProposalChange): boolean {
+  const end = start + oldText.length;
+  return start >= 0 && end <= text.length && text.slice(start, end) === oldText;
+}
+
+function trackedAcceptOptions(options: { tracked?: boolean; date?: string }) {
+  if (!options.tracked || options.date === undefined) return options;
+  const { date } = options;
+  const parsed = Date.parse(date);
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(date);
+  if (!Number.isFinite(parsed) || dateOnly && new Date(parsed).toISOString().slice(0, 10) !== date) {
+    throw new DocumentToolError('INVALID_ARGUMENT', 'Tracked acceptance requires an ISO date.');
+  }
+  return dateOnly ? { ...options, date: `${date}T00:00:00Z` } : options;
+}
+
 export class DocxAgentDocument {
+  readonly format = 'docx' as const;
   readonly name: string;
   private get attached() { return !this.ownsSession; }
   private get proposalPeer() { return this.attached ? this.options.editPeer : undefined; }
   private epoch = 0;
   private indexedEpoch = -1;
-  private proposalOperation?: { request?: DocxProposalStateRequest; withdrawal?: readonly string[]; withdrawalSnapshot?: DocxProposalSnapshot; snapshots: DocxProposalSnapshot[] };
+  private proposalOperation?: { held: HeldProposal; request?: DocxProposalStateRequest; withdrawal?: readonly string[]; withdrawalSnapshot?: DocxProposalSnapshot; snapshots: DocxProposalSnapshot[] };
   private proposalSnapshot?: DocxProposalSnapshot;
   private readonly ownStateVersions = new Map<string, Set<number>>();
   private readonly ownWithdrawals = new Set<string>();
   private readonly editorDecisionRevisions = new Map<string, number>();
   private paragraphs: Paragraph[] = [];
+  private paragraphsByRef = new Map<string, Paragraph>();
   private readonly identities = new Map<string, Paragraph>();
   private readonly runRevisions = new Map<string, { fingerprint: string; revision: number }>();
   private readonly proposals = new Map<string, HeldProposal>();
@@ -211,13 +234,13 @@ export class DocxAgentDocument {
       stories: entries,
       nextOffset: offset + entries.length < stories.size ? offset + entries.length : null,
       capabilities: { grep: 'literal', proposals: true, atomicEdits: true, render: !!this.options.renderer, export: !!this.session.materializeDocx()?.originalBuffer },
-      workflow: 'grep for the exact text to replace; read its ref for context; propose with match and newText; review; render; verify; export. For styles, bold/italic/underline, paragraphs, table rows, cell merges, comments and page setup, use docx_edit with the outline version.',
+      workflow: 'grep for the exact text to replace; read its ref for context; propose with match and newText; review; render; verify; export. For styles, bold/italic/underline, paragraphs, tables, table rows, cell merges, comments and page setup, use docx_edit with the outline version.',
     };
   }
 
-  list(options: { story: 'comments'; offset?: number; limit?: number; headingsOnly?: boolean }): OutlinePage<CommentSummary>;
-  list(options?: { story?: string; offset?: number; limit?: number; headingsOnly?: boolean; sectionOffset?: number; sectionLimit?: number }): OutlinePage<ParagraphSummary> & { sections: SectionPage };
-  list(options: { story?: string; offset?: number; limit?: number; headingsOnly?: boolean; sectionOffset?: number; sectionLimit?: number } = {}) {
+  list(options: { story: 'comments'; offset?: number; limit?: number; headingsOnly?: boolean }): DocxOutlinePage<'comments'>;
+  list(options?: { story?: string; offset?: number; limit?: number; headingsOnly?: boolean; sectionOffset?: number; sectionLimit?: number }): DocxOutlinePage<'paragraphs'>;
+  list(options: { story?: string; offset?: number; limit?: number; headingsOnly?: boolean; sectionOffset?: number; sectionLimit?: number } = {}): DocxOutlinePage {
     return options.story === 'comments' ? this.commentOutline(options) : this.paragraphOutline(options);
   }
 
@@ -283,7 +306,7 @@ export class DocxAgentDocument {
     };
   }
 
-  grep(options: GrepOptions) {
+  grep(options: GrepOptions): GrepResult<'docx'> {
     this.index();
     if (typeof options.query !== 'string' || !options.query || options.query.length > 1000 || /[\r\n\ufffc]/u.test(options.query)) {
       throw new DocumentToolError('INVALID_ARGUMENT', 'query must be 1–1000 characters of literal text within a paragraph.');
@@ -324,7 +347,8 @@ export class DocxAgentDocument {
     return { matches, nextCursor: null, version: this.epoch };
   }
 
-  read(ref: string, options: { start?: number; length?: number } = {}): ParagraphRead {
+  read(ref: string, options: { start?: number; length?: number } = {}): ReadResult<'docx'> {
+    if ('field' in options && options.field !== undefined) throw new DocumentToolError('UNSUPPORTED_FORMAT', 'field is an XLSX-only read option.');
     const p = this.get(ref);
     let start = integer(options.start ?? 0, 0, p.text.length, 'start');
     const length = integer(options.length ?? 4000, 1, MAX_TEXT, 'length');
@@ -377,7 +401,7 @@ export class DocxAgentDocument {
     return { version: this.epoch, paragraphs, formats, nextOffset: next < entries.length ? next : null, total: entries.length };
   }
 
-  async edit(input: DocxAgentBatch) {
+  async edit(input: DocxAgentBatchInput): Promise<EditReceipt<'docx'>> {
     this.index();
     if (Array.isArray(input?.edits) && input.edits.some(edit => edit?.op === 'delete_comment')
       && input.edits.some(edit => ['add_comment', 'reply_comment', 'resolve_comment', 'replace_comment_text'].includes(edit?.op))) {
@@ -414,11 +438,10 @@ export class DocxAgentDocument {
       throw new DocumentToolError('INVALID_ARGUMENT', `Supply an author (1-200 characters), note (up to 2000), and 1-${this.maxEdits} edits.`);
     }
     if (this.proposals.size >= 64) {
-      const closed = [...this.proposals].find(([, held]) => held.value.status !== 'pending');
+      const closed = [...this.proposals.values()].find(held => held.value.status !== 'pending');
       if (closed) {
-        this.checkEditorDecision(closed[1]);
-        this.forgetProposalOwnership(closed[1]);
-        this.proposals.delete(closed[0]);
+        this.checkEditorDecision(closed);
+        this.removeProposal(closed);
       } else throw new DocumentToolError('PROPOSAL_LIMIT', 'Reject or discard a pending proposal before staging more than 64.');
     }
     const changes: ProposalChange[] = [];
@@ -470,7 +493,27 @@ export class DocxAgentDocument {
       targets.set(p.ref, { story: p.story, paraId: p.paraId, fingerprint: p.fingerprint });
     }
     const value: Proposal = { id: `proposal${this.nextProposal++}`, author: input.author, note: input.note ?? '', status: 'pending', changes, staleRefs: [] };
-    return { value, targets, engine: [], registered: new Set(), editorDecisions: new Map() };
+    const split = changes.map(spliceChange);
+    const trimmed = changes.map(change => trimChange(change));
+    const records = split.slice();
+    let spliceCount = split.reduce((count, splices) => count + splices.length, 0);
+    if (this.attached && spliceCount > MAX_PROPOSAL_STEPS) {
+      const order = split.map((splices, index) => ({ index, count: splices.length }))
+        .sort((a, b) => b.count - a.count || a.index - b.index);
+      for (const { index, count } of order) {
+        if (spliceCount <= MAX_PROPOSAL_STEPS || count === 1) break;
+        records[index] = [trimmed[index]!];
+        spliceCount -= count - 1;
+      }
+    }
+    const spliceGroups = split.map((splices, index) => {
+      const change = changes[index]!;
+      const { start, end } = spliceSpan(splices);
+      const trim = trimmed[index]!;
+      return { splices, pendingSpan: spliceSpan([trim.oldText ? trim : change]), oldText: change.oldText.slice(start - change.start, end - change.start),
+        insertionContext: trim.oldText ? undefined : change };
+    });
+    return { value, splices: records.flat(), spliceGroups, targets, engine: [], registered: new Set(), editorDecisions: new Map() };
   }
 
   propose(input: { author: string; note?: string; edits: TextEdit[] }): Proposal {
@@ -482,11 +525,10 @@ export class DocxAgentDocument {
     if (this.proposalPeer) throw new DocumentToolError('UNSUPPORTED', 'Use proposeAsync with a DOCX editor edit peer.');
     const plan = this.prepareProposal(input);
     try {
-      const snapshot = this.proposalResult(this.session.proposeChanges({ expectVersion: plan.version, expectPreviewVersion: plan.previewVersion, proposals: plan.proposals }), plan.held.value.changes);
+      const snapshot = this.proposalResult(this.session.proposeChanges({ expectVersion: plan.version, expectPreviewVersion: plan.previewVersion, proposals: plan.proposals }), plan.held.splices);
       return this.recordProposal(plan, snapshot);
     } catch (error) {
-      this.forgetProposalOwnership(plan.held);
-      this.proposals.delete(plan.held.value.id);
+      this.removeProposal(plan.held);
       throw error;
     }
   }
@@ -497,7 +539,7 @@ export class DocxAgentDocument {
     try {
       const result = await this.proposalPeer.proposeChanges({ expectVersion: plan.version, expectPreviewVersion: plan.previewVersion, proposals: plan.proposals });
       this.synchronizeProposals(this.session.getProposals());
-      const snapshot = this.proposalResult(result, plan.held.value.changes);
+      const snapshot = this.proposalResult(result, plan.held.splices);
       const value = this.recordProposal(plan, snapshot);
       if (!plan.held.editorDecisions.size) this.checkDecisionReferences(plan.references, plan.held);
       return value;
@@ -505,16 +547,15 @@ export class DocxAgentDocument {
       if (!plan.held.editorDecisions.size && plan.held.registered.size) {
         const current = this.proposalSnapshot ?? this.session.getProposals();
         const ids = [...plan.held.registered];
-        this.proposalOperation = { withdrawal: ids, withdrawalSnapshot: current, snapshots: [] };
+        this.proposalOperation = { held: plan.held, withdrawal: ids, withdrawalSnapshot: current, snapshots: [] };
         try {
           const result = await this.proposalPeer.withdrawProposals({ expectVersion: current.version, expectPreviewVersion: current.previewVersion, ids });
-          this.finishProposalOperation(result);
-        } finally { if (this.proposalOperation) this.finishProposalOperation(); }
+          this.finishProposalOperation(plan.held, result);
+        } finally { this.finishProposalOperation(plan.held); }
         this.checkEditorDecision(plan.held);
       }
       if (!plan.held.editorDecisions.size && !plan.held.registered.size) {
-        this.forgetProposalOwnership(plan.held);
-        this.proposals.delete(plan.held.value.id);
+        this.removeProposal(plan.held);
       }
       throw error;
     }
@@ -523,23 +564,20 @@ export class DocxAgentDocument {
   private prepareProposal(input: { author: string; note?: string; edits: TextEdit[] }) {
     const held = this.prepareChanges(input);
     const { value, targets } = held;
-    const changes = value.changes;
     const references = this.captureReferences();
     const sessionId = this.session.paragraphIdentities().sessionId;
     const date = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-    const proposals = changes.map(trimChange).map((change, index): DocxProposalInput => {
+    held.suggest = { author: input.author, date };
+    const proposals = held.splices.map((change, index): DocxProposalInput & Pick<DocxProposalRecord, 'paragraph'> => {
       const { story, paraId } = targets.get(change.ref)!;
       const paragraph = { kind: 'session' as const, sessionId, story, paraId };
       const id = `${this.proposalPrefix}:${value.id}:${index}`;
-      const suggest = { author: input.author, date };
+      const suggest = held.suggest!;
       const offset = this.acceptedOffset(story, paraId, change.start);
       if (!change.oldText) return { id, paragraph, suggest, op: 'insertText', at: { offset }, text: change.newText };
       return { id, paragraph, suggest, op: 'replaceText', at: { offset }, search: change.oldText, replaceWith: change.newText };
     });
-    held.engine = proposals.map((proposal, index): DocxProposalRecord => {
-      const target = targets.get(changes[index].ref)!;
-      return { id: proposal.id, state: 'proposed', paragraph: { kind: 'session', sessionId, story: target.story, paraId: target.paraId }, revisionIds: [], changed: false };
-    });
+    held.engine = proposals.map(({ id, paragraph }): DocxProposalRecord => ({ id, state: 'proposed', paragraph, revisionIds: [], changed: false }));
     this.proposals.set(value.id, held);
     const snapshot = this.proposalSnapshot ?? this.session.getProposals();
     return { held, proposals, references, version: snapshot.version, previewVersion: snapshot.previewVersion };
@@ -558,37 +596,36 @@ export class DocxAgentDocument {
     return structuredClone({ ...held.value, staleRefs: held.value.status === 'pending' ? this.staleRefs(held) : [] });
   }
 
-  listProposals() {
+  listProposals(): ProposalList<'docx'> {
     this.index();
     return [...this.proposals.values()].map(({ value }) => ({ id: value.id, author: value.author, note: value.note.slice(0, 120), status: value.status, changes: value.changes.length, ...(value.records && { records: structuredClone(value.records) }) }));
   }
 
   private async acceptHeadless(id: string, options: { tracked?: boolean; date?: string } = {}) {
     const held = this.pending(id);
-    if (options.tracked && options.date !== undefined && !Number.isFinite(Date.parse(options.date))) {
-      throw new DocumentToolError('INVALID_ARGUMENT', 'Tracked acceptance requires an ISO date.');
-    }
-    const draft = await this.fork();
+    options = trackedAcceptOptions(options);
+    const baseVersion = this.session.version();
+    const draft = await this.forkForAdoption(true);
     const release = cleanupGuard(() => draft.destroy());
     try {
       this.checkPending(held);
       const vector = draft.encodeStateVector();
       this.apply(draft, held, options.tracked ? { name: held.value.author, date: options.date ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z') } : undefined);
       this.checkPending(held);
-      this.session.addUndoBoundary();
-      try { this.session.applyLocalUpdate(draft.encodeStateAsUpdate(vector)); }
-      finally { this.session.addUndoBoundary(); }
+      this.adoptDraft(draft, vector, this.session.version() === baseVersion);
       held.value.status = 'accepted';
       return { id, status: 'accepted' as const, tracked: options.tracked ?? false, changes: held.value.changes.length };
     } catch (error) { throw release.failed(error); } finally { release.run(); }
   }
 
-  async accept(id: string, options: { tracked?: boolean; date?: string } = {}) {
+  async accept(id: string, options: { tracked?: boolean; date?: string } = {}): Promise<AcceptResult<'docx'>> {
     if (!this.attached) return this.acceptHeadless(id, options);
     const held = this.proposal(id);
     this.checkEditorDecision(held);
-    if (options.date !== undefined) throw new AcceptDateUnsupportedError();
+    if (this.proposalPeer && options.date !== undefined) throw new AcceptDateUnsupportedError();
+    options = trackedAcceptOptions(options);
     this.checkPending(held);
+    if (!this.proposalPeer) return this.acceptAttached(held, options);
     await Promise.resolve();
     this.synchronizeProposals(this.session.getProposals());
     this.checkEditorDecision(held);
@@ -599,7 +636,87 @@ export class DocxAgentDocument {
     return { id, status: this.settledStatus(held), tracked: options.tracked ?? false, changes: held.value.changes.length };
   }
 
-  reject(id: string) {
+  private setLocalDecision(held: HeldProposal, state: 'accepted' | 'rejected') {
+    held.localDecision = state;
+    held.value.status = state;
+    held.value.records = held.engine.map(({ id }) => ({ id, state }));
+  }
+
+  private async acceptAttached(held: HeldProposal, options: { tracked?: boolean; date?: string }) {
+    this.checkPending(held);
+    const before = this.captureReferences();
+    const { snapshot } = this.proposalDecision(held, 'accepted');
+    const ids = held.engine.map(record => record.id);
+    const author = options.tracked ? { name: held.value.author, date: options.date ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z') } : undefined;
+    const trial = await this.fork();
+    const trialRelease = cleanupGuard(() => trial.destroy());
+    try {
+      this.checkPending(held);
+      this.checkDecisionReferences(before, held);
+      trial.mirrorWorkerDocument({ version: trial.version(), proposals: {
+        previewVersion: snapshot.previewVersion,
+        entries: snapshot.proposals.map(record => ({ record, key: record.id, suggest: held.suggest! })),
+      } });
+      trial.mirrorWorkerDocument(null);
+      this.proposalResult(trial.withdrawProposals({ ids, expectVersion: trial.version(), expectPreviewVersion: snapshot.previewVersion, keepRevisions: false }), held.splices);
+      this.apply(trial, held, author);
+    } catch (error) { throw trialRelease.failed(error); } finally { trialRelease.run(); }
+    const draft = await this.fork();
+    const release = cleanupGuard(() => draft.destroy());
+    let withdrawn = false;
+    let applied = false;
+    try {
+      this.checkPending(held);
+      this.checkDecisionReferences(before, held);
+      this.proposalOperation = { held, withdrawal: ids, withdrawalSnapshot: snapshot, snapshots: [] };
+      const result = this.session.withdrawProposals({ ids, expectVersion: snapshot.version, expectPreviewVersion: snapshot.previewVersion, keepRevisions: false });
+      const withdrawnVersion = this.session.version();
+      if (result.ok) {
+        withdrawn = true;
+        this.setLocalDecision(held, 'rejected');
+      }
+      this.finishProposalOperation(held, result);
+      const settled = this.proposalResult(result, held.splices);
+      this.checkDecisionReferences(before, held);
+      draft.applyUpdate(this.session.encodeStateAsUpdate(draft.encodeStateVector()));
+      const stale = this.staleRefs(held);
+      if (stale.length) this.stale(stale);
+      if (this.session.version() !== settled.version || this.session.version() !== withdrawnVersion) throw new DocumentToolError('STALE_TARGET', 'The document changed after proposal withdrawal.', { id: held.value.id });
+      const vector = draft.encodeStateVector();
+      this.apply(draft, held, author);
+      const update = draft.encodeStateAsUpdate(vector);
+      const others = [...this.proposals.values()].filter(other => other !== held && other.value.status === 'pending');
+      this.session.addUndoBoundary();
+      try {
+        this.setLocalDecision(held, 'accepted');
+        this.session.applyLocalUpdate(update);
+        applied = true;
+      } finally { this.session.addUndoBoundary(); }
+      const appliedSplices = held.spliceGroups.flatMap(group => group.splices);
+      this.preserveReferences(before, this.session.version(), this.agentDecisionChanges(appliedSplices, 'accepted', options.tracked ?? false), held);
+      const edited = new Set([...held.targets.values()].map(({ story, paraId }) => `${story}\u0000${paraId}`));
+      for (const other of others) {
+        if (other.value.status !== 'pending') continue;
+        for (const target of other.targets.values()) if (edited.has(`${target.story}\u0000${target.paraId}`)) target.fingerprint = '\u0000stale';
+      }
+      this.checkDecisionReferences(before, held);
+      return { id: held.value.id, status: this.settledStatus(held), tracked: options.tracked ?? false, changes: held.value.changes.length };
+    } catch (error) {
+      this.finishProposalOperation(held);
+      if (withdrawn) {
+        if (!applied) {
+          this.setLocalDecision(held, 'rejected');
+          this.preserveReferences(before, this.session.version());
+        }
+        throw release.failed(new DocumentToolError(error instanceof DocumentToolError ? error.code : 'ACCEPT_FAILED', error instanceof Error ? error.message : String(error), {
+          ...(error instanceof DocumentToolError ? error.details : undefined), withdrawn: true, id: held.value.id, status: this.settledStatus(held), ...(applied && { applied: true }),
+        }));
+      }
+      throw release.failed(error);
+    } finally { release.run(); }
+  }
+
+  reject(id: string): RejectResult<'docx'> {
     const held = this.proposal(id);
     this.checkEditorDecision(held);
     if (held.value.status !== 'pending') throw new DocumentToolError('PROPOSAL_CLOSED', `Proposal is ${held.value.status}.`);
@@ -608,7 +725,7 @@ export class DocxAgentDocument {
     return { id, status: this.attached ? this.settledStatus(held) : 'rejected' as const };
   }
 
-  async rejectAsync(id: string) {
+  async rejectAsync(id: string): Promise<RejectResult<'docx'>> {
     if (!this.proposalPeer) return this.reject(id);
     const held = this.proposal(id);
     this.checkEditorDecision(held);
@@ -622,16 +739,14 @@ export class DocxAgentDocument {
     const held = this.proposal(id);
     this.checkEditorDecision(held);
     if (held.value.status === 'pending') await this.decideProposalAsync(held, 'rejected');
-    this.forgetProposalOwnership(held);
-    this.proposals.delete(id);
+    this.removeProposal(held);
   }
 
   discard(id: string) {
     const held = this.proposal(id);
     this.checkEditorDecision(held);
     if (this.attached && held.value.status === 'pending') this.decideProposal(held, 'rejected');
-    this.forgetProposalOwnership(held);
-    this.proposals.delete(id);
+    this.removeProposal(held);
   }
 
   async render(page = 1, proposalId?: string) {
@@ -652,6 +767,23 @@ export class DocxAgentDocument {
     return this.exportBytes(proposalId);
   }
 
+  async exportMarkdown(options: Partial<DocxExportOptions> = {}): Promise<MarkdownExport<'docx'>> {
+    if (this.closed) throw new DocumentToolError('CLOSED', 'This document is closed. Open it again.');
+    const exportOptions: DocxExportOptions = { ...options, revisionView: options.revisionView ?? 'accepted' };
+    const snapshot = this.attached ? this.session.getProposals() : undefined;
+    if (snapshot) this.synchronizeProposals(snapshot);
+    const pending = snapshot && this.previewDecisions(this.proposalSnapshot ?? snapshot, true);
+    if (!pending?.size) return this.session.exportMarkdown(exportOptions);
+    const draft = await this.fork();
+    const release = cleanupGuard(() => draft.destroy());
+    try {
+      const current = this.session.getProposals();
+      this.synchronizeProposals(current);
+      this.projectProposals(draft, undefined, this.previewDecisions(this.proposalSnapshot ?? current, true));
+      return draft.exportMarkdown(exportOptions);
+    } catch (error) { throw release.failed(error); } finally { release.run(); }
+  }
+
   /** Paragraphs the last export wrote as their source bytes, see `DocxSavedDocument.keptUnchanged`. */
   exportKeptUnchanged() {
     return this.lastKeptUnchanged;
@@ -668,6 +800,7 @@ export class DocxAgentDocument {
 
   private async exportBytes(proposalId?: string, updateModifiedDate = true, inspect?: (draft: YrsSession) => void): Promise<Uint8Array> {
     const held = proposalId ? this.pending(proposalId) : undefined;
+    const engine = await engineFor(this.session, 'docx');
     const draft = await this.fork();
     const release = cleanupGuard(() => draft.destroy());
     try {
@@ -680,7 +813,7 @@ export class DocxAgentDocument {
       const comments = draft.listComments();
       const baseline = this.commentSaveBaseline && JSON.stringify(comments) === JSON.stringify(this.commentSaveBaseline.comments)
         ? this.commentSaveBaseline : undefined;
-      const saved = await engines.get('docx').module.yrs.saveYrsDocx(draft, { updateModifiedDate,
+      const saved = await engine.module.yrs.saveYrsDocx(draft, { updateModifiedDate, useLocalProvenance: true,
         commentIdentities: this.deletedComments.size ? this.commentSaveIdentities : undefined,
         commentBaseline: baseline,
         commentDeletion: !!baseline && !held && this.commentSaveBaselineVersion === version,
@@ -715,16 +848,17 @@ export class DocxAgentDocument {
       }
       return bytes;
     } catch (error) {
-      if (error instanceof engines.get('docx').module.yrs.DocxSectionError) throw release.failed(new DocumentToolError('UNSUPPORTED', error.message));
+      if (error instanceof engine.module.yrs.DocxSectionError) throw release.failed(new DocumentToolError('UNSUPPORTED', error.message));
       throw release.failed(error);
     } finally { release.run(); }
   }
 
-  async verify(proposalId?: string, options: { structure?: boolean } = {}) {
+  async verify(proposalId?: string, options: { structure?: boolean } = {}): Promise<VerifyReport<'docx'>> {
     const structure = options.structure ?? true;
     let after: DocxModelCounts | undefined;
     const bytes = await this.exportBytes(proposalId, true, structure ? draft => { after = docxModelCounts(draft); } : undefined);
-    const reopened = await openDocx(bytes);
+    const engine = await engineFor(this.session, 'docx');
+    const reopened = await openDocxWithEngine(bytes, {}, engine);
     const release = cleanupGuard(() => reopened.close());
     try {
       const kept = this.lastKeptUnchanged;
@@ -733,7 +867,7 @@ export class DocxAgentDocument {
       const source = this.session.materializeDocx()?.originalBuffer;
       if (!structure || !source || !after) return { reopened: true, bytes: bytes.length, paragraphs, checks: ['save', 'reopen'], unchecked: ['visual fidelity', 'semantic correctness', ...(structure ? [] : ['structure'])], structureDropped: dropped, keptUnchanged: kept };
       const original = new Uint8Array(source);
-      this.sourceCounts ??= await sourceModelCounts(original);
+      this.sourceCounts ??= await sourceModelCounts(original, engine.module);
       const report = await compareDocxStructure(original, bytes, this.sourceCounts, after);
       return { reopened: true, bytes: bytes.length, paragraphs, checks: ['save', 'reopen', 'structure'], structure: report, unchecked: ['visual fidelity', 'semantic correctness'], structureDropped: dropped, keptUnchanged: kept };
     } catch (error) { throw release.failed(error); } finally { release.run(); }
@@ -752,6 +886,7 @@ export class DocxAgentDocument {
     this.identities.clear();
     this.runRevisions.clear();
     this.paragraphs = [];
+    this.paragraphsByRef.clear();
     if (this.ownsSession) this.session.destroy();
   }
 
@@ -764,10 +899,15 @@ export class DocxAgentDocument {
       snapshot = this.proposalSnapshot ?? snapshot;
     }
     const paragraphs: Paragraph[] = [];
+    const byRef = new Map<string, Paragraph>();
     const active = new Set<string>();
     const cells = new Map<string, TableCellPosition>();
     const stories = this.session.storyIds();
-    const segmentsByStory = new Map(stories.map(story => [story, this.attached ? this.projectSegments(this.session.storySegments(story), snapshot!) : this.session.storySegments(story)]));
+    const decisions = snapshot && this.previewDecisions(snapshot);
+    const segmentsByStory = new Map(stories.map(story => {
+      const segments = this.session.storySegments(story);
+      return [story, decisions ? this.projectSegments(segments, decisions) : segments] as const;
+    }));
     for (const [story, segments] of segmentsByStory) {
       for (const [cell, position] of tableCells(story, segments)) cells.set(cell, cellPosition(position));
     }
@@ -813,6 +953,7 @@ export class DocxAgentDocument {
           };
           this.identities.set(key, p);
           paragraphs.push(p);
+          if (!byRef.has(p.ref)) byRef.set(p.ref, p);
           text = ''; runs = []; segments = [];
         } else {
           const values = segment.kind === 'text' ? segment.text.split(/([\t\r\n\v\f])/u).filter(Boolean) : ['\ufffc'];
@@ -828,6 +969,7 @@ export class DocxAgentDocument {
     for (const key of this.identities.keys()) if (!active.has(key)) this.identities.delete(key);
     for (const p of paragraphs) p.table = cells.get(p.story);
     this.paragraphs = paragraphs;
+    this.paragraphsByRef = byRef;
     this.indexedEpoch = this.epoch;
   }
 
@@ -837,7 +979,7 @@ export class DocxAgentDocument {
 
   private get(ref: string): Paragraph {
     this.index();
-    const p = this.paragraphs.find(p => p.ref === ref);
+    const p = this.paragraphsByRef.get(ref);
     if (!p) throw new DocumentToolError('UNKNOWN_REF', 'Paragraph missing. Use list or grep to find a current ref.', { ref });
     return p;
   }
@@ -869,7 +1011,11 @@ export class DocxAgentDocument {
 
   private staleRefs(held: HeldProposal): string[] {
     this.index();
-    return [...held.targets].filter(([ref, target]) => this.paragraphs.find(p => p.ref === ref)?.fingerprint !== target.fingerprint).map(([ref]) => ref);
+    return [...held.targets].filter(([ref, target]) => {
+      const paragraph = this.paragraphsByRef.get(ref);
+      return !paragraph || paragraph.fingerprint !== target.fingerprint || held.spliceGroups.some(({ insertionContext }) =>
+        insertionContext?.ref === ref && !matchesOldText(paragraph.text, insertionContext));
+    }).map(([ref]) => ref);
   }
 
   private stale(refs: string[]): never {
@@ -878,20 +1024,48 @@ export class DocxAgentDocument {
 
   private async fork(clientId?: number): Promise<YrsSession> {
     this.index();
-    const { module } = await engines.load('docx');
-    const draft = await module.yrs.createYrsSession({ clientId });
+    const engine = await engineFor(this.session, 'docx');
+    const draft = await engine.module.yrs.createYrsSession({ clientId });
     try {
       const source = this.session.materializeDocx()?.originalBuffer;
       const state = this.session.encodeState();
       if (source) {
         const bytes = new Uint8Array(source);
         const host = draft.openDocx(bytes, false);
-        draft.bootstrapPeer(state, this.session.encodePeerMetadata(), bytes, host);
+        const metadata = this.session.encodePeerMetadata();
+        const sidecar = this.session.encodeEditProvenanceForTransfer?.(state);
+        if (sidecar !== undefined && typeof draft.bootstrapPeerWithProvenance === 'function') {
+          draft.bootstrapPeerWithProvenance(state, metadata, bytes, host, sidecar);
+        } else {
+          draft.bootstrapPeer(state, metadata, bytes, host);
+        }
       } else {
         draft.loadState(state);
       }
+      bindEngine(draft, engine);
       return draft;
     } catch (error) { throw cleanupGuard(() => draft.destroy()).failed(error); }
+  }
+
+  private async forkForAdoption(carryProvenance: boolean) {
+    const draft = await this.fork();
+    try {
+      if (carryProvenance) draft.beginUndoCapture();
+      return draft;
+    } catch (error) { throw cleanupGuard(() => draft.destroy()).failed(error); }
+  }
+
+  private adoptDraft(draft: YrsSession, vector: Uint8Array, carryProvenance: boolean) {
+    const update = draft.encodeStateAsUpdate(vector);
+    this.session.addUndoBoundary();
+    try {
+      const sidecar = carryProvenance ? draft.encodeEditProvenanceForTransfer?.(update, vector) : undefined;
+      if (sidecar !== undefined && typeof this.session.applyLocalUpdateWithProvenance === 'function') {
+        this.session.applyLocalUpdateWithProvenance(update, sidecar);
+      } else {
+        this.session.applyLocalUpdate(update);
+      }
+    } finally { this.session.addUndoBoundary(); }
   }
 
   private runRevision(p: Paragraph) {
@@ -907,7 +1081,7 @@ export class DocxAgentDocument {
     return { epoch: this.indexedEpoch, paragraphs: this.paragraphs.map(p => ({ ...p })), decisions: new Map(this.editorDecisionRevisions) };
   }
 
-  private preserveReferences(before: ReturnType<DocxAgentDocument['captureReferences']>, version: string, changes: ProposalChange[] = []) {
+  private preserveReferences(before: ReturnType<DocxAgentDocument['captureReferences']>, version: string, changes: ProposalChange[] = [], accepted?: HeldProposal) {
     if (this.session.version() !== version) return;
     this.index();
     const touched = new Set(before.paragraphs.filter(previous => {
@@ -916,12 +1090,22 @@ export class DocxAgentDocument {
     }).map(previous => previous.ref));
     if (before.paragraphs.length !== this.paragraphs.length || before.paragraphs.some(previous => {
       if (touched.has(previous.ref)) return false;
-      const current = this.paragraphs.find(p => p.ref === previous.ref);
+      const current = this.paragraphsByRef.get(previous.ref);
       const edits = changes.filter(change => change.ref === previous.ref).sort((a, b) => b.start - a.start);
       let expected = previous.text;
       for (const edit of edits) expected = expected.slice(0, edit.start) + edit.newText + expected.slice(edit.start + edit.oldText.length);
       return !current || current.text !== expected || (!edits.length && current.fingerprint !== previous.fingerprint);
     })) return;
+    const previousByRef = new Map<string, Paragraph>();
+    for (const previous of before.paragraphs) {
+      if (!previousByRef.has(previous.ref)) previousByRef.set(previous.ref, previous);
+    }
+    const matchesByRef = new Map<string, Array<Omit<ExactTextEdit, 'newText'>>>();
+    for (const match of this.matches.values()) {
+      const matches = matchesByRef.get(match.ref) ?? [];
+      if (!matches.length) matchesByRef.set(match.ref, matches);
+      matches.push(match);
+    }
     const shift = (ref: string, offset: number, right = false, afterInsertion = right) => {
       let delta = 0;
       for (const change of changes.filter(change => change.ref === ref).sort((a, b) => a.start - b.start)) {
@@ -932,12 +1116,13 @@ export class DocxAgentDocument {
       }
       return offset + delta;
     };
+    const acceptedSpans = accepted ? changes.map(({ ref, start, oldText }) => ({ ref, start, end: start + oldText.length })) : [];
     for (const p of this.paragraphs) {
-      const previous = before.paragraphs.find(entry => entry.ref === p.ref);
+      const previous = previousByRef.get(p.ref);
       if (!previous || touched.has(p.ref)) continue;
       p.revision = previous.revision;
-      for (const match of this.matches.values()) {
-        if (match.ref !== p.ref || match.revision !== previous.revision || match.start === undefined) continue;
+      for (const match of matchesByRef.get(p.ref) ?? []) {
+        if (match.revision !== previous.revision || match.start === undefined) continue;
         if (previous.text.slice(match.start, match.start + match.oldText.length) !== match.oldText) continue;
         const start = shift(p.ref, match.start, true);
         const end = shift(p.ref, match.start + match.oldText.length, true, false);
@@ -947,9 +1132,24 @@ export class DocxAgentDocument {
       for (const held of this.proposals.values()) {
         const target = held.targets.get(p.ref);
         if (target?.fingerprint !== previous.fingerprint) continue;
+        if (accepted && held !== accepted && held.value.status === 'pending') {
+          if (!this.proposalPeer && changes.some(change => change.ref === p.ref)) continue;
+          if (held.spliceGroups.some(({ pendingSpan }) => pendingSpan.ref === p.ref &&
+            acceptedSpans.some(edit => touchesChange(pendingSpan, edit)))) {
+            target.fingerprint = '\u0000stale';
+            continue;
+          }
+        }
         target.fingerprint = p.fingerprint;
-        if (held.value.status === 'pending') for (const change of held.value.changes) {
-          if (change.ref === p.ref) change.start = shift(p.ref, change.start);
+        if (held.value.status === 'pending') {
+          for (const change of held.value.changes) if (change.ref === p.ref) change.start = shift(p.ref, change.start, true);
+          for (const { pendingSpan } of held.spliceGroups) if (pendingSpan.ref === p.ref) {
+            const start = shift(p.ref, pendingSpan.start, true);
+            pendingSpan.end += start - pendingSpan.start;
+            pendingSpan.start = start;
+          }
+          const splices = new Set([...held.splices, ...held.spliceGroups.flatMap(group => group.splices)]);
+          for (const splice of splices) if (splice.ref === p.ref) splice.start = shift(p.ref, splice.start, true);
         }
       }
     }
@@ -964,23 +1164,27 @@ export class DocxAgentDocument {
 
   private revisionConflicts(changes: ProposalChange[]) {
     const snapshot = this.proposalSnapshot ?? this.session.getProposals();
+    const decisions = this.previewDecisions(snapshot);
     return this.session.listRevisions().flatMap(revision => {
       const paragraphs = this.paragraphs.filter(p => p.story === revision.story);
       const first = paragraphs.findIndex(p => p.paraId === revision.range.start.paraId);
       const last = paragraphs.findIndex(p => p.paraId === revision.range.end.paraId);
       if (first < 0 || last < 0) return [];
       const project = (paragraph: Paragraph, offset: number) => {
-        let segments: YrsStorySegment[] = [];
-        for (const segment of this.session.storySegments(revision.story)) {
-          if (segment.kind === 'pilcrow') {
-            if (segment.paraId === paragraph.paraId) break;
-            segments = [];
-          } else segments.push(segment);
+        let segments = this.session.paragraphSegments(revision.story, paragraph.paraId);
+        if (!segments) {
+          const story = this.session.storySegments(revision.story);
+          let start = 0;
+          for (const [index, segment] of story.entries()) {
+            if (segment.kind === 'pilcrow') start = index + 1;
+          }
+          segments = story.slice(start);
         }
         let raw = 0, visible = 0;
         for (const segment of segments) {
+          if (segment.kind === 'pilcrow') break;
           const length = segment.kind === 'text' ? segment.text.length : 1;
-          const shown = this.projectSegments([segment], snapshot).length > 0;
+          const shown = this.projectSegments([segment], decisions).length > 0;
           if (offset <= raw + length) return visible + (shown ? Math.max(0, offset - raw) : 0);
           raw += length;
           if (shown) visible += length;
@@ -1004,7 +1208,7 @@ export class DocxAgentDocument {
 
   private proposalResult(result: DocxProposalResult, changes?: ProposalChange[]): DocxProposalSnapshot {
     if (!result.ok && result.failure.code === 'tracked-revision-conflict') {
-      const affected = changes ?? [...this.proposals.values()].filter(held => held.value.status === 'pending').flatMap(held => held.value.changes);
+      const affected = changes ?? [...this.proposals.values()].filter(held => held.value.status === 'pending').flatMap(held => held.splices);
       const conflicts = this.revisionConflicts(affected);
       if (conflicts.length) throw new TrackedRevisionConflictError(conflicts);
       throw new DocumentToolError('PROTECTED_CONTENT', result.failure.message, result.failure);
@@ -1013,7 +1217,7 @@ export class DocxAgentDocument {
     return result.snapshot;
   }
 
-  private synchronizeProposals(snapshot: DocxProposalSnapshot) {
+  private synchronizeProposals(snapshot: DocxProposalSnapshot, forgetOwnership = true) {
     if (this.proposalOperation) {
       this.proposalOperation.snapshots.push(snapshot);
       return;
@@ -1044,18 +1248,21 @@ export class DocxAgentDocument {
         else held.registered.delete(record.id);
         return current;
       });
-      held.value.records = held.engine.map(({ id, state }) => ({ id, state }));
-      held.value.status = held.engine.some(record => record.state === 'proposed') ? 'pending' : this.settledStatus(held);
-      if (!held.registered.size) this.forgetProposalOwnership(held);
+      held.value.records = held.engine.map(({ id, state }) => ({ id, state: held.localDecision ?? state }));
+      held.value.status = held.localDecision ?? (held.engine.some(record => record.state === 'proposed') ? 'pending' : this.settledStatus(held));
+      if (forgetOwnership && !held.registered.size) this.forgetProposalOwnership(held);
     }
     for (const key of touched) this.editorDecisionRevisions.set(key, (this.editorDecisionRevisions.get(key) ?? 0) + 1);
     if (touched.size) this.indexedEpoch = -1;
   }
 
-  private finishProposalOperation(result?: DocxProposalResult) {
-    const operation = this.proposalOperation!;
+  private finishProposalOperation(held: HeldProposal, result?: DocxProposalResult) {
+    const operation = this.proposalOperation;
+    if (operation?.held !== held) return;
     this.proposalOperation = undefined;
-    if (result?.ok) {
+    if (this.closed) return;
+    const stillHeld = this.proposals.get(held.value.id) === held;
+    if (result?.ok && stillHeld) {
       for (const change of operation.request?.changes ?? []) {
         const versions = this.ownStateVersions.get(change.id) ?? new Set<number>();
         versions.add(operation.request!.expectPreviewVersion + 1);
@@ -1068,22 +1275,18 @@ export class DocxAgentDocument {
         if (operation.withdrawal?.includes(id)) this.ownWithdrawals.add(id);
       }
     }
-    for (const snapshot of operation.snapshots) this.synchronizeProposals(snapshot);
-    if (result?.ok) this.synchronizeProposals(result.snapshot);
-    this.synchronizeProposals(this.session.getProposals());
-    if (result?.ok) for (const change of operation.request?.changes ?? []) {
-      if (change.state === 'proposed') this.ownStateVersions.delete(change.id);
+    for (const snapshot of operation.snapshots) this.synchronizeProposals(snapshot, false);
+    if (result?.ok) this.synchronizeProposals(result.snapshot, false);
+    this.synchronizeProposals(this.session.getProposals(), false);
+    for (const proposal of this.proposals.values()) {
+      if (!proposal.registered.size) this.forgetProposalOwnership(proposal);
     }
-    for (const versions of this.ownStateVersions.values()) {
-      for (const version of versions) {
-        if (versions.size <= 256) break;
-        versions.delete(version);
-      }
-    }
-    for (const entries of [this.ownStateVersions, this.ownWithdrawals]) {
-      for (const id of entries.keys()) {
-        if (entries.size <= 256) break;
-        entries.delete(id);
+    if (result?.ok && stillHeld) for (const change of operation.request?.changes ?? []) {
+      if (change.state === 'proposed') {
+        this.ownStateVersions.delete(change.id);
+      } else {
+        const versions = this.ownStateVersions.get(change.id);
+        if (versions && versions.size > MAX_OWN_STATE_VERSIONS) versions.delete(versions.values().next().value!);
       }
     }
   }
@@ -1093,6 +1296,11 @@ export class DocxAgentDocument {
       this.ownStateVersions.delete(id);
       this.ownWithdrawals.delete(id);
     }
+  }
+
+  private removeProposal(held: HeldProposal) {
+    this.forgetProposalOwnership(held);
+    this.proposals.delete(held.value.id);
   }
 
   private checkEditorDecision(held: HeldProposal) {
@@ -1110,7 +1318,7 @@ export class DocxAgentDocument {
   }
 
   private settledStatus(held: HeldProposal) {
-    return held.engine.some(record => record.state === 'accepted') ? 'accepted' as const : 'rejected' as const;
+    return held.localDecision ?? (held.engine.some(record => record.state === 'accepted') ? 'accepted' as const : 'rejected' as const);
   }
 
   private observeProposals(snapshot: DocxProposalSnapshot) {
@@ -1149,22 +1357,22 @@ export class DocxAgentDocument {
     let decided: DocxProposalSnapshot | undefined;
     let settled: DocxProposalSnapshot | undefined;
     try {
-      this.proposalOperation = { request: decision.request, snapshots: [] };
+      this.proposalOperation = { held, request: decision.request, snapshots: [] };
       const result = this.session.setProposalStates(decision.request);
-      this.finishProposalOperation(result);
+      this.finishProposalOperation(held, result);
       decided = result.ok ? result.snapshot : undefined;
       this.checkEditorDecision(held);
-      decided = this.proposalResult(result, held.value.changes);
+      decided = this.proposalResult(result, held.splices);
       this.checkDecisionReferences(before, held);
       const ids = held.engine.map(record => record.id);
-      this.proposalOperation = { withdrawal: ids, withdrawalSnapshot: decided, snapshots: [] };
+      this.proposalOperation = { held, withdrawal: ids, withdrawalSnapshot: decided, snapshots: [] };
       const withdrawal = this.session.withdrawProposals({ ids, expectVersion: decided.version, expectPreviewVersion: decided.previewVersion, keepRevisions });
-      this.finishProposalOperation(withdrawal);
-      settled = this.proposalResult(withdrawal, held.value.changes);
-      this.preserveReferences(before, settled.version, this.agentDecisionChanges(held, state, keepRevisions));
+      this.finishProposalOperation(held, withdrawal);
+      settled = this.proposalResult(withdrawal, held.splices);
+      this.preserveReferences(before, settled.version, this.agentDecisionChanges(held.splices, state, keepRevisions));
       this.checkDecisionReferences(before, held);
     } catch (error) {
-      if (this.proposalOperation) this.finishProposalOperation();
+      this.finishProposalOperation(held);
       if (settled) {
         if (error instanceof DocumentToolError) throw new DocumentToolError(error.code, `The agent decision applied. ${error.message}`, { ...error.details, applied: true, id: held.value.id, status: this.settledStatus(held) });
         throw error;
@@ -1172,10 +1380,10 @@ export class DocxAgentDocument {
       if (decided) {
         const rollback = this.proposalRollback(held, decision, decided);
         if (rollback.changes.length) {
-          this.proposalOperation = { request: rollback, snapshots: [] };
-          try { this.finishProposalOperation(this.session.setProposalStates(rollback)); }
-          catch { if (this.proposalOperation) this.finishProposalOperation(); }
-          finally { if (this.proposalOperation) this.finishProposalOperation(); }
+          this.proposalOperation = { held, request: rollback, snapshots: [] };
+          try { this.finishProposalOperation(held, this.session.setProposalStates(rollback)); }
+          catch { this.finishProposalOperation(held); }
+          finally { this.finishProposalOperation(held); }
         }
       }
       this.checkEditorDecision(held);
@@ -1192,22 +1400,22 @@ export class DocxAgentDocument {
     let decided: DocxProposalSnapshot | undefined;
     let settled: DocxProposalSnapshot | undefined;
     try {
-      this.proposalOperation = { request: decision.request, snapshots: [] };
+      this.proposalOperation = { held, request: decision.request, snapshots: [] };
       const result = await peer.setProposalStates(decision.request);
-      this.finishProposalOperation(result);
+      this.finishProposalOperation(held, result);
       decided = result.ok ? result.snapshot : undefined;
       this.checkEditorDecision(held);
-      decided = this.proposalResult(result, held.value.changes);
+      decided = this.proposalResult(result, held.splices);
       this.checkDecisionReferences(before, held);
       const ids = held.engine.map(record => record.id);
-      this.proposalOperation = { withdrawal: ids, withdrawalSnapshot: decided, snapshots: [] };
+      this.proposalOperation = { held, withdrawal: ids, withdrawalSnapshot: decided, snapshots: [] };
       const withdrawal = await peer.withdrawProposals({ ids, expectVersion: decided.version, expectPreviewVersion: decided.previewVersion, keepRevisions });
-      this.finishProposalOperation(withdrawal);
-      settled = this.proposalResult(withdrawal, held.value.changes);
-      this.preserveReferences(before, settled.version, this.agentDecisionChanges(held, state, keepRevisions));
+      this.finishProposalOperation(held, withdrawal);
+      settled = this.proposalResult(withdrawal, held.splices);
+      this.preserveReferences(before, settled.version, this.agentDecisionChanges(held.splices, state, keepRevisions), state === 'accepted' ? held : undefined);
       this.checkDecisionReferences(before, held);
     } catch (error) {
-      if (this.proposalOperation) this.finishProposalOperation();
+      this.finishProposalOperation(held);
       if (settled) {
         if (error instanceof DocumentToolError) throw new DocumentToolError(error.code, `The agent decision applied. ${error.message}`, { ...error.details, applied: true, id: held.value.id, status: this.settledStatus(held) });
         throw error;
@@ -1215,10 +1423,10 @@ export class DocxAgentDocument {
       if (decided) {
         const rollback = this.proposalRollback(held, decision, decided);
         if (rollback.changes.length) {
-          this.proposalOperation = { request: rollback, snapshots: [] };
-          try { this.finishProposalOperation(await peer.setProposalStates(rollback)); }
-          catch { if (this.proposalOperation) this.finishProposalOperation(); }
-          finally { if (this.proposalOperation) this.finishProposalOperation(); }
+          this.proposalOperation = { held, request: rollback, snapshots: [] };
+          try { this.finishProposalOperation(held, await peer.setProposalStates(rollback)); }
+          catch { this.finishProposalOperation(held); }
+          finally { this.finishProposalOperation(held); }
         }
       }
       this.checkEditorDecision(held);
@@ -1226,22 +1434,22 @@ export class DocxAgentDocument {
     }
   }
 
-  private agentDecisionChanges(held: HeldProposal, state: 'accepted' | 'rejected', keepRevisions: boolean) {
-    return state === 'rejected' ? [] : held.value.changes.map(trimChange).map(change => ({ ...change, newText: keepRevisions ? change.oldText + change.newText : change.newText }));
+  private agentDecisionChanges(splices: ProposalChange[], state: 'accepted' | 'rejected', keepRevisions: boolean) {
+    return state === 'rejected' ? [] : splices.map(change => ({ ...change, newText: keepRevisions ? change.oldText + change.newText : change.newText }));
   }
 
-  private previewDecisions(snapshot: DocxProposalSnapshot) {
+  private previewDecisions(snapshot: DocxProposalSnapshot, ownPendingOnly = false) {
     const owned = new Set([...this.proposals.values()].flatMap(held => held.engine.map(record => record.id)));
     const decisions = new Map<string, 'accepted' | 'rejected'>();
     for (const record of snapshot.proposals) {
+      if (ownPendingOnly && record.state !== 'proposed') continue;
       const state = record.state === 'proposed' ? owned.has(record.id) ? 'rejected' : undefined : record.state;
       if (state) for (const id of record.revisionIds) decisions.set(id, state);
     }
     return decisions;
   }
 
-  private projectSegments(segments: YrsStorySegment[], snapshot: DocxProposalSnapshot): YrsStorySegment[] {
-    const decisions = this.previewDecisions(snapshot);
+  private projectSegments(segments: YrsStorySegment[], decisions: ReadonlyMap<string, 'accepted' | 'rejected'>): YrsStorySegment[] {
     const projected: YrsStorySegment[] = [];
     for (const segment of segments) {
       const attributes = { ...segment.attributes };
@@ -1263,33 +1471,28 @@ export class DocxAgentDocument {
 
   private acceptedOffset(story: string, paraId: string, offset: number) {
     const decisions = this.previewDecisions(this.proposalSnapshot ?? this.session.getProposals());
-    let paragraph: YrsStorySegment[] = [];
-    for (const segment of this.session.storySegments(story)) {
-      if (segment.kind !== 'pilcrow') { paragraph.push(segment); continue; }
-      if (segment.paraId !== paraId) { paragraph = []; continue; }
-      let visible = 0;
-      let accepted = 0;
-      let leading = true;
-      for (const run of paragraph) {
-        const length = run.kind === 'text' ? run.text.length : 1;
-        const stamp = (run.attributes.ins ?? run.attributes.del) as { revisionId?: string; id?: string } | undefined;
-        const decision = stamp && decisions.get(stamp.revisionId ?? stamp.id ?? '');
-        const shown = decision === undefined || (run.attributes.ins ? decision === 'accepted' : decision === 'rejected');
-        const block = leading && run.kind === 'embed' && BLOCK_EMBEDS.has(run.embedKind);
-        const inAccepted = !block && !run.attributes.del;
-        if (!block) leading = false;
-        if (shown && visible + length >= offset) return accepted + (inAccepted ? offset - visible : 0);
-        if (shown) visible += length;
-        if (inAccepted) accepted += length;
-      }
-      return accepted;
+    const paragraph = this.session.paragraphSegments(story, paraId);
+    if (!paragraph) throw new DocumentToolError('STALE_TARGET', 'Target paragraph changed. Read fresh targets.');
+    let visible = 0;
+    let accepted = 0;
+    let leading = true;
+    for (const run of paragraph) {
+      if (run.kind === 'pilcrow') break;
+      const length = run.kind === 'text' ? run.text.length : 1;
+      const stamp = (run.attributes.ins ?? run.attributes.del) as { revisionId?: string; id?: string } | undefined;
+      const decision = stamp && decisions.get(stamp.revisionId ?? stamp.id ?? '');
+      const shown = decision === undefined || (run.attributes.ins ? decision === 'accepted' : decision === 'rejected');
+      const block = leading && run.kind === 'embed' && BLOCK_EMBEDS.has(run.embedKind);
+      const inAccepted = !block && !run.attributes.del;
+      if (!block) leading = false;
+      if (shown && visible + length >= offset) return accepted + (inAccepted ? offset - visible : 0);
+      if (shown) visible += length;
+      if (inAccepted) accepted += length;
     }
-    throw new DocumentToolError('STALE_TARGET', 'Target paragraph changed. Read fresh targets.');
+    return accepted;
   }
 
-  private projectProposals(draft: YrsSession, selected?: HeldProposal) {
-    const snapshot = this.proposalSnapshot ?? this.session.getProposals();
-    const decisions = this.previewDecisions(snapshot);
+  private projectProposals(draft: YrsSession, selected?: HeldProposal, decisions = this.previewDecisions(this.proposalSnapshot ?? this.session.getProposals())) {
     if (selected) for (const record of selected.engine.filter(record => record.state === 'proposed')) for (const id of record.revisionIds) decisions.set(id, 'accepted');
     for (const [revisionId, state] of decisions) {
       if (state === 'accepted') draft.acceptChange({ revisionId });
@@ -1298,21 +1501,56 @@ export class DocxAgentDocument {
   }
 
   private apply(draft: YrsSession, held: HeldProposal, author?: { name: string; date: string }) {
-    const changes = held.value.changes.map(trimChange).sort((a, b) => a.ref.localeCompare(b.ref) || b.start - a.start);
-    for (const change of changes) {
-      if (!change.oldText && !change.newText) continue;
-      const { story, paraId } = held.targets.get(change.ref)!;
-      draft.replaceRange({ story, start: { paraId, offset: change.start }, end: { paraId, offset: change.start + change.oldText.length } }, change.newText, author);
+    const ids = new Set(held.engine.map(record => record.id));
+    const snapshot = this.attached ? this.proposalSnapshot ?? this.session.getProposals() : undefined;
+    const previews = snapshot && { ...snapshot, proposals: snapshot.proposals.filter(record => !ids.has(record.id)) };
+    const decisions = previews && this.previewDecisions(previews);
+    const previewed = new Set(previews?.proposals.map(({ paragraph }) => JSON.stringify([paragraph.story, paragraph.paraId])));
+    const groups = held.spliceGroups.map(group => ({ ...group, ...spliceSpan(group.splices) }))
+      .sort((a, b) => a.ref.localeCompare(b.ref) || b.start - a.start);
+    for (const { ref, start, end, oldText, splices, insertionContext } of groups) {
+      const { story, paraId } = held.targets.get(ref)!;
+      const mapped = previewed.has(JSON.stringify([story, paraId])) ? decisions : undefined;
+      const paragraph = draft.paragraphSegments(story, paraId);
+      const segments = paragraph?.slice(0, -1) ?? [];
+      const text = (mapped ? this.projectSegments(segments, mapped) : segments).map(segment => segment.kind === 'text' ? segment.text : '\ufffc').join('');
+      if (!paragraph || start < 0 || end > text.length || !boundary(text, start) || !boundary(text, end)
+        || text.slice(start, end) !== oldText || (insertionContext && !matchesOldText(text, insertionContext))) {
+        throw new DocumentToolError('STALE_TARGET', 'Target text changed. Read fresh targets and create a new proposal.');
+      }
+      for (let i = splices.length - 1; i >= 0; i--) {
+        const change = splices[i]!;
+        const endOffset = change.start + change.oldText.length;
+        const from = mapped ? this.previewOffset(draft, story, paraId, change.start, mapped, true) : change.start;
+        const to = !change.oldText ? from : mapped ? this.previewOffset(draft, story, paraId, endOffset, mapped) : endOffset;
+        draft.replaceRange({ story, start: { paraId, offset: from }, end: { paraId, offset: to } }, change.newText, author);
+      }
     }
   }
 
-  private async commit(version: number, edits: DocxAgentEdit[]) {
+  private previewOffset(draft: YrsSession, story: string, paraId: string, offset: number, decisions: ReadonlyMap<string, 'accepted' | 'rejected'>, right = false) {
+    const paragraph = draft.paragraphSegments(story, paraId);
+    if (!paragraph) throw new DocumentToolError('STALE_TARGET', 'Target paragraph is missing. Read fresh targets.');
+    let raw = 0, visible = 0;
+    for (const run of paragraph) {
+      if (run.kind === 'pilcrow') break;
+      const length = run.kind === 'text' ? run.text.length : 1;
+      const shown = this.projectSegments([run], decisions).length > 0;
+      if (shown && (offset < visible + length || !right && offset === visible + length)) return raw + offset - visible;
+      raw += length;
+      if (shown) visible += length;
+    }
+    return raw;
+  }
+
+  private async commit(version: number, edits: DocxAgentEditInput[]) {
     let failed: number | undefined;
     try {
       const steps: EditStep[] = [];
       for (const [index, edit] of edits.entries()) { failed = index; steps.push(await this.plan(edit)); }
       failed = undefined;
-      const draft = await this.fork();
+      const carryProvenance = edits.some(edit => edit.op === 'set_runs');
+      const draft = await this.forkForAdoption(carryProvenance);
       const release = cleanupGuard(() => draft.destroy());
       try {
         if (this.epoch !== version) throw new DocumentToolError('STALE_VERSION', 'The document changed while the batch started. Read the version again.');
@@ -1329,6 +1567,7 @@ export class DocxAgentDocument {
         if (edits.some(edit => edit.op === 'add_comment' || edit.op === 'reply_comment' || edit.op === 'resolve_comment' || edit.op === 'replace_comment_text' || edit.op === 'delete_comment')) {
           failed = edits.findIndex(edit => edit.op === 'add_comment' || edit.op === 'reply_comment' || edit.op === 'resolve_comment' || edit.op === 'replace_comment_text' || edit.op === 'delete_comment');
           try {
+            const { module } = await engineFor(draft, 'docx');
             const deletingComments = edits.some(edit => edit.op === 'delete_comment');
             const source = await this.checkCommentPart(deletingComments);
             if (!source) throw new DocumentToolError('UNSUPPORTED_TARGET', 'Comment export requires a session opened from DOCX bytes.');
@@ -1350,17 +1589,17 @@ export class DocxAgentDocument {
                 const kept = await this.fork(draft.clientId);
                 try {
                   for (const [index, step] of steps.entries()) if (edits[index].op !== 'delete_comment') step(kept);
-                  baseline = (await engines.get('docx').module.yrs.saveYrsDocx(kept, { updateModifiedDate: false, commentIdentities: identities,
+                  baseline = (await module.yrs.saveYrsDocx(kept, { updateModifiedDate: false, useLocalProvenance: true, commentIdentities: identities,
                     commentBaseline: { bytes: baseline, comments: previous },
                   })).bytes;
                 } finally { kept.destroy(); }
               }
-              saved = (await engines.get('docx').module.yrs.saveYrsDocx(draft, { updateModifiedDate: false, commentIdentities: identities,
+              saved = (await module.yrs.saveYrsDocx(draft, { updateModifiedDate: false, useLocalProvenance: true, commentIdentities: identities,
                 commentBaseline: { bytes: baseline, comments: previous }, commentDeletion: true,
               })).bytes;
               commentBaseline = { bytes: saved, comments };
             } else {
-              saved = (await engines.get('docx').module.yrs.saveYrsDocx(draft, identities ? { commentIdentities: identities } : undefined)).bytes;
+              saved = (await module.yrs.saveYrsDocx(draft, { useLocalProvenance: true, commentIdentities: identities })).bytes;
               resetCommentBaseline = true;
             }
             await verifyCommentOutput(source, saved, comments.filter(comment => !seeded.has(comment.id)).length,
@@ -1374,9 +1613,7 @@ export class DocxAgentDocument {
           if (this.epoch !== version) throw new DocumentToolError('STALE_VERSION', 'The document changed while the comment export was verified. Read the version again.');
         }
         failed = undefined;
-        this.session.addUndoBoundary();
-        try { this.session.applyLocalUpdate(draft.encodeStateAsUpdate(vector)); }
-        finally { this.session.addUndoBoundary(); }
+        this.adoptDraft(draft, vector, carryProvenance);
         if (resolved) this.resolvedComments = resolved;
         for (const edit of edits) if (edit.op === 'replace_comment_text') this.textEditedComments.add(edit.comment);
         if (deleted) this.deletedComments = deleted;
@@ -1399,7 +1636,7 @@ export class DocxAgentDocument {
     }
   }
 
-  private async plan(edit: DocxAgentEdit): Promise<EditStep> {
+  private async plan(edit: DocxAgentEditInput): Promise<EditStep> {
     if (edit.op === 'set_runs') {
       const p = this.get(edit.paragraph);
       if (this.runRevision(p) !== edit.revision) throw new DocumentToolError('STALE_TARGET', 'The paragraph changed. Read its runs again.', { refs: [p.ref] });
@@ -1534,7 +1771,7 @@ export class DocxAgentDocument {
         return { result: { ref: p.ref, start, end, ...(Object.keys(keptUnchanged).length > 0 ? { keptUnchanged } : {}) } };
       };
     }
-    const p = this.get(edit.op === 'insert_paragraphs' ? (edit.before ?? edit.after)! : edit.op === 'set_paragraph_style' || edit.op === 'delete_paragraph' ? edit.paragraph : edit.op === 'merge_cells' ? edit.from : edit.row);
+    const p = this.get(edit.op === 'insert_paragraphs' ? (edit.before ?? edit.after)! : edit.op === 'insert_table' ? edit.after : edit.op === 'set_paragraph_style' || edit.op === 'delete_paragraph' ? edit.paragraph : edit.op === 'merge_cells' ? edit.from : edit.row);
     const target = { story: p.story, paraId: p.paraId };
     switch (edit.op) {
       case 'set_paragraph_style': {
@@ -1556,10 +1793,26 @@ export class DocxAgentDocument {
         if (edit.list && edit.paragraphs.some(({ style }) => style)) {
           throw new DocumentToolError('INVALID_ARGUMENT', 'list: continue takes the style of the anchor list item. Omit style.');
         }
-        const paragraphs = edit.paragraphs.map(({ text, style }) => {
-          lineText(text);
-          const resolved = style ? resolveStyle(this.styles(), style) : undefined;
-          return edit.before !== undefined ? (resolved ? { text, styleId: resolved } : { text }) : { text, styleId: resolved ?? fallback };
+        const paragraphs = edit.paragraphs.map((paragraph): DocxParagraphInput => {
+          const resolved = paragraph.style ? resolveStyle(this.styles(), paragraph.style) : undefined;
+          const styleId = edit.before !== undefined ? resolved : resolved ?? fallback;
+          if (paragraph.runs) {
+            paragraph.runs.forEach(run => lineText(run.text));
+            if (paragraph.runs.length === 1 && paragraph.runs[0].text === '') {
+              return styleId ? { text: '', styleId } : { text: '' };
+            }
+            const runs = paragraph.runs.map(({ text, bold, italic, underline }): DocxTextRun => {
+              const marks: DocxTextMarks = {
+                ...(bold !== undefined && { bold }),
+                ...(italic !== undefined && { italic }),
+                ...(underline !== undefined && { underline }),
+              };
+              return Object.keys(marks).length ? { text, marks } : { text };
+            });
+            return styleId ? { runs, styleId } : { runs };
+          }
+          lineText(paragraph.text);
+          return styleId ? { text: paragraph.text, styleId } : { text: paragraph.text };
         });
         if (edit.list) {
           const stories = new Map(this.session.listStories().stories.map(story => [story.story, story]));
@@ -1569,10 +1822,11 @@ export class DocxAgentDocument {
         }
         return draft => {
           requireParagraph(draft, target);
-          if (edit.before !== undefined) return { result: {}, created: insertParagraphsBefore(draft, target, paragraphs, edit.runFormat) };
-          if (edit.list) return { result: {}, created: continueList(draft, target, paragraphs) };
-          if (edit.runFormat === 'anchor') return { result: {}, created: insertParagraphsWithAnchorFormat(draft, target, paragraphs) };
-          return { result: {}, created: hostEdit(draft, { op: 'insertParagraphs', target, at: 'end', paragraphs }).newParagraphs };
+          const created = edit.before !== undefined ? insertParagraphsBefore(draft, target, paragraphs, edit.runFormat)
+            : edit.list ? continueList(draft, target, paragraphs)
+              : edit.runFormat === 'anchor' ? insertParagraphsWithAnchorFormat(draft, target, paragraphs)
+                : hostEdit(draft, { op: 'insertParagraphs', target, at: 'end', paragraphs }).newParagraphs;
+          return { result: {}, created };
         };
       }
       case 'delete_paragraph':
@@ -1581,6 +1835,21 @@ export class DocxAgentDocument {
           deleteParagraph(draft, target);
           return { result: { ref: p.ref } };
         };
+      case 'insert_table': {
+        if (p.story !== 'body') throw new DocumentToolError('UNSUPPORTED_TARGET', 'Tables are inserted after a main body paragraph, not inside tables, content controls, headers, footers, notes or text boxes.');
+        edit.rows.forEach(row => row.forEach(text => lineText(text)));
+        const styleId = edit.style ? resolveStyle(this.tableStyles(), edit.style, 'Table') : undefined;
+        const segments = this.session.storySegments(p.story);
+        const mark = segments.findIndex(segment => segment.kind === 'pilcrow' && segment.paraId === p.paraId);
+        const next = segments[mark + 1];
+        if (next?.kind === 'embed' && (next.embedKind === 'pageBreak' || next.embedKind === 'columnBreak')) {
+          throw new DocumentToolError('UNSUPPORTED_TARGET', 'Cannot insert a table at a page or column break. Choose another anchor paragraph.');
+        }
+        return draft => {
+          requireParagraph(draft, target);
+          return { result: {}, created: insertTable(draft, target, edit.rows, styleId) };
+        };
+      }
       case 'insert_table_row': {
         const table = p.table ?? notInTable();
         if (edit.cells.length !== table.columns) {
@@ -1629,6 +1898,12 @@ export class DocxAgentDocument {
     return this.commentPackageBaseline.bytes;
   }
 
+  private tableStyles(): ParagraphStyle[] {
+    return (this.session.materializeDocx()?.package.styles?.styles ?? [])
+      .filter(style => style.type === 'table')
+      .map(style => ({ id: style.styleId, name: style.name, isDefault: !!style.default }));
+  }
+
   private languageStyles(): ParagraphStyle[] {
     return (this.session.materializeDocx()?.package.styles?.styles ?? [])
       .filter(style => style.type === 'paragraph' || style.type === 'character')
@@ -1642,17 +1917,21 @@ export class DocxAgentDocument {
   }
 }
 
-export async function openDocx(bytes: Uint8Array, options: DocumentOptions = {}): Promise<DocxAgentDocument> {
-  const { module } = await engines.load('docx');
-  const session = await module.yrs.createYrsSession();
+export async function openDocx(bytes: Uint8Array, options: DocumentOptions & { engine?: EngineChoice } = {}): Promise<DocxAgentDocument> {
+  const engine = await engines.load('docx', options.engine);
+  return openDocxWithEngine(bytes, options, engine, options.engine);
+}
+
+async function openDocxWithEngine(bytes: Uint8Array, options: DocumentOptions, engine: Engine<EngineModules['docx']>, choice: EngineChoice = 'auto') {
+  const session = await initializeEngine('docx', choice, () => engine.module.yrs.createYrsSession());
   try {
     session.seedFromDocx(bytes);
+    bindEngine(session, engine);
     return new DocxAgentDocument(session, options, true);
   } catch (error) { throw cleanupGuard(() => session.destroy()).failed(error); }
 }
 
-async function sourceModelCounts(bytes: Uint8Array): Promise<DocxModelCounts> {
-  const { module } = await engines.load('docx');
+async function sourceModelCounts(bytes: Uint8Array, module: EngineModules['docx']): Promise<DocxModelCounts> {
   const session = await module.yrs.createYrsSession();
   const release = cleanupGuard(() => session.destroy());
   try {
