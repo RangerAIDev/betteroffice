@@ -97,6 +97,7 @@ import type {
   XlsxRevealAlignment,
 } from './plugins/createPluginClients';
 import { PluginOverlays } from './plugins/PluginOverlays';
+import { ColumnHeaders } from './components/ColumnHeaders';
 import { PluginRowGutter } from './plugins/PluginRowGutter';
 import { ROW_GUTTER_WIDTH } from './plugins/rowDecorations';
 import { frozenGridExtent, visibleGridRange } from './plugins/geometry';
@@ -1529,6 +1530,27 @@ export function XlsxEditorContent({
     [applyResult, coordinator]
   );
 
+  const resizeColumn = useCallback(
+    (col: number, pixels: number) => {
+      const handle = handleRef.current;
+      if (!handle || readOnlyRef.current) return;
+      const sheet = activeSheetRef.current;
+      void coordinator.input(() => {
+        if (handleRef.current !== handle || readOnlyRef.current) return;
+        try {
+          applyResult(handle.applyOps([
+            { type: 'setColWidth', sheet, col, width: handle.colWidthForPixels(sheet, pixels) },
+          ]));
+        } catch (error) {
+          setRefusal(error instanceof Error ? error.message : String(error));
+        }
+        return true;
+      });
+    },
+    [applyResult, coordinator]
+  );
+  const columnResizeLabel = useCallback((column: string) => t('a11y.columnResizeLabel', { column }), [t]);
+
   // which chart a pointer event lands on. containment runs over the regions the
   // painted frame published, engine geometry, engine clipping, engine paint
   // order, so no geometry is rebuilt here and the answer cannot drift from the
@@ -2639,6 +2661,18 @@ export function XlsxEditorContent({
               }}
             />
           )}
+          <ColumnHeaders
+            grid={grid}
+            width={frame?.width ?? 0}
+            height={frame?.height ?? 0}
+            zoom={zoom}
+            selected={renderedSelection}
+            activeCol={selection?.focus.col}
+            resizable={!readOnly && handleRef.current != null}
+            onResize={resizeColumn}
+            resizeLabel={columnResizeLabel}
+            style={pluginHost.rowGutter ? { marginLeft: ROW_GUTTER_WIDTH * zoom } : undefined}
+          />
           {pluginHost.rowGutter && (
             <PluginRowGutter
               host={pluginHost.host}

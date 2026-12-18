@@ -823,6 +823,14 @@ impl XlsxDocument {
     }
 
     #[napi(catch_unwind)]
+    pub fn col_width_for_pixels_json(&self, env: Env, args: String) -> Result<String> {
+        let _call = EngineCall::new(env);
+        self.document(env)?
+            .col_width_for_pixels_json(&args)
+            .map_err(|error| map_error(env, error))
+    }
+
+    #[napi(catch_unwind)]
     pub fn range_cells_json(&self, env: Env, args: String) -> Result<String> {
         let _call = EngineCall::new(env);
         self.document(env)?

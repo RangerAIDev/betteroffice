@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, лист {index} из {count}",
     "cellInputLabel": "Изменить ячейку {address}",
     "gridRoleDescription": "лист",
-    "fillHandleLabel": "Маркер заполнения"
+    "fillHandleLabel": "Маркер заполнения",
+    "columnResizeLabel": "Изменить ширину столбца {column}"
   },
   "plugins": {
     "toolbarGroup": "Плагины",

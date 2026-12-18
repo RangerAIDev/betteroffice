@@ -144,6 +144,12 @@ struct CellArgs {
 }
 
 #[derive(Deserialize)]
+struct ColWidthArgs {
+    sheet: u32,
+    pixels: f32,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchTextArgs {
     query: String,
@@ -1038,6 +1044,16 @@ impl Session {
             .cell_scroll_position(SheetId(args.sheet), CellRef::new(args.row, args.col))
             .map_err(|error| error.to_string())?;
         serde_json::to_string(&CellPosition { x, y }).map_err(|error| error.to_string())
+    }
+
+    pub fn col_width_for_pixels_json(&self, args: &str) -> Result<String, String> {
+        let args: ColWidthArgs = serde_json::from_str(args)
+            .map_err(|error| format!("bad column width args: {error}"))?;
+        let width = self
+            .workbook
+            .col_width_for_pixels(SheetId(args.sheet), args.pixels)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_string(&width).map_err(|error| error.to_string())
     }
 
     pub fn selection_data_json(&self, args: &str) -> Result<String, String> {

@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, planilha {index} de {count}",
     "cellInputLabel": "Editar célula {address}",
     "gridRoleDescription": "planilha",
-    "fillHandleLabel": "Alça de preenchimento"
+    "fillHandleLabel": "Alça de preenchimento",
+    "columnResizeLabel": "Redimensionar a coluna {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

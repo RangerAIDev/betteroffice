@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, foglio {index} di {count}",
     "cellInputLabel": "Modifica cella {address}",
     "gridRoleDescription": "foglio di lavoro",
-    "fillHandleLabel": "Maniglia di riempimento"
+    "fillHandleLabel": "Maniglia di riempimento",
+    "columnResizeLabel": "Ridimensiona la colonna {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugin",

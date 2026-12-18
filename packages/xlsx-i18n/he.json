@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, גיליון {index} מתוך {count}",
     "cellInputLabel": "עריכת התא {address}",
     "gridRoleDescription": "גיליון",
-    "fillHandleLabel": "ידית מילוי"
+    "fillHandleLabel": "ידית מילוי",
+    "columnResizeLabel": "שינוי רוחב העמודה {column}"
   },
   "plugins": {
     "toolbarGroup": "תוספים",

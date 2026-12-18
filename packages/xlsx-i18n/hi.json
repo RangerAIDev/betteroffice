@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, शीट {count} में से {index}",
     "cellInputLabel": "सेल {address} संपादित करें",
     "gridRoleDescription": "वर्कशीट",
-    "fillHandleLabel": "भरण हैंडल"
+    "fillHandleLabel": "भरण हैंडल",
+    "columnResizeLabel": "कॉलम {column} की चौड़ाई बदलें"
   },
   "plugins": {
     "toolbarGroup": "प्लगइन",

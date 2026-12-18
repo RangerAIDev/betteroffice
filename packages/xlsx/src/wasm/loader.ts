@@ -627,6 +627,8 @@ export interface WorkbookHandle extends CollaborationReplica {
   /** Searches formatted text in sheet and row order. */
   searchText(query: string, options?: XlsxTextSearchOptions): XlsxTextMatch[];
   cellPosition(sheet: number, row: number, col: number): CellPosition;
+  /** The stored column width that paints `pixels` unzoomed pixels wide on `sheet`. */
+  colWidthForPixels(sheet: number, pixels: number): number;
   /** Absolute sheet rectangle in unzoomed pixels. */
   cellRect(sheet: number, row: number, col: number): Rect;
   selectionData(sheet: number, row: number, col: number, direction?: Direction | 'usedRange' | 'rowEnd' | 'merge'): SelectionData;
@@ -1289,6 +1291,9 @@ function wrapWorkbookDocument(
     },
     cellPosition(sheet: number, row: number, col: number): CellPosition {
       return parseJson(() => doc.cellPositionJson(JSON.stringify({ sheet, row, col })));
+    },
+    colWidthForPixels(sheet: number, pixels: number): number {
+      return parseJson(() => doc.colWidthForPixelsJson(JSON.stringify({ sheet, pixels })));
     },
     selectionData(sheet: number, row: number, col: number, direction?: Direction | 'usedRange' | 'rowEnd' | 'merge'): SelectionData {
       return parseJson(() => doc.selectionDataJson(JSON.stringify({ sheet, row, col, direction })));

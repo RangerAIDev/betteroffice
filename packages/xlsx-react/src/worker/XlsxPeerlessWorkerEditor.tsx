@@ -71,7 +71,7 @@ import { WorkerDraftController, type WorkerNativeDraft } from './WorkerDraftCont
 import { PeerlessWorkerInputs } from './PeerlessWorkerInputs';
 import { WorkerPresentationStore } from './WorkerPresentationStore';
 import {
-  PeerlessSelectionEffect, PeerlessWorkerAccessibility, PeerlessWorkerExtent, PeerlessWorkerOverlay,
+  PeerlessSelectionEffect, PeerlessWorkerAccessibility, PeerlessWorkerColumnHeaders, PeerlessWorkerExtent, PeerlessWorkerOverlay,
   PeerlessWorkerPresence,
 } from './PeerlessWorkerSurface';
 import { PeerlessWorkerAnnouncer } from './PeerlessWorkerAnnouncer';
@@ -1337,6 +1337,20 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     command({ kind: 'fillRange',
       payload: { args: [sheet, from === sourceEnd ? from : `${from}:${sourceEnd}`, `${from}:${end}`], target } });
   };
+  const resizeRef = useRef((_col: number, _pixels: number) => {});
+  resizeRef.current = (col, pixels) => {
+    if (!editable()) return;
+    const sheet = activeRef.current;
+    let target: WorkbookCommandSelection;
+    try {
+      target = rangeTarget(sheet, selectionRef.current ?? selectionAt({ row: 0, col: 0 }));
+    } catch (error) {
+      report(error);
+      return;
+    }
+    command({ kind: 'applyOps', payload: { args: [[{ type: 'setColWidth', sheet, col, pixels }]], target } });
+  };
+  const resizeColumn = useCallback((col: number, pixels: number) => resizeRef.current(col, pixels), []);
   const clear = () => {
     const target = selectedTarget();
     const owner = ownerRef.current;
@@ -1978,6 +1992,9 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
           <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 }}>
           {isProposalsAvailable() && proposalsPanelOpen && <ProposalsPanel proposals={proposals} staleFor={staleFor}
             style={{ top: 4, right: 8, width: 'min(320px, calc(100% - 16px))', maxHeight: 'min(420px, calc(100% - 12px))' }} />}
+          <PeerlessWorkerColumnHeaders store={presentation} active={active} zoom={zoom} run={run}
+            disabled={Boolean(error) || Boolean(props.readOnly)} onResize={resizeColumn}
+            style={pluginHost.rowGutter ? { marginLeft: ROW_GUTTER_WIDTH * zoom } : undefined} />
           {pluginHost.rowGutter && <PluginRowGutter host={pluginHost.host} index={pluginHost.rowGutter}
             painted={pluginHost.painted} zoom={zoom} />}
           <div ref={scrollRef} id={gridId} data-testid="xlsx-scroll" tabIndex={0} onKeyDown={onKeyDown}

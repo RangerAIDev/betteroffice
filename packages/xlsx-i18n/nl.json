@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, werkblad {index} van {count}",
     "cellInputLabel": "Cel {address} bewerken",
     "gridRoleDescription": "werkblad",
-    "fillHandleLabel": "Vulgreep"
+    "fillHandleLabel": "Vulgreep",
+    "columnResizeLabel": "Breedte van kolom {column} wijzigen"
   },
   "plugins": {
     "toolbarGroup": "Plug-ins",

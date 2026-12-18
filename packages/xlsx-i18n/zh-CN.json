@@ -229,7 +229,8 @@
     "sheetActivated": "{name}，第 {index} 个工作表，共 {count} 个",
     "cellInputLabel": "编辑单元格 {address}",
     "gridRoleDescription": "工作表",
-    "fillHandleLabel": "填充柄"
+    "fillHandleLabel": "填充柄",
+    "columnResizeLabel": "调整列 {column} 的宽度"
   },
   "plugins": {
     "toolbarGroup": "插件",

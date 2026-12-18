@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, lembar {index} dari {count}",
     "cellInputLabel": "Edit sel {address}",
     "gridRoleDescription": "lembar kerja",
-    "fillHandleLabel": "Gagang isi"
+    "fillHandleLabel": "Gagang isi",
+    "columnResizeLabel": "Ubah lebar kolom {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugin",

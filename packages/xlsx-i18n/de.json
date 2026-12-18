@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, Arbeitsblatt {index} von {count}",
     "cellInputLabel": "Zelle {address} bearbeiten",
     "gridRoleDescription": "Arbeitsblatt",
-    "fillHandleLabel": "Füllgriff"
+    "fillHandleLabel": "Füllgriff",
+    "columnResizeLabel": "Breite von Spalte {column} ändern"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

@@ -2089,6 +2089,31 @@ fn overlapping_column_declarations_keep_source_order_on_unrelated_edit() {
 }
 
 #[test]
+fn pixel_width_resolves_to_the_stored_width_that_paints_it() {
+    let mut workbook = Workbook::open(&strict_prefixed_fixture()).unwrap();
+    for pixels in [33.0_f32, 150.0, 401.0] {
+        let width = workbook.col_width_for_pixels(SheetId(0), pixels).unwrap();
+        workbook
+            .apply_ops(
+                vec![Op::SetColWidth {
+                    sheet: SheetId(0),
+                    col: 2,
+                    width: Some(width),
+                }],
+                CalculationOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            workbook.cell_rect(SheetId(0), cell("C1")).unwrap().w,
+            pixels
+        );
+    }
+    assert!(workbook.col_width_for_pixels(SheetId(0), -1.0).is_err());
+    assert!(workbook.col_width_for_pixels(SheetId(0), f32::NAN).is_err());
+    assert!(workbook.col_width_for_pixels(SheetId(9), 10.0).is_err());
+}
+
+#[test]
 fn prefixed_sheet_binds_generated_cells_to_the_sheet_namespace() {
     let original = strict_prefixed_fixture();
     let strict_main = "http://purl.oclc.org/ooxml/spreadsheetml/main";

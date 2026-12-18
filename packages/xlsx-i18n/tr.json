@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, sayfa {index} / {count}",
     "cellInputLabel": "{address} hücresini düzenle",
     "gridRoleDescription": "çalışma sayfası",
-    "fillHandleLabel": "Doldurma tutamacı"
+    "fillHandleLabel": "Doldurma tutamacı",
+    "columnResizeLabel": "{column} sütununun genişliğini değiştir"
   },
   "plugins": {
     "toolbarGroup": "Eklentiler",
