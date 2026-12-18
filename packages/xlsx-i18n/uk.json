@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, аркуш {index} з {count}",
     "cellInputLabel": "Редагувати клітинку {address}",
     "gridRoleDescription": "аркуш",
-    "fillHandleLabel": "Маркер заповнення"
+    "fillHandleLabel": "Маркер заповнення",
+    "columnResizeLabel": "Змінити ширину стовпця {column}"
   },
   "plugins": {
     "toolbarGroup": "Плагіни",

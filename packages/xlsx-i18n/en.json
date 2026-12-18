@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, sheet {index} of {count}",
     "cellInputLabel": "Edit cell {address}",
     "gridRoleDescription": "worksheet",
-    "fillHandleLabel": "Fill handle"
+    "fillHandleLabel": "Fill handle",
+    "columnResizeLabel": "Resize column {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

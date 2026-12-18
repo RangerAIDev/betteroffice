@@ -613,6 +613,13 @@ impl XlsxDocument {
             .map_err(map_engine_error)
     }
 
+    #[wasm_bindgen(js_name = colWidthForPixelsJson)]
+    pub fn col_width_for_pixels_json(&self, args: &str) -> Result<String, JsValue> {
+        self.inner
+            .col_width_for_pixels_json(args)
+            .map_err(map_engine_error)
+    }
+
     /// a rectangular block of cells for clipboard copy.
     #[wasm_bindgen(js_name = rangeCellsJson)]
     pub fn range_cells_json(&self, args: &str) -> Result<String, JsValue> {

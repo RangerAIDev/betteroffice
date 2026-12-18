@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, hoja {index} de {count}",
     "cellInputLabel": "Editar celda {address}",
     "gridRoleDescription": "hoja de cálculo",
-    "fillHandleLabel": "Controlador de relleno"
+    "fillHandleLabel": "Controlador de relleno",
+    "columnResizeLabel": "Cambiar el ancho de la columna {column}"
   },
   "plugins": {
     "toolbarGroup": "Complementos",

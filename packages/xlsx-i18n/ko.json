@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, 시트 {index}/{count}",
     "cellInputLabel": "셀 {address} 편집",
     "gridRoleDescription": "워크시트",
-    "fillHandleLabel": "채우기 핸들"
+    "fillHandleLabel": "채우기 핸들",
+    "columnResizeLabel": "{column} 열 너비 조정"
   },
   "plugins": {
     "toolbarGroup": "추가 기능",

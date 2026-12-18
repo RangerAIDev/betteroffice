@@ -229,7 +229,8 @@
     "sheetActivated": "{name}，第 {index} 個工作表，共 {count} 個",
     "cellInputLabel": "編輯儲存格 {address}",
     "gridRoleDescription": "工作表",
-    "fillHandleLabel": "填滿控點"
+    "fillHandleLabel": "填滿控點",
+    "columnResizeLabel": "調整欄 {column} 的寬度"
   },
   "plugins": {
     "toolbarGroup": "外掛程式",

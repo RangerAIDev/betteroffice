@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, feuille {index} sur {count}",
     "cellInputLabel": "Modifier la cellule {address}",
     "gridRoleDescription": "feuille de calcul",
-    "fillHandleLabel": "Poignée de recopie"
+    "fillHandleLabel": "Poignée de recopie",
+    "columnResizeLabel": "Redimensionner la colonne {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

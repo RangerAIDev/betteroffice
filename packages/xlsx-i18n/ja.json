@@ -229,7 +229,8 @@
     "sheetActivated": "{name}、シート {index}/{count}",
     "cellInputLabel": "セル {address} を編集",
     "gridRoleDescription": "ワークシート",
-    "fillHandleLabel": "フィルハンドル"
+    "fillHandleLabel": "フィルハンドル",
+    "columnResizeLabel": "列 {column} の幅を変更"
   },
   "plugins": {
     "toolbarGroup": "プラグイン",

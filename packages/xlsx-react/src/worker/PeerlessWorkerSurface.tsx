@@ -14,6 +14,7 @@ import { WorkerPresentationStore, useWorkerPresentation } from './WorkerPresenta
 import { PresenceStrip, RemoteSelections } from '../presence/Presence';
 import { usePeerlessPresence } from './usePeerlessPresence';
 import { A11yGridTable } from '../components/A11yGridCell';
+import { ColumnHeaders } from '../components/ColumnHeaders';
 
 const selectSelection = (state: ReturnType<WorkerPresentationStore['getSnapshot']>) => state.selection;
 const selectPainted = (state: ReturnType<WorkerPresentationStore['getSnapshot']>) => state.painted;
@@ -29,6 +30,23 @@ export const PeerlessWorkerExtent = memo(function PeerlessWorkerExtent({ store, 
   const view = useWorkerPresentation(store, selectView);
   return <div style={{ position: 'absolute', top: 0, left: 0,
     width: view ? view.contentWidth * zoom : '100%', height: view ? view.contentHeight * zoom : '100%' }} />;
+});
+
+export const PeerlessWorkerColumnHeaders = memo(function PeerlessWorkerColumnHeaders({ store, active, zoom, disabled, run,
+  onResize, style }: {
+  store: WorkerPresentationStore; active: number; zoom: number; disabled: boolean;
+  run: PeerlessWorkbookSession | null; onResize(col: number, pixels: number): void; style?: CSSProperties;
+}) {
+  const unavailable = usePeerlessReadOnly(run, disabled);
+  const { t } = useTranslation();
+  const painted = useWorkerPresentation(store, selectPainted);
+  const selection = useWorkerPresentation(store, selectSelection);
+  const frame = painted?.request.sheet === active ? painted.displayList : null;
+  const range = frame && selection ? normalizeRange(selection) : null;
+  const resizeLabel = useCallback((column: string) => t('a11y.columnResizeLabel', { column }), [t]);
+  return <ColumnHeaders grid={frame?.grid} width={frame?.width ?? 0} height={frame?.height ?? 0}
+    zoom={painted?.request.zoom ?? zoom} selected={range} activeCol={selection?.anchor.col} resizable={!unavailable}
+    onResize={onResize} resizeLabel={resizeLabel} style={style} />;
 });
 
 export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store, active, zoom, selectedChart,

@@ -229,7 +229,8 @@
     "sheetActivated": "{name}, arkusz {index} z {count}",
     "cellInputLabel": "Edytuj komórkę {address}",
     "gridRoleDescription": "arkusz",
-    "fillHandleLabel": "Uchwyt wypełniania"
+    "fillHandleLabel": "Uchwyt wypełniania",
+    "columnResizeLabel": "Zmień szerokość kolumny {column}"
   },
   "plugins": {
     "toolbarGroup": "Wtyczki",

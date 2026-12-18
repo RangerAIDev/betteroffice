@@ -45,6 +45,7 @@ export class XlsxDocument {
      * Stop observation and discard queued events.
      */
     clearUpdateObservation(): void;
+    colWidthForPixelsJson(args: string): string;
     conditionalFormatsJson(sheet: number): string;
     /**
      * @experimental
@@ -263,6 +264,7 @@ export interface InitOutput {
     readonly xlsxdocument_chartsJson: (a: number, b: number) => [number, number, number, number];
     readonly xlsxdocument_clearUpdateObservation: (a: number) => void;
     readonly xlsxdocument_clientId: (a: number) => number;
+    readonly xlsxdocument_colWidthForPixelsJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_conditionalFormatsJson: (a: number, b: number) => [number, number, number, number];
     readonly xlsxdocument_displayListForJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly xlsxdocument_displayListJson: (a: number, b: number, c: number) => [number, number, number, number];
