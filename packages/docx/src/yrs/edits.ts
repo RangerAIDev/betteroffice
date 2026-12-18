@@ -179,10 +179,18 @@ export interface DocxDeleteTableOperation {
 
 /** What an `editTable` step does to the cell its step names. */
 export type DocxTableAction =
-  /** `cells` fills the new row, left to right; extra values are ignored. */
+  /**
+   * `cells` fills the new row, left to right. More values than the row holds is
+   * refused, since the rest would land in the wrong cells; a span crossing the
+   * new row leaves its slot uncreated, so the row can hold fewer than the grid
+   * is wide.
+   */
   | { kind: 'insertRow'; below?: boolean; cells?: readonly DocxTextContent[] }
   | { kind: 'deleteRow' }
-  /** `cells` fills the new column, top to bottom; extra values are ignored. */
+  /**
+   * `cells` fills the new column, top to bottom. More values than the column
+   * holds is refused, as for `insertRow`.
+   */
   | { kind: 'insertColumn'; after?: boolean; cells?: readonly DocxTextContent[] }
   | { kind: 'deleteColumn' }
   /** Merges the cell through the one `through` names, in the same table. */

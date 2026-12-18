@@ -495,6 +495,21 @@ test('a layout deadline covers the wait for the main replica', async () => {
   expect(opens).toEqual([]);
 });
 
+test('readStories stays worker-served while proposals are held in the worker', async () => {
+  const { api, worker, opens, replica, transport } = await pendingWorkerProposalReplica('editing');
+  const request = { view: 'accepted' } as const;
+  const served = mock(async () => ({ version: worker.version(), value: worker.readStories(request) }));
+  transport.documentRead = served as unknown as typeof transport.documentRead;
+
+  const read = await act(async () => api.readStories(request));
+
+  expect(served).toHaveBeenCalledTimes(1);
+  expect(served.mock.calls[0]![0]).toMatchObject({ kind: 'readStories' });
+  expect(read).toEqual(worker.readStories(request));
+  expect(replica.started).toBe(false);
+  expect(opens).toEqual([]);
+});
+
 test('getProposals stays worker-served while proposals are held in the worker', async () => {
   const { api, events, worker, opens, replica, release, transport } = await pendingWorkerProposalReplica();
   let read!: ReturnType<DocxEditorRef['getProposals']>;

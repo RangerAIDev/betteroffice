@@ -211,7 +211,8 @@ pub struct TableCellInput {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum TableAction {
-    /// `cells` fills the new row's cells, left to right; extra values are ignored.
+    /// `cells` fills the new row's cells, left to right. More values than the row
+    /// holds is refused: the rest would land in the wrong cells.
     InsertRow {
         #[serde(default)]
         below: bool,
@@ -219,7 +220,8 @@ pub enum TableAction {
         cells: Vec<TableCellInput>,
     },
     DeleteRow,
-    /// `cells` fills the new column's cells, top to bottom; extra values are ignored.
+    /// `cells` fills the new column's cells, top to bottom. More values than the
+    /// column holds is refused, as for an inserted row.
     InsertColumn {
         #[serde(default)]
         after: bool,
@@ -2664,6 +2666,9 @@ fn plan_edit_table<T: ReadTxn>(
             ..
         }
         | TableAction::MergeCells { through } => {
+            // Resolved as the anchor was: a paragraph this story lacks would
+            // otherwise pass, and the merge would take cells the step never named.
+            views.paragraph(through, EditTextView::Accepted)?;
             let other = cell_parent(views, &through.story, &requested)?;
             // Its own locator, not just its parent story: cell_loc_for_story
             // falls back to the first cell for a story this table lacks, so a
@@ -2686,6 +2691,21 @@ fn plan_edit_table<T: ReadTxn>(
         }
         _ => None,
     };
+    // Input the grid work refuses later, raised here instead: past this point a
+    // refusal would travel as an internal failure, which the batch reserves for
+    // faults rather than for a step the caller can correct.
+    match action {
+        TableAction::SplitCell { rows, columns } if *rows == 0 || *columns == 0 => {
+            return Err(invalid(
+                "a split needs at least one row and one column",
+                &requested,
+            ));
+        }
+        TableAction::MergeCells { .. } if through.as_ref() == Some(&cell) => {
+            return Err(invalid("a merge needs two different cells", &requested));
+        }
+        _ => {}
+    }
     // A style or colour Word cannot read is written into the file as given,
     // and Word then refuses to open it.
     match action {
@@ -2757,6 +2777,21 @@ fn plan_edit_table<T: ReadTxn>(
         }
         _ => Vec::new(),
     };
+    // A column insert authors a cell inside every existing row. A row held for a
+    // tracked deletion would take one and lose it when the deletion is accepted,
+    // leaving the rest of the column shifted.
+    if let TableAction::InsertColumn { after, .. } = action {
+        let beside = views
+            .doc()
+            .table_column_insert_rows(&cell, *after)
+            .map_err(|error| invalid(error.to_string(), &requested))?;
+        for story in &beside {
+            if crate::empty_cells::is_empty_cell(views.txn(), story) {
+                continue;
+            }
+            views.check_story_writable(story, &requested)?;
+        }
+    }
     // A span straddling the new band leaves that slot uncreated, and the
     // values would then shift into the wrong cells and the last be dropped.
     if let TableAction::InsertRow {
@@ -2777,7 +2812,7 @@ fn plan_edit_table<T: ReadTxn>(
         if cells.len() > slots {
             return Err(invalid(
                 format!(
-                    "the new row or column holds {slots} cells, not the {} supplied: a merged cell runs through it",
+                    "the new row or column holds {slots} cells, not the {} supplied",
                     cells.len()
                 ),
                 &requested,
@@ -2805,6 +2840,12 @@ fn plan_edit_table<T: ReadTxn>(
             .table_cells_bordered_by(&range)
             .map_err(|error| invalid(error.to_string(), &requested))?;
         for story in &touched {
+            // An imported table may hold a blank cell with no story of its own.
+            // The border still writes, so skipping it keeps the edit from being
+            // refused over a cell that carries nothing.
+            if crate::empty_cells::is_empty_cell(views.txn(), story) {
+                continue;
+            }
             views.check_story_writable(story, &requested)?;
         }
     }

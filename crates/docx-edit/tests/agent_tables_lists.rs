@@ -1739,3 +1739,119 @@ fn a_table_outline_leaves_the_lines_between_its_cells() {
     // The inside keys are left out, so a cell's inner edges keep what they had.
     assert!(!payload.contains("insideH"), "{payload}");
 }
+
+#[test]
+fn a_column_insert_refuses_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("first")], vec![cell("going")], vec![cell("last")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let first = stories[0].clone();
+    let para_id = read(&doc, &first)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    // The new column authors a cell in every row, the pending one included;
+    // accepting its deletion would take that value and shift the rest.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id,
+            },
+            action: TableAction::InsertColumn {
+                cells: vec![cell("a"), cell("b"), cell("c")],
+                after: true,
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+    assert_eq!(cell_stories(&doc).len(), 3, "the table is unchanged");
+}
+
+#[test]
+fn a_merge_refuses_a_through_paragraph_the_cell_does_not_hold() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![
+                vec![cell("one"), cell("two")],
+                vec![cell("three"), cell("four")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (survivor, far) = (stories[0].clone(), stories[3].clone());
+    let para_id = read(&doc, &survivor)[0].para_id.clone();
+    // The story is real and in the same table, but holds no such paragraph.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: survivor,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: far,
+                    para_id: "FFFFFFFF".to_owned(),
+                },
+            },
+        }],
+    );
+    assert_eq!(cell_stories(&doc).len(), 4, "the table is unchanged");
+    assert_ne!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_split_with_no_rows_is_refused_rather_than_failing() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("only")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SplitCell {
+                rows: 0,
+                columns: 1,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}

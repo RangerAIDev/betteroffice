@@ -1986,6 +1986,42 @@ impl EditingDoc {
         Ok(stories)
     }
 
+    /// One existing cell from each row a column insert at `at` writes into, so a
+    /// caller can see what the new cells join: a row held for a tracked deletion
+    /// takes one of them and loses it when the deletion is accepted.
+    pub(crate) fn table_column_insert_rows(
+        &self,
+        at: &CellLoc,
+        after: bool,
+    ) -> OpResult<Vec<String>> {
+        let locator = at.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        let target = covering(&cell_anchors, at.row as usize, at.column as usize)
+            .ok_or_else(|| invalid("insert target is outside the table"))?;
+        let boundary = if after {
+            target.column + target.colspan
+        } else {
+            target.column
+        };
+        let beside = if after {
+            boundary.saturating_sub(1)
+        } else {
+            boundary
+        };
+        let mut stories: Vec<String> = Vec::new();
+        for row in 0..data.rows.len() {
+            if let Some(anchor) = covering(&cell_anchors, row, beside)
+                && !stories.iter().any(|seen| *seen == anchor.cell.story)
+            {
+                stories.push(anchor.cell.story.clone());
+            }
+        }
+        Ok(stories)
+    }
+
     /// How many cells an insert at `at` would create, mirroring insert_row and
     /// insert_column: one per row or column of the grid, less those a span
     /// straddling the new band already covers.
