@@ -177,6 +177,7 @@ export declare class EditSession {
   proposal_revision_ranges_json(idsJson: string): string
   read_paragraphs_json(request: string): string
   read_stories_json(request: string): string
+  read_text_marks_json(target: string): string
   record_saved_paragraph_ids(savedJson: string): string
   redo(): boolean
   reject_change(targetJson: string): string
