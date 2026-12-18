@@ -932,6 +932,13 @@ export class EditSession {
      */
     read_stories_json(request: string): string;
     /**
+     * The marks a text target carries, run by run:
+     * `{"story","paraId","find"|"range"…}` -> `{"ok":true,"version","runs":[{"offset",
+     * "text","marks"}]}`, where `marks` takes the shape `formatText`'s `set` does. A run's
+     * marks hold what its style gives it as well as what was set on top.
+     */
+    read_text_marks_json(target_json: string): string;
+    /**
      * Adds to this replica's media sources every part of its own media table
      * they lack, so it resolves the `data:` URLs seeding wrote whether or not
      * it was seeded itself; `false` when nothing was added or it has no table.
@@ -1996,6 +2003,7 @@ export interface InitOutput {
     readonly editsession_proposal_revision_ranges_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_read_paragraphs_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_read_stories_json: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly editsession_read_text_marks_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_rebuild_media_sources: (a: number) => number;
     readonly editsession_record_saved_paragraph_ids: (a: number, b: number, c: number) => [number, number, number, number];
     readonly editsession_redo: (a: number) => number;

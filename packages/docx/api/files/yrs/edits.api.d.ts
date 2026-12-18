@@ -388,6 +388,23 @@ export type DocxReadParagraphsResult = {
     view: DocxTextView;
     paragraphs: DocxParagraphText[];
 } | DocxEditRefusal;
+/** One run of a text target, with the marks it carries. */
+export interface DocxTextMarksRun {
+    /** Where the run starts in the story, in the units a text target uses. */
+    offset: number;
+    text: string;
+    /**
+     * What the run carries, in the shape `formatText`'s `set` takes, so a mark read here can be
+     * written back unchanged. It holds what the paragraph's style gives the run as well as what
+     * was set on top of it, which is how a heading's own size is reported.
+     */
+    marks: DocxTextMarks;
+}
+export type DocxReadTextMarksResult = {
+    ok: true;
+    version: string;
+    runs: DocxTextMarksRun[];
+} | DocxEditRefusal;
 export interface DocxReadStoriesRequest {
     /**
      * `'all'` (the default) reads every story in id order. Listed entries are read in their order

@@ -27,7 +27,7 @@ import type { CellMargins } from '../types/formatting';
 import type { Theme } from '../types/drawingml';
 import type { DocxParagraphAnchor, DocxParagraphAnchorResult, DocxParagraphIdentityReceipt, DocxParagraphIdentitySnapshot, DocxParagraphSavePlan } from './paragraphIdentity';
 import type { CollaborationCursor, CollaborationReplica, CollaborationTextInsertion, CollaborationUpdateOrigin } from '../collaboration/types';
-import type { DocxEditRefusal, DocxEditRequest, DocxEditResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxTextTarget, DocxValidationResult } from './edits';
+import type { DocxEditRefusal, DocxEditRequest, DocxEditResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadTextMarksResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxTextTarget, DocxValidationResult } from './edits';
 import type { DocxParagraphHeading } from './readTypes';
 import type { DocxListStoriesResult } from './stories';
 import type { DocxReservationsPayload, DocxResolvedReservations } from './reservations';
@@ -1361,6 +1361,11 @@ export interface YrsSession extends CollaborationReplica {
      * why, and the read stops at its limits with `truncated`.
      */
     readStories(request: DocxReadStoriesRequest): DocxReadStoriesResult;
+    /**
+     * The marks a text target carries, run by run. A run's marks hold what its paragraph's style
+     * gives it as well as what was set on top, so a heading's own size is reported.
+     */
+    readTextMarks(target: DocxTextTarget): DocxReadTextMarksResult;
     /** Every story with its kind, container and, for a header or footer, its part and uses. */
     listStories(): DocxListStoriesResult;
     /** Exact, case-sensitive, paragraph-local search; overlapping matches count separately. */
