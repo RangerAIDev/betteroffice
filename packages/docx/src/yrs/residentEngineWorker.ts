@@ -2413,6 +2413,9 @@ async function handle(request: ScheduledRequest): Promise<void> {
       case 'readStories':
         value = session.readStories(request.read.request);
         break;
+      case 'readTextMarks':
+        value = session.readTextMarks(request.read.target);
+        break;
       case 'findText':
         value = engine.findText(request.read.request);
         break;

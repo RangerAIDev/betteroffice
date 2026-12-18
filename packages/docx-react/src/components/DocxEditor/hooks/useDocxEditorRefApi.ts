@@ -108,6 +108,7 @@ export const DOCX_REF_REPLICA_ACCESS = {
   loadDocumentBuffer: 'independent',
   readParagraphs: 'await',
   readStories: 'await',
+  readTextMarks: 'await',
   getParagraphIdentities: 'await',
   resolveParagraphAnchors: 'await',
   listContentControls: 'await',
@@ -842,6 +843,10 @@ export function useDocxEditorRefApi({
         const main = async () => (await mainSession()).session.readStories(request);
         return proposalAuthority()?.readStories(request, main) ?? main();
       },
+      // A proposal stages text, not the marks a run already carries, so this reads the
+      // committed document rather than going through the proposal authority.
+      readTextMarks: async (target) =>
+        (await mainSession()).session.readTextMarks(target),
       getParagraphIdentities: () => {
         const main = async () =>
           (await mainSession()).session.paragraphIdentities();

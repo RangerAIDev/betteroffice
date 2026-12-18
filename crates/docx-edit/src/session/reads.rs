@@ -28,6 +28,15 @@ impl EditSessionCore {
         outcome_json(&self.engine.doc().read_paragraphs(&request)).map_err(EngineError::message)
     }
 
+    /// The marks a text target carries, run by run:
+    /// `{"story","paraId","find"|"range"…}` -> `{"ok":true,"version","runs":[{"offset",
+    /// "text","marks"}]}`, where `marks` takes the shape `formatText`'s `set` does. A run's
+    /// marks hold what its style gives it as well as what was set on top.
+    pub fn read_text_marks_json(&self, target_json: &str) -> EngineResult<String> {
+        let target: TextTarget = serde_json::from_str(target_json).map_err(EngineError::message)?;
+        outcome_json(&self.engine.doc().read_text_marks(&target)).map_err(EngineError::message)
+    }
+
     /// Paragraph texts of selected stories in one read:
     /// `{"stories"?:"all"|[kind|id…],"byRoot"?,"view","expectVersion"?}` -> `{"ok":true,
     /// "version","view","truncated","stories":[{"story","ok":true,"paragraphs"}|{"story",

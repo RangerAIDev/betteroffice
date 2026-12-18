@@ -30,6 +30,7 @@ import type {
   DocxFindTextResult,
   DocxReadParagraphsResult,
   DocxReadStoriesResult,
+  DocxReadTextMarksResult,
 } from './edits';
 import type {
   DocxParagraphAnchorResult,
@@ -170,6 +171,7 @@ export type ResidentEngineSession = Pick<
   | 'setDisplayWindow'
   | 'setSelection'
   | 'readStories'
+  | 'readTextMarks'
   | 'listStories'
   | 'storiesChangedSince'
   | 'yrsBlocksForStory'
@@ -938,6 +940,8 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       JSON.parse(session.paragraph_identities()) as DocxParagraphIdentitySnapshot,
     readStories: (request) =>
       JSON.parse(session.read_stories_json(JSON.stringify(request))) as DocxReadStoriesResult,
+    readTextMarks: (target) =>
+      JSON.parse(session.read_text_marks_json(JSON.stringify(target))) as DocxReadTextMarksResult,
     listStories: () => JSON.parse(session.list_stories_json()) as DocxListStoriesResult,
     exportStructuredWithPagesJson: (options, currentRequest) =>
       session.export_structured_with_pages_json(JSON.stringify(options), currentRequest),
