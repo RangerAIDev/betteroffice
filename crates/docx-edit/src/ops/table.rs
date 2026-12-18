@@ -1946,6 +1946,86 @@ impl EditingDoc {
             .collect())
     }
 
+    /// The cell stories a border change over `range` writes to, mirroring
+    /// set_cell_borders: the cells of the rectangle, and the cells across its
+    /// four outer edges, which take the facing edge.
+    pub(crate) fn table_cells_bordered_by(&self, range: &TableRange) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (all, _) = anchors(&data)?;
+        let mut stories: Vec<String> = Vec::new();
+        let mut push = |story: &str| {
+            if !stories.iter().any(|seen| seen == story) {
+                stories.push(story.to_owned());
+            }
+        };
+        for anchor in selected_anchors(&data, range)? {
+            push(&anchor.cell.story);
+        }
+        let across = (rect.left..rect.right)
+            .flat_map(|column| {
+                [
+                    rect.top.checked_sub(1).map(|row| (row, column)),
+                    Some((rect.bottom, column)),
+                ]
+            })
+            .chain((rect.top..rect.bottom).flat_map(|row| {
+                [
+                    rect.left.checked_sub(1).map(|column| (row, column)),
+                    Some((row, rect.right)),
+                ]
+            }));
+        for (row, column) in across.flatten() {
+            if let Some(neighbor) = covering(&all, row, column) {
+                push(&neighbor.cell.story);
+            }
+        }
+        Ok(stories)
+    }
+
+    /// How many cells an insert at `at` would create, mirroring insert_row and
+    /// insert_column: one per row or column of the grid, less those a span
+    /// straddling the new band already covers.
+    pub(crate) fn table_insert_slots(
+        &self,
+        at: &CellLoc,
+        after: bool,
+        rows: bool,
+    ) -> OpResult<usize> {
+        let locator = at.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let (cell_anchors, columns) = anchors(&data)?;
+        let target = covering(&cell_anchors, at.row as usize, at.column as usize)
+            .ok_or_else(|| invalid("insert target is outside the table"))?;
+        let (start, span) = if rows {
+            (target.row, target.rowspan)
+        } else {
+            (target.column, target.colspan)
+        };
+        let boundary = if after { start + span } else { start };
+        let across = if rows { columns } else { data.rows.len() };
+        Ok((0..across)
+            .filter(|slot| {
+                !cell_anchors.iter().any(|anchor| {
+                    let (near, reach, side, width) = if rows {
+                        (anchor.row, anchor.rowspan, anchor.column, anchor.colspan)
+                    } else {
+                        (anchor.column, anchor.colspan, anchor.row, anchor.rowspan)
+                    };
+                    near < boundary
+                        && boundary < near + reach
+                        && side <= *slot
+                        && *slot < side + width
+                })
+            })
+            .count())
+    }
+
     pub(crate) fn table_cells_deleted_by(
         &self,
         range: &TableRange,

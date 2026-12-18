@@ -2686,6 +2686,34 @@ fn plan_edit_table<T: ReadTxn>(
         }
         _ => None,
     };
+    // A style or colour Word cannot read is written into the file as given,
+    // and Word then refuses to open it.
+    match action {
+        TableAction::SetCellBorders { style, color, .. }
+        | TableAction::SetTableBorders { style, color, .. } => {
+            if !BORDER_STYLES.contains(&style.as_str()) {
+                return Err(invalid(
+                    format!("{style:?} is not a Word border style"),
+                    &requested,
+                ));
+            }
+            if let Some(color) = color
+                && !border_color_ok(color)
+            {
+                return Err(invalid(
+                    format!("{color:?} is not a six-digit hex colour or \"auto\""),
+                    &requested,
+                ));
+            }
+        }
+        TableAction::SetCellShading { color: Some(color) } if !border_color_ok(color) => {
+            return Err(invalid(
+                format!("{color:?} is not a six-digit hex colour or \"auto\""),
+                &requested,
+            ));
+        }
+        _ => {}
+    }
     let cells = match action {
         TableAction::InsertRow { cells, .. } | TableAction::InsertColumn { cells, .. } => cells
             .iter()
@@ -2729,6 +2757,57 @@ fn plan_edit_table<T: ReadTxn>(
         }
         _ => Vec::new(),
     };
+    // A span straddling the new band leaves that slot uncreated, and the
+    // values would then shift into the wrong cells and the last be dropped.
+    if let TableAction::InsertRow {
+        below: after,
+        cells,
+    }
+    | TableAction::InsertColumn { after, cells } = action
+        && !cells.is_empty()
+    {
+        let slots = views
+            .doc()
+            .table_insert_slots(
+                &cell,
+                *after,
+                matches!(action, TableAction::InsertRow { .. }),
+            )
+            .map_err(|error| invalid(error.to_string(), &requested))?;
+        if cells.len() > slots {
+            return Err(invalid(
+                format!(
+                    "the new row or column holds {slots} cells, not the {} supplied: a merged cell runs through it",
+                    cells.len()
+                ),
+                &requested,
+            ));
+        }
+    }
+    // Borders write beyond the cell the step named: a range takes in every
+    // cell of the rectangle, and each outer edge is mirrored onto the cell
+    // across it. Nothing is removed, so each one answers to the check the
+    // anchor answered to, not the one a delete answers to.
+    let bordered = match action {
+        TableAction::SetCellBorders { .. } => Some(crate::ops::table::TableRange::new(
+            cell.clone(),
+            through.clone().unwrap_or_else(|| cell.clone()),
+        )),
+        TableAction::SetTableBorders { .. } => Some(
+            whole_table(views.doc(), &cell)
+                .map_err(|error| invalid(error.to_string(), &requested))?,
+        ),
+        _ => None,
+    };
+    if let Some(range) = bordered {
+        let touched = views
+            .doc()
+            .table_cells_bordered_by(&range)
+            .map_err(|error| invalid(error.to_string(), &requested))?;
+        for story in &touched {
+            views.check_story_writable(story, &requested)?;
+        }
+    }
     // An insert fills the band it opens, whatever the step supplied, so the
     // budget counts the grid's own width or height; a cell a crossing span
     // already covers is not authored, which leaves this an upper bound.
@@ -4202,6 +4281,43 @@ fn whole_table(
 }
 
 /// The same border under every source an edge of the range can take.
+/// Word's line border styles (`ST_Border` without the page-only art borders).
+const BORDER_STYLES: [&str; 27] = [
+    "nil",
+    "none",
+    "single",
+    "thick",
+    "double",
+    "dotted",
+    "dashed",
+    "dotDash",
+    "dotDotDash",
+    "triple",
+    "thinThickSmallGap",
+    "thickThinSmallGap",
+    "thinThickThinSmallGap",
+    "thinThickMediumGap",
+    "thickThinMediumGap",
+    "thinThickThinMediumGap",
+    "thinThickLargeGap",
+    "thickThinLargeGap",
+    "thinThickThinLargeGap",
+    "wave",
+    "doubleWave",
+    "dashSmallGap",
+    "dashDotStroked",
+    "threeDEmboss",
+    "threeDEngrave",
+    "outset",
+    "inset",
+];
+
+/// A colour Word reads: `auto`, or six hex digits with or without a leading `#`.
+fn border_color_ok(color: &str) -> bool {
+    let plain = color.trim_start_matches('#');
+    color == "auto" || (plain.len() == 6 && plain.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 fn border_sides(
     style: &str,
     color: Option<&str>,

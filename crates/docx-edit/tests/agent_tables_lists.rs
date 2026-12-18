@@ -1148,6 +1148,147 @@ fn a_merge_refuses_a_survivor_in_a_row_pending_deletion() {
 }
 
 #[test]
+fn a_border_refuses_a_neighbour_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("going")], vec![cell("keep")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let lower = stories[1].clone();
+    let lower_id = read(&doc, &lower)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 0, 0)),
+    )
+    .unwrap();
+    // The lower cell is writable, but its top edge is mirrored onto the
+    // bottom edge of the row pending deletion.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: lower,
+                para_id: lower_id,
+            },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: None,
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
+fn a_new_row_refuses_values_a_merged_cell_leaves_no_slot_for() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![
+                vec![cell("a"), cell("b"), cell("c")],
+                vec![cell("d"), cell("e"), cell("f")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    // Column 0 merged down rows 0-1, so a row inserted below row 0 runs
+    // through it and gets two cells, not three.
+    doc.merge_cells(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z"),
+        &TableRange::new(CellLoc::new("body", 0, 0, 0), CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    let story = stories[1].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("A"), cell("B"), cell("C")],
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_border_refuses_a_style_word_cannot_read() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one"), cell("two")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    // Saved as given, the file holds <w:top w:val="thick-ish"/> and Word
+    // refuses to open it.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "thick-ish".to_owned(),
+                color: None,
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_border_refuses_a_colour_word_cannot_read() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one"), cell("two")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: Some("red".to_owned()),
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
 fn insert_table_refuses_more_columns_than_a_table_reads() {
     let doc = open(&p("00000001", "Heading"));
     let refusal = refuse(
