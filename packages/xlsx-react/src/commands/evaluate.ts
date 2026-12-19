@@ -239,6 +239,11 @@ const STRUCTURE_COMMANDS: ReadonlySet<XlsxCommandId> = new Set<XlsxCommandId>([
   'moveSheet',
 ]);
 
+/** Appending a sheet is the one structure edit peers can merge. */
+function appendsSheet(id: XlsxCommandId, args: unknown): boolean {
+  return id === 'insertSheet' && isRecord(args) && args.position === 'end';
+}
+
 const FORBIDDEN_SHEET_NAME = /[:\\/?*[\]]/;
 
 /** Whether `name` may name the active sheet: Excel's length, character and uniqueness rules. */
@@ -326,6 +331,8 @@ export function validArguments(id: XlsxCommandId, args: unknown): boolean {
       return isRecord(args) && (args.position === 'above' || args.position === 'below');
     case 'insertColumns':
       return isRecord(args) && (args.position === 'left' || args.position === 'right');
+    case 'insertSheet':
+      return args === null || (isRecord(args) && args.position === 'end');
     case 'moveSheet':
       return isRecord(args) && (args.direction === 'left' || args.direction === 'right');
     case 'renameSheet':
@@ -512,7 +519,7 @@ function evaluate<K extends XlsxCommandId>(
       : null;
   let evaluation: Evaluation<K>;
   if (WORKBOOK_COMMANDS.has(id) && !env.workbook) evaluation = { gate: 'unsupported-command' };
-  else if (STRUCTURE_COMMANDS.has(id) && env.collaborative) evaluation = { gate: 'collaboration-unsupported' };
+  else if (STRUCTURE_COMMANDS.has(id) && env.collaborative && !appendsSheet(id, args)) evaluation = { gate: 'collaboration-unsupported' };
   else if (!CELL_COMMANDS.has(id)) evaluation = evaluateSession(id, args, env);
   else if (env.selection === null) evaluation = { gate: 'cell-selection-required' };
   else if (env.selection === 'chart') evaluation = { gate: 'unsupported-selection' };

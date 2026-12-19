@@ -340,7 +340,8 @@ export function createPeerlessWorkerXlsxCommandBinding(
         case 'insertSheet': {
           if (!workbook || !menu) return fail('unsupported-command');
           const name = nextSheetName(env.translate('editor.sheetNamePrefix'), workbook.sheets);
-          input = { kind: 'applyOps', payload: { args: [[{ type: 'addSheet', index: workbook.active, name }]] } };
+          const index = argsRecord?.position === 'end' ? workbook.sheets.length : workbook.active;
+          input = { kind: 'applyOps', payload: { args: [[{ type: 'addSheet', index, name }]] } };
           settle = () => menu.activate(name);
           break;
         }

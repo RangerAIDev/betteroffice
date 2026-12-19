@@ -78,8 +78,8 @@ export interface XlsxCommandArgs {
   insertColumns: { position: 'left' | 'right' };
   deleteRows: null;
   deleteColumns: null;
-  /** Inserts a sheet before the active one. */
-  insertSheet: null;
+  /** Inserts a sheet before the active one, or after the last one with `position: 'end'`. */
+  insertSheet: { position: 'end' } | null;
   deleteSheet: null;
   /** `null` opens the active sheet's name for editing. */
   renameSheet: { name: string } | null;
