@@ -30,7 +30,7 @@ test('worker clients validate and recheck revoked grants after pending input', a
     pagedEditorRef: { current: null }, writeMode: () => 'editing', commands: () => null,
     layout: () => ({ queries: null, complete: false, failed: false }), subscribeLayout: () => () => {},
     workerRead: { version: async () => ({ ok: true, version: 'v1' }), readParagraphs: async () => ({} as never),
-      listStories: async () => ({} as never), readStories: async () => ({} as never), findText: async () => ({} as never), validateEdits: validation },
+      listStories: async () => ({} as never), readStories: async () => ({} as never), readTextMarks: async () => ({} as never), findText: async () => ({} as never), validateEdits: validation },
     workerEdits: { applyEdits: async (_request, check) => { authorize = check; await new Promise<void>(resolve => { finish = resolve; }); return check() ?? ({} as never); } },
     workerNavigation: { scrollToParagraph: async () => ({ ok: true }) },
   }, () => grant, UNAVAILABLE_DOCX_COMMANDS);
@@ -54,7 +54,7 @@ test('worker plugin edits return a document replacement refusal when a pending b
     pagedEditorRef: { current: null }, writeMode: () => 'editing', commands: () => null,
     layout: () => ({ queries: null, complete: false, failed: false }), subscribeLayout: () => () => {},
     workerRead: { version: async () => ({ ok: true, version: 'v1' }), readParagraphs: async () => ({} as never),
-      listStories: async () => ({} as never), readStories: async () => ({} as never), findText: async () => ({} as never) },
+      listStories: async () => ({} as never), readStories: async () => ({} as never), readTextMarks: async () => ({} as never), findText: async () => ({} as never) },
     workerEdits: { applyEdits: () => new Promise((_resolve, fail) => { reject = fail; }) },
   }, () => ({ document: 'write', editBatches: true }), UNAVAILABLE_DOCX_COMMANDS);
   const pending = clients.edits!.applyEdits({ expectVersion: 'v1', steps: [] });
@@ -82,7 +82,7 @@ test('worker reads raced by an edit or a closed document refuse instead of rejec
     pagedEditorRef: { current: null }, writeMode: () => 'editing', commands: () => null,
     layout: () => ({ queries: null, complete: false, failed: false }), subscribeLayout: () => () => {},
     workerRead: { version: async () => ({ ok: true, version: '0' }), readParagraphs: controller.ref.readParagraphs,
-      listStories: async () => ({} as never), readStories: async () => ({} as never), findText: async () => ({} as never) },
+      listStories: async () => ({} as never), readStories: async () => ({} as never), readTextMarks: async () => ({} as never), findText: async () => ({} as never) },
     workerRefusal: (error) => workerReadRefusal(controller, error),
   }, () => ({ document: 'read' }), UNAVAILABLE_DOCX_COMMANDS);
   expect(await clients.read.readParagraphs({ view: 'accepted' })).toMatchObject({ ok: false, failure: { code: 'document-replaced' } });
@@ -161,7 +161,7 @@ for (const transition of ['edit', 'not-ready', 'unchanged'] as const) {
         const host = createDocxPluginHost({ pagedEditorRef: { current: null }, writeMode: () => 'editing', commands: () => null,
           layout: () => ({ queries: null, complete: false, failed: false }), subscribeLayout: () => () => {}, geometry: () => null, translate: key => key,
           workerRead: { version: async () => ({ ok: true, version: '0' }), readParagraphs: controller.ref.readParagraphs,
-            listStories: async () => ({} as never), readStories: async () => ({} as never), findText: async () => ({} as never) },
+            listStories: async () => ({} as never), readStories: async () => ({} as never), readTextMarks: async () => ({} as never), findText: async () => ({} as never) },
           workerNavigation: geometry.navigation, workerRefusal: error => workerReadRefusal(controller, error) });
         host.setReporter(error => errors.push(error));
         host.setPlugins([defineDocxPlugin({ id: 'navigator', createState: () => null, initialize: value => { context = value; } })]);

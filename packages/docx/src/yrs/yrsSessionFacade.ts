@@ -66,6 +66,7 @@ import type {
   DocxFindTextResult,
   DocxReadParagraphsResult,
   DocxReadStoriesResult,
+  DocxReadTextMarksResult,
   DocxTextTarget,
   DocxValidationResult,
 } from './edits';
@@ -1684,6 +1685,8 @@ export function wrapSession(
       JSON.parse(session.read_paragraphs_json(JSON.stringify(request))) as DocxReadParagraphsResult,
     readStories: (request) =>
       JSON.parse(session.read_stories_json(JSON.stringify(request))) as DocxReadStoriesResult,
+    readTextMarks: (target) =>
+      JSON.parse(session.read_text_marks_json(JSON.stringify(target))) as DocxReadTextMarksResult,
     listStories: () => JSON.parse(session.list_stories_json()) as DocxListStoriesResult,
     findText: (request) =>
       JSON.parse(session.find_text_json(JSON.stringify(request))) as DocxFindTextResult,

@@ -11,6 +11,8 @@ import type {
   DocxListStoriesResult,
   DocxReadStoriesRequest,
   DocxReadStoriesResult,
+  DocxReadTextMarksResult,
+  DocxTextTarget,
   DocxReservation,
   DocxTextRange,
   DocxValidationResult,
@@ -95,6 +97,14 @@ export interface DocxPluginReadClient {
   readStories(
     request: DocxReadStoriesRequest
   ): Promise<DocxReadStoriesResult | DocxPluginRefusal>;
+  /**
+   * The marks a text target carries, run by run, in the shape `formatText`'s `set` takes. A
+   * run's marks hold what its paragraph's style gives it as well as what was set on top, so a
+   * heading's own size is reported. Reads the committed document.
+   */
+  readTextMarks(
+    target: DocxTextTarget
+  ): Promise<DocxReadTextMarksResult | DocxPluginRefusal>;
   findText(request: DocxFindTextRequest): Promise<DocxFindTextResult | DocxPluginRefusal>;
   /** Checks a batch without granting anything; a later apply is checked again. */
   validateEdits(request: DocxEditRequest): Promise<DocxValidationResult | DocxPluginRefusal>;

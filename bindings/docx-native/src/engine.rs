@@ -2565,6 +2565,14 @@ impl EditSession {
             .map_err(|error| map_error(env, error))
     }
 
+    #[napi(catch_unwind, js_name = "read_text_marks_json")]
+    pub fn read_text_marks_json(&self, env: Env, target_json: String) -> Result<String> {
+        let _call = EngineCall::new(env);
+        self.document(env)?
+            .read_text_marks_json(&target_json)
+            .map_err(|error| map_error(env, error))
+    }
+
     #[napi(catch_unwind, js_name = "record_saved_paragraph_ids")]
     pub fn record_saved_paragraph_ids(&self, env: Env, saved_json: String) -> Result<String> {
         let _call = EngineCall::new(env);

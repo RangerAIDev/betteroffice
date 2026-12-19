@@ -143,7 +143,8 @@ pub use batch::{
     DocumentVersion, EditApplication, EditFailure, EditFailureCode, EditFailureReason, EditGuard,
     EditHistory, EditOperation, EditPreview, EditReceipt, EditRefusal, EditRequest, EditSource,
     EditStep, EditSuggestion, EditTarget, EditValidation, InsertedTable, ListInput, OnUnsupported,
-    ParagraphInput, ResolvedControl, SkippedParagraph, TableCellInput, TargetEdge, TextRun,
+    ParagraphInput, ResolvedControl, SkippedParagraph, TableAction, TableCellInput, TargetEdge,
+    TextRun,
 };
 pub use canonical::{CanonicalItem, checksum, project_story, story_checksum, to_canonical_bytes};
 pub use ctx::{EditCtx, EditOrigin, SuggestCtx};
@@ -191,10 +192,10 @@ pub use stories::{
     AllStories, ListStoriesResponse, ListStoryUse, StoryInfo, StoryInfoKind, StorySelection,
 };
 pub use target::{
-    AtomKind, DrawingProperties, EditTextView, FindTextRequest, FindTextResponse, ParagraphList,
-    ParagraphTarget, ParagraphText, ReadParagraphsRequest, ReadParagraphsResponse,
-    ReadStoriesRequest, ReadStoriesResponse, SearchScope, StoryText, TextAtom, TextMatch,
-    TextPosition, TextRange, TextTarget,
+    AtomKind, DrawingProperties, EditTextView, FindTextRequest, FindTextResponse, MarksRun,
+    ParagraphList, ParagraphTarget, ParagraphText, ReadMarksResponse, ReadParagraphsRequest,
+    ReadParagraphsResponse, ReadStoriesRequest, ReadStoriesResponse, SearchScope, StoryText,
+    TextAtom, TextMatch, TextPosition, TextRange, TextTarget,
 };
 pub use undo::{DocUndoManager, UNDO_CAPTURE_TIMEOUT_MS, UNDO_DEPTH, UndoCaptureMode, UndoSession};
 

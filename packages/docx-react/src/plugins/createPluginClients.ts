@@ -52,7 +52,7 @@ export interface DocxPluginEditorAccess {
   /** Whether the document is open for viewing only, with no copy on this thread. */
   viewer?(): boolean;
   workerOpen?(): boolean;
-  workerRead?: Pick<DocxPluginReadClient, 'version' | 'readParagraphs' | 'listStories' | 'readStories' | 'findText'> & Partial<Pick<DocxPluginReadClient, 'validateEdits'>>;
+  workerRead?: Pick<DocxPluginReadClient, 'version' | 'readParagraphs' | 'listStories' | 'readStories' | 'readTextMarks' | 'findText'> & Partial<Pick<DocxPluginReadClient, 'validateEdits'>>;
   /** `commit` runs the write that makes the applied batch the host's current version. */
   workerEdits?: { applyEdits(request: Parameters<DocxPluginEditClient['applyEdits']>[0], authorize: () => DocxPluginRefusal | null, commit: (write: () => void) => void): ReturnType<DocxPluginEditClient['applyEdits']> };
   workerNavigation?: DocxPluginNavigation;
@@ -158,6 +158,7 @@ export function createPluginClients(
         readParagraphs: (request) => guarded(() => read.readParagraphs(request)),
         listStories: () => guarded(() => read.listStories()),
         readStories: (request) => guarded(() => read.readStories(request)),
+        readTextMarks: (target) => guarded(() => read.readTextMarks(target)),
         findText: (request) => guarded(() => read.findText(request)),
         validateEdits: (request) => guarded(() => read.validateEdits?.(request) ?? Promise.resolve(pluginRefusal('unsupported-policy'))),
       },
@@ -279,6 +280,13 @@ export function createPluginClients(
               ? request
               : handedOverRequest(session, { ...request, expectVersion: request.expectVersion })
           )
+      ),
+    // A proposal stages text, not the marks a run already carries, so this reads the
+    // committed document rather than going through the owner's proposal authority.
+    readTextMarks: (target) =>
+      ownerRead(
+        (_authority, main) => main(),
+        (session) => session.readTextMarks(target)
       ),
     findText: async (request) => {
       const session = access.pagedEditorRef.current?.getYrsSession();

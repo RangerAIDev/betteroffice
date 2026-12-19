@@ -1611,6 +1611,7 @@ describe('plugin story reads', () => {
               readParagraphs: read,
               listStories: read,
               readStories: read,
+              readTextMarks: read,
               findText: read,
             },
           },

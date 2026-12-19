@@ -107,6 +107,8 @@ export const DOCX_REF_REPLICA_ACCESS = {
   loadDocument: 'independent',
   loadDocumentBuffer: 'independent',
   readParagraphs: 'await',
+  readStories: 'await',
+  readTextMarks: 'await',
   getParagraphIdentities: 'await',
   resolveParagraphAnchors: 'await',
   listContentControls: 'await',
@@ -301,7 +303,7 @@ function withDeadline(ready: Promise<void>, timeoutMs: number | undefined): Prom
 
 const WORKER_PROPOSAL_ACCESS: ReadonlySet<keyof DocxEditorRef> = new Set([
   'proposeChanges', 'setProposalStates', 'withdrawProposals', 'getProposals',
-  'readParagraphs', 'getParagraphIdentities', 'resolveParagraphAnchors', 'search',
+  'readParagraphs', 'readStories', 'getParagraphIdentities', 'resolveParagraphAnchors', 'search',
 ]);
 
 function gateReplicaAccess(
@@ -837,6 +839,14 @@ export function useDocxEditorRefApi({
         const authority = proposalAuthority();
         return authority ? authority.readParagraphs(request, main) : main(request);
       },
+      readStories: (request) => {
+        const main = async () => (await mainSession()).session.readStories(request);
+        return proposalAuthority()?.readStories(request, main) ?? main();
+      },
+      // A proposal stages text, not the marks a run already carries, so this reads the
+      // committed document rather than going through the proposal authority.
+      readTextMarks: async (target) =>
+        (await mainSession()).session.readTextMarks(target),
       getParagraphIdentities: () => {
         const main = async () =>
           (await mainSession()).session.paragraphIdentities();

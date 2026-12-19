@@ -288,6 +288,116 @@ pub struct ParagraphText {
     pub atoms: Vec<TextAtom>,
 }
 
+/// One run of a range, with the marks it carries.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarksRun {
+    /// Where the run starts in the story, in the same units a text target uses.
+    pub offset: u32,
+    pub text: String,
+    pub marks: serde_json::Map<String, serde_json::Value>,
+}
+
+impl MarksRun {
+    /// The part of `chunk` inside `[start, end)`, or nothing when it holds no text there.
+    fn of(chunk: &crate::ops::Chunk, start: u32, end: u32) -> Option<Self> {
+        let crate::ops::ChunkKind::Text(text) = &chunk.kind else {
+            return None;
+        };
+        let from = chunk.start.max(start);
+        let to = chunk.end().min(end);
+        if to <= from {
+            return None;
+        }
+        let taken: String = text
+            .chars()
+            .scan(chunk.start, |at, ch| {
+                let was = *at;
+                *at += ch.len_utf16() as u32;
+                Some((was, ch))
+            })
+            .filter(|(at, _)| from <= *at && *at < to)
+            .map(|(_, ch)| ch)
+            .collect();
+        Some(Self {
+            offset: from,
+            text: taken,
+            marks: marks_of(&chunk.attrs),
+        })
+    }
+}
+
+/// The attributes a run carries, in the shape `formatText`'s `set` takes, so that what is
+/// read can be written back unchanged.
+fn marks_of(
+    attrs: &std::collections::BTreeMap<String, yrs::Any>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut marks = serde_json::Map::new();
+    for (key, value) in attrs {
+        let Ok(value) = serde_json::to_value(value) else {
+            continue;
+        };
+        let field = |name: &str| value.get(name).filter(|held| !held.is_null()).cloned();
+        match key.as_str() {
+            "bold" | "italic" if value == serde_json::Value::Bool(true) => {
+                marks.insert(key.clone(), value);
+            }
+            // Attributes carry the size in half-points, as the file format does.
+            "fontSize" => {
+                if let Some(half) = field("size").and_then(|size| size.as_f64()) {
+                    marks.insert("fontSizePt".to_owned(), (half / 2.0).into());
+                }
+            }
+            "textColor" => {
+                if let Some(rgb) = field("rgb") {
+                    marks.insert("color".to_owned(), rgb);
+                } else if let Some(theme) = field("themeColor") {
+                    marks.insert(
+                        "color".to_owned(),
+                        serde_json::json!({ "themeColor": theme }),
+                    );
+                }
+            }
+            "fontFamily" => {
+                if let Some(ascii) = field("ascii") {
+                    marks.insert("fontFamily".to_owned(), ascii);
+                }
+            }
+            "highlight" => {
+                if let Some(color) = field("color") {
+                    marks.insert("highlight".to_owned(), color);
+                }
+            }
+            "underline" => {
+                if let Some(style) = field("style") {
+                    marks.insert("underline".to_owned(), style);
+                }
+            }
+            "strike" => {
+                let double = field("double").and_then(|held| held.as_bool()) == Some(true);
+                marks.insert(
+                    "strike".to_owned(),
+                    if double {
+                        "dblStrike".into()
+                    } else {
+                        true.into()
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    marks
+}
+
+/// The runs of a text target, in order.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadMarksResponse {
+    pub version: DocumentVersion,
+    pub runs: Vec<MarksRun>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadParagraphsRequest {
@@ -1755,6 +1865,29 @@ impl EditingDoc {
             )))
         })
         .map(|(_, span)| span)
+    }
+
+    /// The marks a text target carries, run by run, as `formatText` would see them. Style
+    /// formatting is resolved into a run's attributes when the document is read in, so a
+    /// heading's own size is reported, not only what was set on top of it.
+    pub fn read_text_marks(&self, target: &TextTarget) -> Result<ReadMarksResponse, EditRefusal> {
+        let Some(span) = self.resolve_text_span(target)? else {
+            return Ok(ReadMarksResponse {
+                version: self.version(),
+                runs: Vec::new(),
+            });
+        };
+        let (version, runs) = self.read_scope(|views| {
+            let story = story_ref(views.txn(), &span.story)
+                .map_err(|err| failure(EditFailureCode::MissingTarget, err.to_string(), None))?;
+            Ok(
+                crate::ops::snapshot_range(&story, views.txn(), span.start, span.end)
+                    .iter()
+                    .filter_map(|chunk| MarksRun::of(chunk, span.start, span.end))
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        Ok(ReadMarksResponse { version, runs })
     }
 
     /// Resolves `target` and formats it in one call, as the legacy agent helpers do. Refuses a

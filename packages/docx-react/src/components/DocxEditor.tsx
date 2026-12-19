@@ -33,7 +33,11 @@ import type {
   DocxProposalStateRequest,
   DocxProposalWithdrawRequest,
   DocxReadParagraphsRequest,
+  DocxReadStoriesRequest,
   DocxReadParagraphsResult,
+  DocxReadStoriesResult,
+  DocxReadTextMarksResult,
+  DocxTextTarget,
   DocxValidationResult,
   YrsLoc,
   YrsSession,
@@ -569,6 +573,16 @@ export interface DocxEditorRef {
    * edit targets and `expectVersion` from this result.
    */
   readParagraphs: (request: DocxReadParagraphsRequest) => Promise<DocxReadParagraphsResult>;
+  /**
+   * Flushes pending input, then reads the paragraphs of the selected stories, so a table
+   * cell's or a header's text can be targeted the same way a body paragraph is.
+   */
+  readStories: (request: DocxReadStoriesRequest) => Promise<DocxReadStoriesResult>;
+  /**
+   * The marks a text target carries, run by run, in the shape `formatText`'s `set` takes,
+   * including what the paragraph's style gives the run.
+   */
+  readTextMarks: (target: DocxTextTarget) => Promise<DocxReadTextMarksResult>;
   /** Reads paragraph identities from the current document. */
   getParagraphIdentities: () => Promise<DocxParagraphIdentitySnapshot>;
   /** Resolves paragraph anchors in input order at the current version. */

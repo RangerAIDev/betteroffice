@@ -301,7 +301,7 @@ test('every public ref API is classified for replica access', async () => {
     'getPositionAtPoint', 'getProposals', 'getSearchState', 'getSelectionInfo', 'getTotalPages', 'getZoom',
     'highlightRange', 'insertBreak', 'listContentControls', 'loadDocument', 'loadDocumentBuffer',
     'onContentChange', 'onSearchChange', 'onSelectionChange', 'openPrintPreview', 'print', 'proposeChange',
-    'proposeChanges', 'readParagraphs', 'readPositionAtPoint', 'replyToComment', 'resolveComment', 'resolveParagraphAnchors', 'save',
+    'proposeChanges', 'readParagraphs', 'readPositionAtPoint', 'readStories', 'readTextMarks', 'replyToComment', 'resolveComment', 'resolveParagraphAnchors', 'save',
     'search', 'searchGoTo', 'searchNext', 'searchPrevious',
     'scrollToChangeId', 'scrollToCommentId', 'scrollToPage', 'scrollToParaId', 'scrollToPosition',
     'setParagraphStyle', 'setProposalStates', 'setZoom', 'validateEdits', 'whenLayoutComplete',
@@ -492,6 +492,25 @@ test('a layout deadline covers the wait for the main replica', async () => {
   const { api, opens } = await pendingReplica();
   const error = await api.whenLayoutComplete({ timeoutMs: 20 }).then(() => null, (failure: unknown) => failure);
   expect(error).toMatchObject({ message: 'The document did not finish rendering' });
+  expect(opens).toEqual([]);
+});
+
+test('readStories stays worker-served while proposals are held in the worker', async () => {
+  const { api, worker, opens, replica, transport } = await pendingWorkerProposalReplica('editing');
+  const request = { view: 'accepted' } as const;
+  const served = mock(async (asked: { kind: string }) => ({
+    kind: asked.kind,
+    version: worker.version(),
+    value: worker.readStories(request),
+  }));
+  transport.documentRead = served as unknown as typeof transport.documentRead;
+
+  const read = await act(async () => api.readStories(request));
+
+  expect(served).toHaveBeenCalledTimes(1);
+  expect(served.mock.calls[0][0]).toMatchObject({ kind: 'readStories' });
+  expect(read).toEqual(worker.readStories(request));
+  expect(replica.started).toBe(false);
   expect(opens).toEqual([]);
 });
 

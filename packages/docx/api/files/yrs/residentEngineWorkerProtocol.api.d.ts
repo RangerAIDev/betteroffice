@@ -34,7 +34,7 @@ import type { Document } from '../types/document';
 import type { EmbeddedFontFace } from '../utils/embeddedFonts';
 import type { DocxProposalRegistryState, DocxProposalRequest, DocxProposalResult, DocxProposalStateRequest, DocxProposalWithdrawRequest } from './proposals';
 import type { DocxParagraphAnchor, DocxParagraphAnchorResult, DocxParagraphIdentitySnapshot } from './paragraphIdentity';
-import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult } from './edits';
+import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxReadTextMarksResult, DocxTextTarget } from './edits';
 import type { DocxListStoriesResult } from './stories';
 import type { AnchorGeometryTarget, ProposalGeometryMirror, ProposalGeometryTarget, resolveNavigationTarget } from './proposalGeometry';
 import type { DocxPageExportOptions } from './pagedExport';
@@ -162,6 +162,9 @@ export type DocxDocumentRead = {
 } | {
     kind: 'readStories';
     request: DocxReadStoriesRequest;
+} | {
+    kind: 'readTextMarks';
+    target: DocxTextTarget;
 } | {
     kind: 'findText';
     request: DocxFindTextRequest;
@@ -295,6 +298,7 @@ export interface DocxDocumentReadValues {
     clipboardSlice: DocxClipboardSlice;
     listStories: DocxListStoriesResult;
     readStories: DocxReadStoriesResult;
+    readTextMarks: DocxReadTextMarksResult;
     findText: DocxFindTextResult;
     findMatches: DocxFindDisplayMatch[] | null;
     navigationTarget: ReturnType<typeof resolveNavigationTarget>;

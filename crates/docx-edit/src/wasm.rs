@@ -2344,6 +2344,16 @@ impl EditSession {
             .map_err(JsValue::from)
     }
 
+    /// The marks a text target carries, run by run:
+    /// `{"story","paraId","find"|"range"…}` -> `{"ok":true,"version","runs":[{"offset",
+    /// "text","marks"}]}`, where `marks` takes the shape `formatText`'s `set` does. A run's
+    /// marks hold what its style gives it as well as what was set on top.
+    pub fn read_text_marks_json(&self, target_json: &str) -> Result<String, JsValue> {
+        self.core
+            .read_text_marks_json(target_json)
+            .map_err(JsValue::from)
+    }
+
     /// Paragraph texts of selected stories in one read:
     /// `{"stories"?:"all"|[kind|id…],"byRoot"?,"view","expectVersion"?}` -> `{"ok":true,
     /// "version","view","truncated","stories":[{"story","ok":true,"paragraphs"}|{"story",

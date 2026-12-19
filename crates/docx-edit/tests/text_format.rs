@@ -1011,3 +1011,52 @@ fn a_suggested_editor_clear_of_unformatted_text_records_no_revision() {
         assert_eq!(doc.encode_state_as_update_v1(), before, "{case}");
     }
 }
+
+fn read_marks(doc: &EditingDoc, target: Value) -> Vec<(String, Value)> {
+    let target: docx_edit::TextTarget = serde_json::from_value(target).expect("a text target");
+    doc.read_text_marks(&target)
+        .expect("the read is not refused")
+        .runs
+        .into_iter()
+        .map(|run| (run.text, Value::Object(run.marks)))
+        .collect()
+}
+
+#[test]
+fn a_read_reports_the_size_a_paragraph_style_gives_its_text() {
+    let doc = open();
+
+    // Heading1 carries sz 32 and no run sets a size, so the read is the only
+    // way an agent learns the title is 16 point.
+    let runs = read_marks(&doc, paragraph("00000003"));
+
+    assert_eq!(runs.len(), 1, "one run, got {runs:?}");
+    let (text, marks) = &runs[0];
+    assert_eq!(text, "Title");
+    assert_eq!(marks["fontSizePt"], json!(16.0));
+    assert_eq!(marks["bold"], json!(true));
+}
+
+#[test]
+fn a_read_reports_what_a_run_sets_over_its_style() {
+    let doc = open();
+
+    let runs = read_marks(&doc, paragraph("00000009"));
+
+    let (text, marks) = &runs[0];
+    assert_eq!(text, "Styled off");
+    assert_eq!(marks["fontSizePt"], json!(10.0));
+    assert_eq!(marks["color"], json!("C00000"));
+    assert_eq!(marks["fontFamily"], json!("Arial"));
+}
+
+#[test]
+fn a_read_of_found_text_reports_only_that_text() {
+    let doc = open();
+
+    let runs = read_marks(&doc, found("Bold", "00000002"));
+
+    assert_eq!(runs.len(), 1, "one run, got {runs:?}");
+    assert_eq!(runs[0].0, "Bold");
+    assert_eq!(runs[0].1["bold"], json!(true));
+}

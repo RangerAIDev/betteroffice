@@ -75,6 +75,8 @@ import type {
   DocxReadParagraphsResult,
   DocxReadStoriesRequest,
   DocxReadStoriesResult,
+  DocxReadTextMarksResult,
+  DocxTextTarget,
 } from './edits';
 import type { DocxListStoriesResult } from './stories';
 import type {
@@ -141,6 +143,7 @@ export type DocxDocumentRead =
   | { kind: 'clipboardSlice'; selection: DocxCommandSelection }
   | { kind: 'listStories' }
   | { kind: 'readStories'; request: DocxReadStoriesRequest }
+  | { kind: 'readTextMarks'; target: DocxTextTarget }
   | { kind: 'findText'; request: DocxFindTextRequest }
   | { kind: 'findMatches'; searchText: string; options: FindOptions; expectVersion: string }
   | { kind: 'searchText'; query: string; caseSensitive: boolean; carry?: YrsStickyPosition | null }
@@ -197,6 +200,7 @@ export interface DocxDocumentReadValues {
   clipboardSlice: DocxClipboardSlice;
   listStories: DocxListStoriesResult;
   readStories: DocxReadStoriesResult;
+  readTextMarks: DocxReadTextMarksResult;
   findText: DocxFindTextResult;
   findMatches: DocxFindDisplayMatch[] | null;
   navigationTarget: ReturnType<typeof resolveNavigationTarget>;

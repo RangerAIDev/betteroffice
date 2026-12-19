@@ -1851,6 +1851,37 @@ impl EditingDoc {
         })
     }
 
+    /// The table in `story_id` whose cells include `cell_story`, with its span
+    /// in that story.
+    pub(crate) fn table_locator_for_cell(
+        &self,
+        story_id: &str,
+        cell_story: &str,
+    ) -> OpResult<(TableLocator, u32, u32)> {
+        let txn = self.yrs_doc().transact();
+        let story = story_ref(&txn, story_id).map_err(OpError::from)?;
+        let mut offset = 0u32;
+        let mut ordinal = 0u32;
+        for diff in story.diff(&txn, YChange::identity) {
+            let len = out_len(&diff.insert);
+            if let Out::YMap(map) = diff.insert
+                && map_string(&map, &txn, KIND_KEY).as_deref() == Some("table")
+            {
+                if table_cell_stories(&map, &txn)
+                    .is_some_and(|stories| stories.iter().any(|story| story == cell_story))
+                {
+                    return Ok((TableLocator::new(story_id, ordinal), offset, offset + len));
+                }
+                ordinal += 1;
+            }
+            offset += len;
+        }
+        Err(OpError::UnknownTable {
+            story: story_id.to_owned(),
+            table_index: ordinal,
+        })
+    }
+
     /// Canonicalizes a grid location to the covering cell's anchor and story.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
     pub(crate) fn resolve_cell_identity(&self, loc: &CellLoc) -> OpResult<(CellLoc, String)> {
@@ -1885,6 +1916,187 @@ impl EditingDoc {
     /// Finds a cell by stable cell-story identity, falling back to a clamped
     /// grid coordinate if the selected cell was removed by a local edit.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// The cell stories a row or column delete over `range` would remove
+    /// outright, mirroring delete_row and delete_column: a cell whose span
+    /// lies entirely inside the deleted band goes, one the delete only
+    /// narrows stays and keeps its story.
+    /// The cell stories a merge over `range` takes in, mirroring merge_cells:
+    /// every cell whose span lies entirely inside the rectangle, the survivor
+    /// at its top left first and the cells it absorbs after it.
+    pub(crate) fn table_cells_merged_by(&self, range: &TableRange) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        let mut selected: Vec<CellAnchor> = cell_anchors
+            .into_iter()
+            .filter(|anchor| {
+                anchor.row >= rect.top
+                    && anchor.row + anchor.rowspan <= rect.bottom
+                    && anchor.column >= rect.left
+                    && anchor.column + anchor.colspan <= rect.right
+            })
+            .collect();
+        selected.sort_by_key(|anchor| (anchor.row, anchor.column));
+        Ok(selected
+            .into_iter()
+            .map(|anchor| anchor.cell.story)
+            .collect())
+    }
+
+    /// The cell stories a border change over `range` writes to, mirroring
+    /// set_cell_borders: the cells of the rectangle, and the cells across its
+    /// four outer edges, which take the facing edge.
+    pub(crate) fn table_cells_bordered_by(&self, range: &TableRange) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (all, _) = anchors(&data)?;
+        let mut stories: Vec<String> = Vec::new();
+        let mut push = |story: &str| {
+            if !stories.iter().any(|seen| seen == story) {
+                stories.push(story.to_owned());
+            }
+        };
+        for anchor in selected_anchors(&data, range)? {
+            push(&anchor.cell.story);
+        }
+        let across = (rect.left..rect.right)
+            .flat_map(|column| {
+                [
+                    rect.top.checked_sub(1).map(|row| (row, column)),
+                    Some((rect.bottom, column)),
+                ]
+            })
+            .chain((rect.top..rect.bottom).flat_map(|row| {
+                [
+                    rect.left.checked_sub(1).map(|column| (row, column)),
+                    Some((row, rect.right)),
+                ]
+            }));
+        for (row, column) in across.flatten() {
+            if let Some(neighbor) = covering(&all, row, column) {
+                push(&neighbor.cell.story);
+            }
+        }
+        Ok(stories)
+    }
+
+    /// One existing cell from each row a column insert at `at` writes into, so a
+    /// caller can see what the new cells join: a row held for a tracked deletion
+    /// takes one of them and loses it when the deletion is accepted.
+    pub(crate) fn table_column_insert_rows(
+        &self,
+        at: &CellLoc,
+        after: bool,
+    ) -> OpResult<Vec<String>> {
+        let locator = at.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        let target = covering(&cell_anchors, at.row as usize, at.column as usize)
+            .ok_or_else(|| invalid("insert target is outside the table"))?;
+        let boundary = if after {
+            target.column + target.colspan
+        } else {
+            target.column
+        };
+        let beside = if after {
+            boundary.saturating_sub(1)
+        } else {
+            boundary
+        };
+        let mut stories: Vec<String> = Vec::new();
+        for row in 0..data.rows.len() {
+            if let Some(anchor) = covering(&cell_anchors, row, beside)
+                && !stories.iter().any(|seen| *seen == anchor.cell.story)
+            {
+                stories.push(anchor.cell.story.clone());
+            }
+        }
+        Ok(stories)
+    }
+
+    /// How many cells an insert at `at` would create, mirroring insert_row and
+    /// insert_column: one per row or column of the grid, less those a span
+    /// straddling the new band already covers.
+    pub(crate) fn table_insert_slots(
+        &self,
+        at: &CellLoc,
+        after: bool,
+        rows: bool,
+    ) -> OpResult<usize> {
+        let locator = at.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let (cell_anchors, columns) = anchors(&data)?;
+        let target = covering(&cell_anchors, at.row as usize, at.column as usize)
+            .ok_or_else(|| invalid("insert target is outside the table"))?;
+        let (start, span) = if rows {
+            (target.row, target.rowspan)
+        } else {
+            (target.column, target.colspan)
+        };
+        let boundary = if after { start + span } else { start };
+        let across = if rows { columns } else { data.rows.len() };
+        Ok((0..across)
+            .filter(|slot| {
+                !cell_anchors.iter().any(|anchor| {
+                    let (near, reach, side, width) = if rows {
+                        (anchor.row, anchor.rowspan, anchor.column, anchor.colspan)
+                    } else {
+                        (anchor.column, anchor.colspan, anchor.row, anchor.rowspan)
+                    };
+                    near < boundary
+                        && boundary < near + reach
+                        && side <= *slot
+                        && *slot < side + width
+                })
+            })
+            .count())
+    }
+
+    pub(crate) fn table_cells_deleted_by(
+        &self,
+        range: &TableRange,
+        rows: bool,
+    ) -> OpResult<Vec<String>> {
+        let locator = range.anchor.table();
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, &locator)?;
+        let data = read_table(&table, &txn)?;
+        let rect = checked_rect(&data, range)?;
+        let (cell_anchors, _) = anchors(&data)?;
+        Ok(cell_anchors
+            .into_iter()
+            .filter(|anchor| {
+                let (start, span, from, to) = if rows {
+                    (anchor.row, anchor.rowspan, rect.top, rect.bottom)
+                } else {
+                    (anchor.column, anchor.colspan, rect.left, rect.right)
+                };
+                (start + span).min(to).saturating_sub(start.max(from)) == span
+            })
+            .map(|anchor| anchor.cell.story)
+            .collect())
+    }
+
+    /// The table's logical grid size, rows by columns, counting a merged
+    /// cell's full span rather than its stored cells.
+    pub(crate) fn table_grid_size(&self, locator: &TableLocator) -> OpResult<(usize, usize)> {
+        let txn = self.yrs_doc().transact();
+        let (_, table, _) = table_at(&txn, locator)?;
+        let data = read_table(&table, &txn)?;
+        let (_, columns) = anchors(&data)?;
+        Ok((data.rows.len(), columns))
+    }
+
     pub(crate) fn cell_loc_for_story(
         &self,
         locator: &TableLocator,

@@ -356,6 +356,7 @@ export const PeerlessDocxEditor = forwardRef<DocxEditorRef, DocxEditorProps>(fun
       readParagraphs: controller.ref.readParagraphs, findText: controller.ref.findText, validateEdits: controller.ref.validateEdits,
       listStories: () => controller.read({ kind: 'listStories' }),
       readStories: (request) => controller.read({ kind: 'readStories', request }),
+      readTextMarks: (target) => controller.read({ kind: 'readTextMarks', target }),
     },
     workerEdits: { applyEdits: (request, authorize, commit) => controller.applyEdits(request, authorize,
       (view) => commit(() => pluginHost.workerChanged(workerDocumentVersion(view)))) },

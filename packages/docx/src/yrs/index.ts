@@ -46,6 +46,7 @@ import type {
   DocxFindTextResult,
   DocxReadParagraphsRequest,
   DocxReadParagraphsResult,
+  DocxReadTextMarksResult,
   DocxReadStoriesRequest,
   DocxReadStoriesResult,
   DocxTextTarget,
@@ -1629,6 +1630,11 @@ export interface YrsSession extends CollaborationReplica {
    * why, and the read stops at its limits with `truncated`.
    */
   readStories(request: DocxReadStoriesRequest): DocxReadStoriesResult;
+  /**
+   * The marks a text target carries, run by run. A run's marks hold what its paragraph's style
+   * gives it as well as what was set on top, so a heading's own size is reported.
+   */
+  readTextMarks(target: DocxTextTarget): DocxReadTextMarksResult;
   /** Every story with its kind, container and, for a header or footer, its part and uses. */
   listStories(): DocxListStoriesResult;
   /** Exact, case-sensitive, paragraph-local search; overlapping matches count separately. */

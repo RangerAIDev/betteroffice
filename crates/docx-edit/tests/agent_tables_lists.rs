@@ -1,8 +1,12 @@
+#[allow(dead_code)]
+#[path = "support/page_fixture.rs"]
+mod fixture;
+
 use docx_edit::{
     CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
     EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
-    ParagraphInput, ParagraphTarget, ReadParagraphsRequest, SegmentContent, TableCellInput,
-    TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
+    ParagraphInput, ParagraphTarget, RawOp, ReadParagraphsRequest, SegmentContent, TableAction,
+    TableCellInput, TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
 
 const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
@@ -804,6 +808,487 @@ fn delete_table_refuses_a_table_with_one_pending_row() {
 }
 
 #[test]
+fn a_row_delete_refuses_a_cell_the_whole_table_delete_would_refuse() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![
+                vec![cell("keep"), cell("keep")],
+                vec![cell("target"), cell("commented")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (target, commented) = (stories[2].clone(), stories[3].clone());
+    // The target cell itself stays writable; its neighbour in the row carries
+    // the comment, which only a check of every removed cell sees.
+    doc.apply_raw_ops(
+        &commented,
+        vec![RawOp::SetComment {
+            id: "1".to_owned(),
+            ranges: vec![(0, 1)],
+            author: "Ann".to_owned(),
+            date: String::new(),
+            body: yrs::Any::Null,
+        }],
+        &EditCtx::local("", ""),
+    )
+    .unwrap();
+    let para_id = read(&doc, &target)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: target,
+                para_id,
+            },
+            action: TableAction::DeleteRow,
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::Unsupported);
+}
+
+#[test]
+fn a_merge_endpoint_must_sit_in_the_same_table() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "First"),
+        p("00000002", "Second")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::Start,
+            vec![vec![cell("a"), cell("b")]],
+        )],
+    );
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("c"), cell("d")]],
+        )],
+    );
+    let first = cell_stories(&doc)[0].clone();
+    let other = table_cell_stories(&doc, 1)[0].clone();
+    let para_id = read(&doc, &first)[0].para_id.clone();
+    let through_id = read(&doc, &other)[0].para_id.clone();
+    // Both cells sit in `body`, so only the table itself tells them apart.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: other,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_split_counts_its_new_cells_against_the_paragraph_budget() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SplitCell {
+                rows: 2048,
+                columns: 1,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_merge_reports_the_cell_that_survives_it() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("left"), cell("right")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (left, right) = (stories[0].clone(), stories[1].clone());
+    let para_id = read(&doc, &left)[0].para_id.clone();
+    let through_id = read(&doc, &right)[0].para_id.clone();
+    let applied = apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: left.clone(),
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: right,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    // The survivor holds the merged content, so a consumer refreshing from
+    // changedStories has to hear about it.
+    assert!(
+        applied.changed_stories.contains(&left),
+        "{:?}",
+        applied.changed_stories
+    );
+}
+
+#[test]
+fn a_table_outline_reaches_past_a_merged_cell() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("a"), cell("b"), cell("c")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (first, second, third) = (stories[0].clone(), stories[1].clone(), stories[2].clone());
+    let first_id = read(&doc, &first)[0].para_id.clone();
+    let second_id = read(&doc, &second)[0].para_id.clone();
+    // Two stored cells over three grid columns once the first two merge.
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first.clone(),
+                para_id: first_id.clone(),
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: second,
+                    para_id: second_id,
+                },
+            },
+        }],
+    );
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id: first_id,
+            },
+            action: TableAction::SetTableBorders {
+                style: "single".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .expect("the table")
+    );
+    // Counting stored cells would stop at the merged pair and leave the last
+    // cell without the outline's right edge.
+    assert!(
+        !read(&doc, &third).is_empty(),
+        "the third cell is still there"
+    );
+    let right = cell_border_side(&doc, 0, 1, "right")
+        .unwrap_or_else(|| panic!("the last cell has no right border: {payload}"));
+    assert_eq!(
+        right.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
+    );
+    assert!(!payload.contains("insideV"), "{payload}");
+}
+
+#[test]
+fn an_empty_insert_column_still_counts_the_cells_it_fills() {
+    let rows: String = (0..1200)
+        .map(|row| format!(r#"<w:tr><w:tc><w:p><w:r><w:t>r{row}</w:t></w:r></w:p></w:tc></w:tr>"#))
+        .collect();
+    let doc = open(&format!(
+        r#"{}<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>"#,
+        p("00000001", "Heading")
+    ));
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    // The step supplies nothing and still fills one cell per row, so the
+    // paragraphs it authors have to be counted against the limit.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertColumn {
+                cells: Vec::new(),
+                after: true,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_merge_refuses_a_source_cell_in_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("keep")], vec![cell("going")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (survivor, going) = (stories[0].clone(), stories[1].clone());
+    let para_id = read(&doc, &survivor)[0].para_id.clone();
+    let through_id = read(&doc, &going)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    // Merging would move the pending row's text into the survivor, where
+    // accepting the deletion would no longer reach it.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: survivor,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: going,
+                    para_id: through_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
+fn a_merge_refuses_a_survivor_in_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("going")], vec![cell("keep")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (upper, lower) = (stories[0].clone(), stories[1].clone());
+    let upper_id = read(&doc, &upper)[0].para_id.clone();
+    let lower_id = read(&doc, &lower)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 0, 0)),
+    )
+    .unwrap();
+    // The target is the writable lower cell, but the merge always survives in
+    // the top-left one, which is the cell pending deletion.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: lower,
+                para_id: lower_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: upper,
+                    para_id: upper_id,
+                },
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
+fn a_border_refuses_a_neighbour_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("going")], vec![cell("keep")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let lower = stories[1].clone();
+    let lower_id = read(&doc, &lower)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 0, 0)),
+    )
+    .unwrap();
+    // The lower cell is writable, but its top edge is mirrored onto the
+    // bottom edge of the row pending deletion.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: lower,
+                para_id: lower_id,
+            },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: None,
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+}
+
+#[test]
+fn a_new_row_refuses_values_a_merged_cell_leaves_no_slot_for() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![
+                vec![cell("a"), cell("b"), cell("c")],
+                vec![cell("d"), cell("e"), cell("f")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    // Column 0 merged down rows 0-1, so a row inserted below row 0 runs
+    // through it and gets two cells, not three.
+    doc.merge_cells(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z"),
+        &TableRange::new(CellLoc::new("body", 0, 0, 0), CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    let story = stories[1].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("A"), cell("B"), cell("C")],
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_border_refuses_a_style_word_cannot_read() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one"), cell("two")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    // Saved as given, the file holds <w:top w:val="thick-ish"/> and Word
+    // refuses to open it.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "thick-ish".to_owned(),
+                color: None,
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
+fn a_border_refuses_a_colour_word_cannot_read() {
+    let doc = open(&p("00000001", "Heading"));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000001",
+            TargetEdge::End,
+            vec![vec![cell("one"), cell("two")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: Some("red".to_owned()),
+                size: None,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
+}
+
+#[test]
 fn insert_table_refuses_more_columns_than_a_table_reads() {
     let doc = open(&p("00000001", "Heading"));
     let refusal = refuse(
@@ -978,4 +1463,395 @@ fn the_numbering_part_comes_from_the_documents_relationships() {
         ),
         "word/numbering.xml"
     );
+}
+
+#[test]
+fn edit_table_grows_and_shrinks_the_table_a_cell_sits_in() {
+    let doc = open(&format!(
+        "{}{}{}",
+        p("00000001", "Heading"),
+        table("only"),
+        p("00000002", "Next"),
+    ));
+    let rows = |doc: &EditingDoc| match doc
+        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .unwrap()
+        .get("rows")
+    {
+        Some(yrs::Any::Array(rows)) => rows.len(),
+        other => panic!("table without rows: {other:?}"),
+    };
+    let a_cell = |doc: &EditingDoc| {
+        let story = cell_stories(doc)[0].clone();
+        let para_id = read(doc, &story)[0].para_id.clone();
+        ParagraphTarget { story, para_id }
+    };
+
+    // A body paragraph is not in a cell, so it names no table.
+    let missing = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: body("00000002"),
+            action: TableAction::InsertRow {
+                below: true,
+                cells: Vec::new(),
+            },
+        }],
+    );
+    assert_eq!(missing.failure.code, EditFailureCode::MissingTarget);
+
+    let before = rows(&doc);
+    let grown = apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: a_cell(&doc),
+            action: TableAction::InsertRow {
+                below: true,
+                cells: Vec::new(),
+            },
+        }],
+    );
+    assert_eq!(rows(&doc), before + 1);
+    // The new row's cells come back as targets to write into.
+    let new_cells = grown.receipts[0]
+        .table
+        .as_ref()
+        .expect("the new row's cells")
+        .cells
+        .concat();
+    assert_eq!(new_cells.len(), 1);
+    assert!(
+        texts(&doc, &new_cells[0].story)
+            .iter()
+            .all(String::is_empty)
+    );
+
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: new_cells[0].clone(),
+            action: TableAction::DeleteRow,
+        }],
+    );
+    assert_eq!(rows(&doc), before);
+    assert_eq!(texts(&doc, "body"), ["Heading", "Next"]);
+    assert_eq!(tables(&doc), 1);
+}
+
+/// Every cell story of the body's first table, row by row.
+/// The border the save path reads off `side` of the table's first cell.
+fn border_side(doc: &EditingDoc, side: &str) -> docx_parse::borders::BorderSpec {
+    cell_border_side(doc, 0, 0, side).expect("a border the save path accepts")
+}
+
+/// The border the save path reads off `side` of the cell at `row`, `cell`,
+/// or None where that cell has none.
+fn cell_border_side(
+    doc: &EditingDoc,
+    row: usize,
+    cell: usize,
+    side: &str,
+) -> Option<docx_parse::borders::BorderSpec> {
+    let payload = doc
+        .table_payload(&docx_edit::TableLocator::new("body", 0))
+        .expect("the table");
+    let mut json = String::new();
+    yrs::Any::from(std::collections::HashMap::from_iter(payload)).to_json(&mut json);
+    let value: serde_json::Value = serde_json::from_str(&json).expect("the payload");
+    serde_json::from_value(value["rows"][row]["cells"][cell]["tcPr"]["borders"][side].clone()).ok()
+}
+
+fn cell_stories(doc: &EditingDoc) -> Vec<String> {
+    table_cell_stories(doc, 0)
+}
+
+/// The cell stories of the body's table at `index`, row by row.
+fn table_cell_stories(doc: &EditingDoc, index: u32) -> Vec<String> {
+    let payload = doc
+        .table_payload(&docx_edit::TableLocator::new("body", index))
+        .unwrap();
+    let Some(yrs::Any::Array(rows)) = payload.get("rows") else {
+        panic!("table without rows: {payload:?}");
+    };
+    rows.iter()
+        .flat_map(|row| {
+            let yrs::Any::Map(row) = row else {
+                panic!("row is not a map: {row:?}");
+            };
+            let Some(yrs::Any::Array(cells)) = row.get("cells") else {
+                panic!("row without cells: {row:?}");
+            };
+            cells
+                .iter()
+                .map(|cell| match cell {
+                    yrs::Any::Map(cell) => match cell.get("story") {
+                        Some(yrs::Any::String(story)) => story.to_string(),
+                        other => panic!("cell without story: {other:?}"),
+                    },
+                    other => panic!("cell is not a map: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn edit_table_leaves_the_document_laid_out() {
+    let bytes = package(
+        &format!(
+            "{}{}{}",
+            p("00000001", "Heading"),
+            table("only"),
+            p("00000002", "Next"),
+        ),
+        None,
+    );
+    let (engine, request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    // The row's values travel with the action, so one batch both makes and fills it.
+    let grown = apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("Sprocket")],
+            },
+        }],
+    );
+    let made = grown.receipts[0]
+        .table
+        .as_ref()
+        .expect("the new row's cells")
+        .cells
+        .concat();
+    assert_eq!(texts(doc, &made[0].story), ["Sprocket"]);
+    engine
+        .layout_document_with_regions_retained_json(&request)
+        .expect("the table's new row lays out");
+    engine
+        .export_structured_with_pages(&docx_edit::structured::PageExportOptions::new(
+            docx_edit::structured::RevisionView::Markup,
+        ))
+        .expect("the editor can read the body back");
+}
+
+#[test]
+fn borders_reach_every_edge_of_the_cell() {
+    let doc = open(&format!("{}{}", p("00000001", "Heading"), table("only")));
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    apply(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetCellBorders {
+                through: None,
+                style: "single".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .unwrap()
+    );
+    for side in ["top", "bottom", "left", "right"] {
+        assert!(
+            payload.contains(&format!("\"{side}\": Map(")),
+            "{side} border: {payload}"
+        );
+    }
+    let border = border_side(&doc, "top");
+    assert_eq!(border.style, "single");
+    assert_eq!(
+        border.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
+    );
+    assert_eq!(border.size, Some(8.0));
+}
+
+#[test]
+fn a_new_row_is_listed_among_the_table_cells() {
+    let bytes = package(
+        &format!("{}{}", p("00000001", "Heading"), table("only")),
+        None,
+    );
+    let (engine, _request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::InsertRow {
+                below: true,
+                cells: vec![cell("Sprocket")],
+            },
+        }],
+    );
+    let listed = cell_stories(doc);
+    let found: Vec<String> = listed
+        .iter()
+        .flat_map(|story| texts(doc, story))
+        .filter(|text| text == "Sprocket")
+        .collect();
+    assert_eq!(found, ["Sprocket"], "listed cells: {listed:?}");
+}
+
+#[test]
+fn a_table_outline_leaves_the_lines_between_its_cells() {
+    let bytes = package(
+        &format!("{}{}", p("00000001", "Heading"), table("only")),
+        None,
+    );
+    let (engine, _request) = fixture::laid_out(&bytes, 9001);
+    let doc = engine.doc();
+    let story = cell_stories(doc)[0].clone();
+    let para_id = read(doc, &story)[0].para_id.clone();
+    apply(
+        doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SetTableBorders {
+                style: "double".to_owned(),
+                color: Some("FF0000".to_owned()),
+                size: Some(8),
+            },
+        }],
+    );
+    let payload = format!(
+        "{:?}",
+        doc.table_payload(&docx_edit::TableLocator::new("body", 0))
+            .expect("the table")
+    );
+    let border = border_side(doc, "top");
+    assert_eq!(border.style, "double");
+    assert_eq!(
+        border.color.and_then(|color| color.rgb),
+        Some("FF0000".to_owned())
+    );
+    // The inside keys are left out, so a cell's inner edges keep what they had.
+    assert!(!payload.contains("insideH"), "{payload}");
+}
+
+#[test]
+fn a_column_insert_refuses_a_row_pending_deletion() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("first")], vec![cell("going")], vec![cell("last")]],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let first = stories[0].clone();
+    let para_id = read(&doc, &first)[0].para_id.clone();
+    doc.delete_row(
+        &EditCtx::local("A", "2026-01-01T00:00:00Z").suggesting(),
+        &TableRange::cell(CellLoc::new("body", 0, 1, 0)),
+    )
+    .unwrap();
+    // The new column authors a cell in every row, the pending one included;
+    // accepting its deletion would take that value and shift the rest.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: first,
+                para_id,
+            },
+            action: TableAction::InsertColumn {
+                cells: vec![cell("a"), cell("b"), cell("c")],
+                after: true,
+            },
+        }],
+    );
+    assert_eq!(
+        refused.failure.code,
+        EditFailureCode::TrackedRevisionConflict
+    );
+    assert_eq!(cell_stories(&doc).len(), 3, "the table is unchanged");
+}
+
+#[test]
+fn a_merge_refuses_a_through_paragraph_the_cell_does_not_hold() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![
+                vec![cell("one"), cell("two")],
+                vec![cell("three"), cell("four")],
+            ],
+        )],
+    );
+    let stories = cell_stories(&doc);
+    let (survivor, far) = (stories[0].clone(), stories[3].clone());
+    let para_id = read(&doc, &survivor)[0].para_id.clone();
+    // The story is real and in the same table, but holds no such paragraph.
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget {
+                story: survivor,
+                para_id,
+            },
+            action: TableAction::MergeCells {
+                through: ParagraphTarget {
+                    story: far,
+                    para_id: "FFFFFFFF".to_owned(),
+                },
+            },
+        }],
+    );
+    assert_eq!(cell_stories(&doc).len(), 4, "the table is unchanged");
+    assert_ne!(refused.failure.code, EditFailureCode::LimitExceeded);
+}
+
+#[test]
+fn a_split_with_no_rows_is_refused_rather_than_failing() {
+    let doc = open(&format!(
+        "{}{}",
+        p("00000001", "Heading"),
+        p("00000002", "Next")
+    ));
+    apply(
+        &doc,
+        vec![insert_table(
+            "00000002",
+            TargetEdge::Start,
+            vec![vec![cell("only")]],
+        )],
+    );
+    let story = cell_stories(&doc)[0].clone();
+    let para_id = read(&doc, &story)[0].para_id.clone();
+    let refused = refuse(
+        &doc,
+        vec![EditOperation::EditTable {
+            target: ParagraphTarget { story, para_id },
+            action: TableAction::SplitCell {
+                rows: 0,
+                columns: 1,
+            },
+        }],
+    );
+    assert_eq!(refused.failure.code, EditFailureCode::InvalidStep);
 }
