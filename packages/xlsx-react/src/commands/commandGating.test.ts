@@ -264,10 +264,13 @@ describe('xlsx menu command gating', () => {
       'renameSheet', 'moveSheet'] as const) {
       expect([id, code(evaluate(id, undefined, { collaborative: true }))]).toEqual([id, 'collaboration-unsupported']);
     }
+    expect(code(evaluate('insertSheet', { position: 'end' }, { collaborative: true }))).toBeNull();
     expect(code(evaluate('insertRows', { position: 'sideways' } as never))).toBe('invalid-arguments');
   });
 
   test('sheet commands follow Excel rules', () => {
+    expect(code(evaluate('insertSheet', { position: 'end' }, sheets(['A', 'B'], 0)))).toBeNull();
+    expect(code(evaluate('insertSheet', { position: 'start' } as never, sheets(['A'])))).toBe('invalid-arguments');
     expect(code(evaluate('deleteSheet', null, sheets(['Only'])))).toBe('last-sheet');
     expect(code(evaluate('moveSheet', { direction: 'left' }, sheets(['A', 'B'], 0)))).toBe('sheet-at-edge');
     expect(code(evaluate('moveSheet', { direction: 'right' }, sheets(['A', 'B'], 0)))).toBeNull();

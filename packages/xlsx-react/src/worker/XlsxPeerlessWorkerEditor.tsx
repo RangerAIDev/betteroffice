@@ -26,6 +26,7 @@ import { REFUSAL_CAUSE_KEYS, type XlsxRefusalCause } from '../commands/refusalCa
 import type { XlsxCommandFailureCode } from '../commands/types';
 import type { InputDraft, InputSeal } from '../commands/inputCoordinator';
 import { inPluginChrome, pluginEventStore } from '../commands/pluginEvents';
+import { useXlsxCommand } from '../commands/hooks';
 import { useCommandShortcuts } from '../commands/useCommandShortcuts';
 import { useSaveRequest } from '../commands/useSaveRequest';
 import { usePeerlessWorkerXlsxCommands } from '../commands/usePeerlessWorkerXlsxCommands';
@@ -2040,8 +2041,10 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
         </div>}
         {error && sheets.length > 0 && <WorkbookFailure kind="stopped" details={error.message} />}
         {gridMenu.element}{tabMenu.element}
-        {sheets.length > 0 && <div ref={tabsRef} data-testid="xlsx-sheet-tabs" role="tablist" aria-label={t('editor.sheetTabsLabel')}
-          style={{ display: 'flex', gap: 2, padding: '4px 6px', borderTop: '1px solid #e0e0e0', background: '#fafafa', overflowX: 'auto' }}>
+        {sheets.length > 0 && <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '4px 6px',
+          borderTop: '1px solid #e0e0e0', background: '#fafafa' }}>
+        <div ref={tabsRef} data-testid="xlsx-sheet-tabs" role="tablist" aria-label={t('editor.sheetTabsLabel')}
+          style={{ display: 'flex', gap: 2, minWidth: 0, overflowX: 'auto' }}>
           {sheets.map((sheet, position) => renaming === sheet.index ? <input key={sheet.id} data-testid="xlsx-sheet-rename"
             aria-label={t('editor.renameSheetLabel')} defaultValue={sheet.name} maxLength={31} autoFocus
             onFocus={(event) => event.currentTarget.select()}
@@ -2068,11 +2071,21 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
               borderBottom: sheet.index === active ? `2px solid ${BRAND}` : '2px solid transparent', fontWeight: sheet.index === active ? 600 : 400 }}>
             {sheet.name}
           </button>)}
+        </div>
+        <AddSheetButton />
         </div>}
       </div>
     </PeerlessWorkerInputs>
     </PeerlessChromeContext.Provider>
   </EditorChromeContext.Provider></XlsxCommandContext.Provider>;
+}
+
+function AddSheetButton() {
+  const command = useXlsxCommand('insertSheet', { position: 'end' });
+  return <button type="button" data-testid="xlsx-sheet-add" aria-label={command.label} title={command.label}
+    disabled={!command.state.enabled} onClick={() => { void command.execute(); }}
+    style={{ flex: 'none', border: 'none', background: 'transparent', padding: '4px 10px', font: 'inherit', lineHeight: 1,
+      cursor: command.state.enabled ? 'pointer' : 'default', color: command.state.enabled ? '#3c4043' : '#b0b3b8' }}>+</button>;
 }
 
 function sheetTabTarget(key: string, position: number, count: number): number | null {
