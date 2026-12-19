@@ -124,6 +124,7 @@ export function createPeerlessWorkerXlsxCommandBinding(
   let identity = '';
   let pushed = '';
   let formatThroughSeq = 0;
+  let appended: Promise<void> = Promise.resolve();
   let offAck = () => {};
   let offInput = () => {};
   let admission: { env: XlsxCommandEnvironment; selection?: WorkbookCommandSelection;
@@ -266,6 +267,7 @@ export function createPeerlessWorkerXlsxCommandBinding(
         end: { row: cells.bottom, col: cells.right } },
     } : undefined;
     const argsRecord = args as unknown as Record<string, never>;
+    let release = () => {};
     const style = (patch: Parameters<WorkbookHandle['patchRangeStyle']>[2]): PeerlessWorkerCommandInput => {
       if (!cells || !target) throw new XlsxCommandAdmissionError('editor-unavailable');
       return { kind: 'patchRangeStyle', payload: {
@@ -339,8 +341,19 @@ export function createPeerlessWorkerXlsxCommandBinding(
         }
         case 'insertSheet': {
           if (!workbook || !menu) return fail('unsupported-command');
-          const name = nextSheetName(env.translate('editor.sheetNamePrefix'), workbook.sheets);
-          const index = argsRecord?.position === 'end' ? workbook.sheets.length : workbook.active;
+          const append = argsRecord?.position === 'end';
+          if (append) {
+            const turn = appended;
+            appended = new Promise((resolve) => { release = resolve; });
+            await turn;
+            if (bridge().generation() !== generation || bridge().session() !== session) {
+              release();
+              return fail('document-replaced');
+            }
+          }
+          const live = append ? session.editState.sheets?.map((sheet) => sheet.name) : undefined;
+          const name = nextSheetName(env.translate('editor.sheetNamePrefix'), live ?? workbook.sheets);
+          const index = live ? live.length : workbook.active;
           input = { kind: 'applyOps', payload: { args: [[{ type: 'addSheet', index, name }]] } };
           settle = () => menu.activate(name);
           break;
@@ -408,6 +421,7 @@ export function createPeerlessWorkerXlsxCommandBinding(
       }
       const ticket = current.coordinator.command(input, { frame: admitted?.frame,
         selectionRevision: admitted?.selectionRevision });
+      void ticket.result.then(release, release);
       const status = await worker(() => ticket.result);
       if (bridge().generation() !== generation || bridge().session() !== session) return fail('document-replaced');
       if (id === 'paintFormat' && ticket.seq !== null && ticket.seq >= formatThroughSeq &&
@@ -429,6 +443,7 @@ export function createPeerlessWorkerXlsxCommandBinding(
       if (status.status !== 'noop') settle?.();
       return done(status.status !== 'noop');
     } catch (error) {
+      release();
       if (bridge().generation() !== generation || bridge().session() !== session) return fail('document-replaced');
       if (error instanceof PeerlessWorkerCommandRefusal) {
         if (id === 'proposalAccept' && error.status.reason === 'stale-proposal') {
