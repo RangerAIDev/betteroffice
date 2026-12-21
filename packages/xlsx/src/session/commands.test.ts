@@ -2350,22 +2350,6 @@ describe('workbook commands', () => {
     });
   }
 
-  test('resolves a setColWidth pixel width to the stored width that paints it', async () => {
-    const { session, handle } = await trackedSession();
-    try {
-      for (const [seq, pixels] of [[1, 150], [2, 33]] as const) {
-        expect(await session.submit(command(session, seq, 'applyOps', { args: [[
-          { type: 'setColWidth', sheet: 0, col: 1, pixels },
-        ]] }))).toMatchObject({ status: 'applied' });
-        expect(handle.cellRect(0, 0, 1).w).toBe(pixels);
-      }
-      expect(await session.submit(command(session, 3, 'applyOps', { args: [[
-        { type: 'setColWidth', sheet: 0, col: 1, pixels: -1 },
-      ]] }))).toMatchObject({ status: 'refused', reason: 'invalid-step', committed: false });
-      expect(handle.cellRect(0, 0, 1).w).toBe(33);
-    } finally { await session.dispose(); }
-  });
-
   for (const kind of ['chartsheet', 'dialogsheet']) {
     test(`navigates to a non-editable ${kind} without worksheet formatting`, async () => {
       const zip = await JSZip.loadAsync(bytes);

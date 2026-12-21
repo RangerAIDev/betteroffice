@@ -533,12 +533,6 @@ impl Document {
         self.session.cell_position_json(args).map_err(message)
     }
 
-    pub fn col_width_for_pixels_json(&self, args: &str) -> Result<String, EngineError> {
-        self.session
-            .col_width_for_pixels_json(args)
-            .map_err(message)
-    }
-
     pub fn range_cells_json(&self, args: &str) -> Result<String, EngineError> {
         self.session.range_cells_json(args).map_err(message)
     }

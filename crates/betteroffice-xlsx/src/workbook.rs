@@ -2145,16 +2145,6 @@ impl Workbook {
         ))
     }
 
-    /// The stored column width that paints `pixels` wide on `sheet`'s screen grid.
-    pub fn col_width_for_pixels(&self, sheet: SheetId, pixels: f32) -> Result<f64> {
-        if !pixels.is_finite() || pixels < 0.0 {
-            return Err(Error::InvalidOperation(
-                "column pixel width must be a non-negative number".into(),
-            ));
-        }
-        Ok(self.sheet_geometry(sheet)?.col_width_for_pixels(pixels))
-    }
-
     pub fn sheet_info_for(&self, sheet: SheetId) -> Result<SheetInfo> {
         if sheet == self.active_sheet {
             return self.sheet_info();

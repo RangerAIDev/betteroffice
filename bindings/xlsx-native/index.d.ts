@@ -64,7 +64,6 @@ export declare class XlsxDocument {
   cellJson(args: string): string
   searchTextJson(args: string): string
   cellPositionJson(args: string): string
-  colWidthForPixelsJson(args: string): string
   rangeCellsJson(args: string): string
   patchRangeStyleJson(args: string): string
   setRangeNumberFormatJson(args: string): string

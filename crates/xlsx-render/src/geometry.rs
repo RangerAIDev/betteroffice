@@ -61,8 +61,6 @@ const MAX_ROW_HEIGHT_PT: f64 = 409.5;
 const DEFAULT_BASE_COL_WIDTH: f64 = 8.0;
 /// point size assumed for a cell whose style names none.
 const DEFAULT_FONT_SIZE_PT: f64 = 11.0;
-/// excel's widest column, in digits.
-const MAX_COL_WIDTH_CHARS: f64 = 255.0;
 /// max-digit-width of the default font (calibri 11) in pixels at 96dpi.
 pub const MAX_DIGIT_WIDTH_PX: f64 = 7.0;
 /// css/screen pixels per point at 96dpi (96/72).
@@ -101,21 +99,8 @@ impl ColumnScale {
     /// ecma-376 §18.3.1.13: a stored width already folds in the padding, so
     /// excel truncates it to whole device pixels; returned in 96dpi pixels.
     fn pixels(self, width: f64) -> f32 {
-        (self.device_pixels(width) * 96.0 / self.dpi) as f32
-    }
-
-    fn device_pixels(self, width: f64) -> f64 {
-        ((256.0 * width + (128.0 / self.digit).floor()) / 256.0 * self.digit).floor()
-    }
-
-    /// the stored width that [`Self::pixels`] maps back to `pixels`, in 1/256ths of a digit.
-    fn width_for_pixels(self, pixels: f64) -> f64 {
-        let device = (pixels * self.dpi / 96.0).round().max(0.0);
-        let mut width = (device * 256.0 / self.digit).floor() / 256.0;
-        if self.device_pixels(width) < device {
-            width += 1.0 / 256.0;
-        }
-        width.min(MAX_COL_WIDTH_CHARS)
+        (((256.0 * width + (128.0 / self.digit).floor()) / 256.0 * self.digit).floor() * 96.0
+            / self.dpi) as f32
     }
 
     /// a screen column no `<col>` sizes: `defaultColWidth`, else `baseColWidth`
@@ -1324,11 +1309,6 @@ impl GridGeometry {
         self.columns.offset(col)
     }
 
-    /// the stored column width that paints `pixels` wide on this grid.
-    pub fn col_width_for_pixels(&self, pixels: f32) -> f64 {
-        self.column_scale.width_for_pixels(pixels as f64)
-    }
-
     pub fn row_y(&self, row: RowId) -> f32 {
         self.rows.offset(row)
     }
@@ -2194,21 +2174,6 @@ mod tests {
         let arial = GridGeometry::new(&sheet, &normal_styles("Arial", 10.0));
         assert_eq!(arial.col_x(1), 119.0);
         assert_eq!(arial.col_x(2) - arial.col_x(1), 64.0);
-    }
-
-    #[test]
-    fn pixel_widths_round_trip_through_the_stored_width() {
-        for (family, size) in [("Calibri", 11.0), ("Verdana", 10.0), ("Arial", 28.0)] {
-            let styles = normal_styles(family, size);
-            let scale = GridGeometry::new(&sheet_with(&[], &[]), &styles).column_scale;
-            for pixels in 0..=600 {
-                let width = scale.width_for_pixels(pixels as f64);
-                assert_eq!(scale.pixels(width), pixels as f32, "{family} {pixels}");
-            }
-        }
-        let calibri = GridGeometry::new(&sheet_with(&[], &[]), &normal_styles("Calibri", 11.0));
-        assert_eq!(calibri.col_width_for_pixels(100_000.0), 255.0);
-        assert_eq!(calibri.col_width_for_pixels(-4.0), 0.0);
     }
 
     #[test]

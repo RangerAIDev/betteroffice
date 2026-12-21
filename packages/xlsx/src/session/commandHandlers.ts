@@ -389,14 +389,6 @@ function resolveReplayOp(handle: WorkbookHandle, state: WorkbookCommandState, co
           throw new WorkbookCommandRefusal('stale-target');
         }
       }
-      if (operation.type === 'setColWidth' && 'pixels' in operation) {
-        const { pixels, sheet } = operation;
-        delete operation.pixels;
-        if (typeof pixels !== 'number' || !Number.isFinite(pixels) || pixels < 0 || typeof sheet !== 'number') {
-          throw new WorkbookCommandRefusal('invalid-step');
-        }
-        operation.width = handle.colWidthForPixels(sheet, pixels);
-      }
       if (operation.type === 'addSheet') sheets.splice(operation.index as number, 0, `command-sheet:${nextSheetId++}`);
       else if (operation.type === 'removeSheet') sheets.splice(operation.index as number, 1);
       else if (operation.type === 'moveSheet') {
