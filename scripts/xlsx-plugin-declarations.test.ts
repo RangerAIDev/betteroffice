@@ -16,7 +16,7 @@ import { dirname, join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '..');
 const declarationMode = process.env.BETTEROFFICE_PACKAGE_DECLARATIONS;
-const PACKAGES = ['xlsx-i18n', 'xlsx', 'xlsx-react'];
+const PACKAGES = ['xlsx-i18n', 'xlsx', 'xlsx-react', 'fonts'];
 const LINKED = ['react', 'react-dom', '@types/react', '@types/react-dom', 'csstype'];
 
 const CONSUMER = `import {
@@ -33,6 +33,14 @@ const CONSUMER = `import {
   type XlsxPluginGrant,
   type XlsxPluginNavigationResult,
 } from '@betteroffice/xlsx-react';
+import { createT as createRootT } from '@betteroffice/xlsx-i18n';
+import { en } from '@betteroffice/xlsx-i18n/en';
+import { createT, deepMerge } from '@betteroffice/xlsx-i18n/runtime';
+
+const merged = deepMerge(en, { toolbar: { save: 'Save workbook' } }) as typeof en;
+const translated: string = createT(merged)('toolbar.save');
+const rootTranslated: string = createRootT(en)('toolbar.save');
+void [translated, rootTranslated];
 
 type State = { count: number };
 

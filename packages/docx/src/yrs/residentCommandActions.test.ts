@@ -535,6 +535,34 @@ test('plain forward deletes remove retained tracked text at the original caret',
   expectCaret(result, { story: 'body', paraId: id, offset: 0 });
 }, TIMEOUT);
 
+test('font commands change the selected Arabic run even when the Latin family already matches', async () => {
+  await preloadParseWasm(new Uint8Array(readFileSync(resolve(
+    process.cwd(), 'packages/docx/src/wasm/generated/parse/docx_parse_bg.wasm'
+  ))));
+  const arm = await openCommandEngine([], {
+    bodyXml: '<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Arial"/><w:rtl/></w:rPr><w:t>سلام</w:t></w:r></w:p>',
+  });
+  const range = selection(arm.engine.paragraphs('body')[0]!.paraId, 0, 4);
+  const family = 'Noto Naskh Arabic';
+  const fonts = () => arm.engine.storySegments('body').find(segment => segment.kind === 'text')!.attributes.fontFamily;
+  expect(fonts()).toMatchObject({ cs: 'Arial' });
+  expect(execute(arm, command(arm, 'formatRange', {
+    selection: range, delta: { fontFamily: { ascii: 'Calibri', hAnsi: 'Calibri' } },
+  })).status).toBe('applied');
+  expect(fonts()).toMatchObject({ ascii: 'Calibri', hAnsi: 'Calibri', cs: 'Calibri' });
+  expect(execute(arm, command(arm, 'toggleMark', {
+    selection: range, mark: { type: 'fontFamily', value: family },
+  })).status).toBe('applied');
+  expect(arm.engine.selectionContext(storyRange(range)).fontFamily).toBe(family);
+  expect(fonts()).toMatchObject({ ascii: family, hAnsi: family, cs: family });
+
+  const saved = await repackDocx(yrsToDocument(wrapSession(arm.native, 8101), arm.engine.propertyDocument()));
+  const reopened = await openCommandEngine([], { bytes: new Uint8Array(saved), clientId: 8102 });
+  expect(reopened.engine.storySegments('body').find(segment => segment.kind === 'text')).toMatchObject({
+    text: 'سلام', attributes: { fontFamily: { cs: family } },
+  });
+}, TIMEOUT);
+
 test('d1a_formatting_and_stored_marks_apply_in_worker', async () => {
   const arm = await openCommandEngine(['abc']);
   const id = arm.engine.paragraphs('body')[0]!.paraId;
@@ -1380,6 +1408,47 @@ test('suggested hyperlinks refuse existing revisions before changing links or di
       expect(snapshot(arm)).toEqual(before);
       expect(arm.engine.storySegments('body')).toEqual(segments);
     }
+  }
+}, TIMEOUT);
+
+test('suggested hyperlinks refuse field results in ranges and beside display text carets', async () => {
+  const arm = await openCommandEngine([], { bodyXml:
+    '<w:p w14:paraId="00000001"><w:r><w:t>left</w:t></w:r>' +
+    '<w:r><w:fldChar w:fldCharType="begin"/></w:r>' +
+    '<w:r><w:instrText xml:space="preserve"> REF entry \\h </w:instrText></w:r>' +
+    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+    '<w:hyperlink w:anchor="entry"><w:r><w:t>Entry</w:t></w:r></w:hyperlink>' +
+    '<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>right</w:t></w:r></w:p>',
+  });
+  const id = arm.engine.paragraphs('body')[0]!.paraId;
+  const before = snapshot(arm);
+  const segments = arm.engine.storySegments('body');
+  for (const [start, end] of [[4, 9], [4, 4], [6, 6], [9, 9]] as const) {
+    for (const displayText of start === end ? ['label'] : [undefined, 'label']) {
+      const intent = command(arm, 'setHyperlink', {
+        selection: selection(id, start, end), hyperlink: { href: '#target' }, displayText,
+        expectVersion: arm.engine.proposalEngine.version(), suggesting: { name: 'Ada', date: '2026-10-01T12:00:00Z' },
+      });
+      expect(propertyCommandTarget(arm.engine, intent as DocxCommandIntent)).toBe('unsupported-suggesting');
+      expect(execute(arm, intent)).toMatchObject({ status: 'refused', reason: 'unsupported-suggesting' });
+      expect(snapshot(arm)).toEqual(before);
+      expect(arm.engine.storySegments('body')).toEqual(segments);
+    }
+  }
+  const paragraphs = arm.engine.paragraphSegments('body', [0]);
+  const read = spyOn(arm.engine, 'paragraphSegments').mockReturnValue(paragraphs.map(segments =>
+    segments.map(segment => ({ ...segment, attributes: { ...segment.attributes, fieldResult: null } }))
+  ));
+  try {
+    for (const [start, end] of [[4, 9], [4, 4], [6, 6], [9, 9]] as const) {
+      const intent = command(arm, 'setHyperlink', {
+        selection: selection(id, start, end), hyperlink: { href: '#target' }, displayText: 'label',
+        expectVersion: arm.engine.proposalEngine.version(), suggesting: { name: 'Ada', date: '2026-10-01T12:00:00Z' },
+      });
+      expect(propertyCommandTarget(arm.engine, intent as DocxCommandIntent)).toBeNull();
+    }
+  } finally {
+    read.mockRestore();
   }
 }, TIMEOUT);
 

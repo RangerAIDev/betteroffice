@@ -7,10 +7,11 @@ import { closeCommandBitmap, echoBackgroundPage, stageCommandPresentation } from
 import type { DocxCommandEchoContext, DocxCommandFrame, DocxEchoGlyphSet } from './residentCommandProtocol';
 import type { DisplayPrimitive, GlyphRunPrimitive } from '../layout/render/displayList';
 import { drawGlyphRunPrimitive } from '../layout/render/canvasBackend';
-import { GlyphCache } from '../layout/render/glyphCache';
+import { GlyphCache } from '../../../../shared/glyphCache';
 import { indexEchoGlyphSet, leadingWordWidth, placeEchoGlyphs, placeEchoLine } from './residentEchoGlyphs';
 import { readCellSelection } from './residentCommandTableSelection';
 import { readResidentCellSelectionRects } from './residentObjectGeometry';
+import { StagedEchoPages } from './residentStagedEcho';
 
 const echoAlphabet = 'abxy';
 const echoGlyphSet: DocxEchoGlyphSet = { key: 'set', fontId: 1, alphabet: echoAlphabet, horizontal: 0.01,
@@ -95,7 +96,7 @@ async function stageRequestedPages(requested: number[], damaged: number[] = [], 
     glyphCache: {}, offscreenDpr: 1, offscreenZoom: 1,
     retainedPageByKey: (frame: RetainedFrame, pageId: string) => retainedFramePageById(frame, BigInt(pageId)),
     readCellSelection, readResidentCellSelectionRects,
-    stageCommandPresentation, echoBackgroundPage, buildCommandFrame, pendingUpdates: [],
+    stageCommandPresentation, echoBackgroundPage, buildCommandFrame, pendingUpdates: [], stagedEcho: new StagedEchoPages(),
     OffscreenCanvas: class {
       constructor(public width: number, public height: number) {}
       getContext() { return { drawImage() {} }; }
@@ -171,6 +172,7 @@ test('remount_request_with_pending_echo_restages_context_and_background', async 
   const createCanvas = () => ({ width: 600, height: 800, getContext: () => ({
     save() {}, restore() {}, setTransform() {}, transform() {}, beginPath() {}, rect() {}, clip() {},
     clearRect() {}, fillRect() {}, translate() {}, scale() {},
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
     drawImage() { texts.push(''); },
     fill(path: { glyph: number }) { texts.push(texts.pop()! + String.fromCharCode(path.glyph)); },
   }) }) as unknown as HTMLCanvasElement;

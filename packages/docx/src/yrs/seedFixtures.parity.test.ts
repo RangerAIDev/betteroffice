@@ -1,19 +1,16 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import JSZip from 'jszip';
 
 import { parseDocx } from '../docx';
+import { readModelSaveDirectory } from '../docx/modelSave';
 import { repackDocx } from '../docx/rezip';
+import { rezipPartsToArrayBuffer, toBytes } from '../docx/rezip/parts';
 import { readDocxContainer } from '../docx/zipContainer';
-import { rezipPartsToArrayBuffer, toBytes, type PartsMap } from '../docx/rezip/parts';
 import type { Document } from '../types/document';
-import { preloadEditWasm } from '../wasm/edit';
 import { createYrsSession, saveYrsDocx, type YrsSession } from './index';
 import { documentToYrs } from './documentToYrs';
+import { buildFixtureDocx, expectCellSpacing, preloadSeedParityWasm, seedParityFixtures } from './projectionParity.support';
 import { yrsToDocument } from './yrsToDocument';
-
-const WASM = resolve(import.meta.dir, '../wasm/generated/edit/docx_edit_bg.wasm');
-const FIXTURE_ROOT = resolve(import.meta.dir, '__fixtures__/seed-parity');
 
 /** Required parsed node kinds by fixture. */
 const REQUIRED_NODES: Record<string, string[]> = {
@@ -27,6 +24,7 @@ const REQUIRED_NODES: Record<string, string[]> = {
   math: ['mathEquation'],
   notes: ['footnoteRef', 'endnoteRef'],
   'opaque-drawings': ['opaqueDrawing', 'image'],
+  'page-break-beside-field': ['complexField', 'break'],
   'rtl-cjk': ['tab', 'break', 'symbol', 'softHyphen', 'noBreakHyphen'],
   'sections-headers': ['paragraph'],
   shapes: ['shape', 'table'],
@@ -51,116 +49,6 @@ const REQUIRED_PARTS: Record<string, Array<(document: Document) => boolean>> = {
   ],
 };
 
-const PACKAGE_RELS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rIdPkg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>`;
-
-const DEFAULT_STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:docDefaults>
-    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>
-    <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>
-  </w:docDefaults>
-  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
-  <w:style w:type="paragraph" w:styleId="Heading1">
-    <w:name w:val="heading 1"/>
-    <w:basedOn w:val="Normal"/>
-    <w:pPr><w:outlineLvl w:val="0"/><w:spacing w:before="240" w:after="0"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="32"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/></w:style>
-  <w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="20"/></w:rPr></w:style>
-  <w:style w:type="paragraph" w:styleId="EndnoteText"><w:name w:val="endnote text"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="20"/></w:rPr></w:style>
-  <w:style w:type="paragraph" w:styleId="CommentText"><w:name w:val="annotation text"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="20"/></w:rPr></w:style>
-  <w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>
-  <w:style w:type="character" w:styleId="EndnoteReference"><w:name w:val="endnote reference"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>
-  <w:style w:type="character" w:styleId="CommentReference"><w:name w:val="annotation reference"/><w:rPr><w:sz w:val="16"/></w:rPr></w:style>
-  <w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>
-  <w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style>
-</w:styles>`;
-
-const OFFICE_DOC = 'application/vnd.openxmlformats-officedocument';
-const CONTENT_TYPES: Record<string, string> = {
-  'word/document.xml': `${OFFICE_DOC}.wordprocessingml.document.main+xml`,
-  'word/styles.xml': `${OFFICE_DOC}.wordprocessingml.styles+xml`,
-  'word/numbering.xml': `${OFFICE_DOC}.wordprocessingml.numbering+xml`,
-  'word/settings.xml': `${OFFICE_DOC}.wordprocessingml.settings+xml`,
-  'word/footnotes.xml': `${OFFICE_DOC}.wordprocessingml.footnotes+xml`,
-  'word/endnotes.xml': `${OFFICE_DOC}.wordprocessingml.endnotes+xml`,
-  'word/comments.xml': `${OFFICE_DOC}.wordprocessingml.comments+xml`,
-  'word/commentsExtended.xml': `${OFFICE_DOC}.wordprocessingml.commentsExtended+xml`,
-  'word/commentsIds.xml': `${OFFICE_DOC}.wordprocessingml.commentsIds+xml`,
-  'word/fontTable.xml': `${OFFICE_DOC}.wordprocessingml.fontTable+xml`,
-  'word/theme/theme1.xml': `${OFFICE_DOC}.theme+xml`,
-};
-
-function partContentType(path: string): string | undefined {
-  if (CONTENT_TYPES[path]) return CONTENT_TYPES[path];
-  if (/^word\/header\d+\.xml$/.test(path)) return `${OFFICE_DOC}.wordprocessingml.header+xml`;
-  if (/^word\/footer\d+\.xml$/.test(path)) return `${OFFICE_DOC}.wordprocessingml.footer+xml`;
-  return undefined;
-}
-
-function contentTypesXml(paths: string[]): string {
-  const overrides = paths
-    .map((path) => {
-      const type = partContentType(path);
-      return type ? `  <Override PartName="/${path}" ContentType="${type}"/>` : '';
-    })
-    .filter(Boolean)
-    .join('\n');
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Default Extension="png" ContentType="image/png"/>
-${overrides}
-</Types>`;
-}
-
-function walk(dir: string, prefix = ''): string[] {
-  return readdirSync(dir, { withFileTypes: true })
-    .flatMap((entry) =>
-      entry.isDirectory()
-        ? walk(join(dir, entry.name), `${prefix}${entry.name}/`)
-        : [`${prefix}${entry.name}`]
-    )
-    .sort();
-}
-
-/**
- * Assemble a fixture directory into DOCX bytes. Every file is a package part and a
- * `<path>.base64` file decodes to the binary part at `<path>`; the content types, package
- * rels and styles are supplied when the fixture does not author its own.
- */
-function buildFixtureDocx(name: string): Uint8Array {
-  const dir = join(FIXTURE_ROOT, name);
-  const authored = new Map<string, Uint8Array>();
-  for (const part of walk(dir)) {
-    const bytes = readFileSync(join(dir, part));
-    if (part.endsWith('.base64')) {
-      const decoded = Buffer.from(bytes.toString('utf8').replace(/\s+/g, ''), 'base64');
-      authored.set(part.slice(0, -'.base64'.length), new Uint8Array(decoded));
-    } else {
-      authored.set(part, new Uint8Array(bytes));
-    }
-  }
-  if (!authored.has('word/styles.xml')) authored.set('word/styles.xml', toBytes(DEFAULT_STYLES));
-  if (!authored.has('_rels/.rels')) authored.set('_rels/.rels', toBytes(PACKAGE_RELS));
-
-  const pkg: PartsMap = new Map();
-  pkg.set(
-    '[Content_Types].xml',
-    authored.get('[Content_Types].xml') ?? toBytes(contentTypesXml([...authored.keys()]))
-  );
-  for (const [path, bytes] of authored) {
-    if (path === '[Content_Types].xml') continue;
-    pkg.set(path, bytes);
-  }
-  return new Uint8Array(rezipPartsToArrayBuffer(pkg));
-}
-
 function nodeKinds(node: unknown, kinds = new Set<string>(), depth = 0): Set<string> {
   if (depth > 40 || node === null || typeof node !== 'object') return kinds;
   if (Array.isArray(node)) {
@@ -179,19 +67,160 @@ function nodeKinds(node: unknown, kinds = new Set<string>(), depth = 0): Set<str
 
 function expectEquivalentStories(left: YrsSession, right: YrsSession): void {
   expect(left.storyIds()).toEqual(right.storyIds());
+  expectCellSpacing(left);
+  expectCellSpacing(right);
   for (const storyId of left.storyIds()) {
     expect(left.storySegments(storyId)).toEqual(right.storySegments(storyId));
   }
 }
 
-const fixtures = readdirSync(FIXTURE_ROOT, { withFileTypes: true })
-  .filter((entry) => entry.isDirectory())
-  .map((entry) => entry.name)
-  .sort();
+const fixtures = seedParityFixtures();
+
+function cellEdgeFixture(kind: string) {
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const rels = (entries: string) => toBytes(
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${entries}</Relationships>`
+  );
+  const main = kind === 'moved main' ? 'moved.xml' : 'document.xml';
+  const root = kind === 'normalized root' ? './_rels\\.rels' : kind === 'uppercase root' ? '_RELS/.rels' : '_rels/.rels';
+  const office = kind === 'moved main' || kind === 'Strict'
+    ? 'http://purl.oclc.org/ooxml/officeDocument/relationships' : rel;
+  const on = '<w:pPr><w:contextualSpacing/></w:pPr>';
+  const style = (id: string) =>
+    `<w:style w:type="paragraph" w:default="${kind === 'no default' ? 0 : 1}" w:styleId="${id}">
+      <w:name w:val="${kind === 'renamed' ? 'Other' : 'Normal'}"/>
+      ${kind === 'Normal' ? on : kind === 'basedOn' ? '<w:basedOn w:val="Base"/>' : ''}
+      ${kind === 'override' ? '<w:pPr><w:contextualSpacing w:val="0"/></w:pPr>' : ''}
+    </w:style>`;
+  const contentType = 'application/vnd.openxmlformats-officedocument.wordprocessingml';
+  const tables = readDocxContainer(buildFixtureDocx('tables').slice().buffer);
+  const parts = new Map([
+    ['[Content_Types].xml', toBytes(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/${main}" ContentType="${contentType}.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="${contentType}.styles+xml"/>
+      <Override PartName="/word/settings.xml" ContentType="${contentType}.settings+xml"/>
+    </Types>`)],
+    [root, rels(`<Relationship Id="main" Type="${office}/officeDocument" Target="/word/./${main}"
+      TargetMode="${kind === 'external' || kind === 'uppercase root' ? 'External' : 'Internal'}"/>`)],
+    [kind === 'mixed case without root' ? 'Word/Document.xml' : `word/${main}`, tables.file('word/document.xml')!],
+    [`word/_rels/${main}.rels`, rels(`
+      <Relationship Id="styles" Type="${rel}/styles" Target="${kind === 'orphan styles' ? 'other.xml' : '/word/styles.xml'}"/>
+      <Relationship Id="settings" Type="${rel}/settings" Target="${kind === 'orphan settings' ? 'other.xml' : './settings.xml'}"
+        TargetMode="${kind === 'external settings' ? 'External' : 'Internal'}"/>`)],
+    ['word/styles.xml', toBytes(`<w:styles xmlns:w="${word}">
+      ${kind === 'defaults' || kind === 'override' ? `<w:docDefaults><w:pPrDefault>${on}</w:pPrDefault></w:docDefaults>` : ''}
+      ${kind === 'basedOn' ? `<w:style w:type="paragraph" w:styleId="Base">${on}</w:style>` : ''}
+      ${kind === 'table' ? `<w:style w:type="table" w:styleId="Grid">${on}</w:style>` : ''}
+      ${kind === 'conditional' ? `<w:style w:type="table" w:styleId="Grid">
+        <w:tblStylePr w:type="firstRow">${on}</w:tblStylePr></w:style>` : ''}
+      ${style('N')}${kind === 'two defaults' ? style('N2') : ''}
+    </w:styles>`)],
+    ['word/settings.xml', toBytes(`<w:settings xmlns:w="${word}"><w:compat>
+      ${kind === 'allow' ? '<w:allowSpaceOfSameStyleInTable/>' : ''}
+      <w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${kind === 'mode 12' ? 12 : 15}"/>
+    </w:compat></w:settings>`)],
+  ]);
+  if (kind === 'moved main') {
+    parts.set('word/document.xml', toBytes(`<w:document xmlns:w="${word}"><w:body><w:p/></w:body></w:document>`));
+  }
+  if (kind === 'missing relationships') parts.delete(`word/_rels/${main}.rels`);
+  if (kind === 'missing root' || kind === 'mixed case without root') parts.delete('_rels/.rels');
+  if (kind === 'missing settings') parts.delete('word/settings.xml');
+  if (kind === 'no mode') parts.set('word/settings.xml', toBytes(`<w:settings xmlns:w="${word}"/>`));
+  return new Uint8Array(rezipPartsToArrayBuffer(parts));
+}
 
 // Yrs formatting marker counts make seeded state vectors nondeterministic.
 describe('DOCX seeding across document features', () => {
-  beforeAll(() => preloadEditWasm(new Uint8Array(readFileSync(WASM))), 30_000);
+  beforeAll(preloadSeedParityWasm, 30_000);
+
+  for (const [kind, inherited] of [
+    ['standard', false], ['Strict', false], ['missing root', false], ['moved main', null],
+    ['missing relationships', null], ['orphan settings', null], ['mode 12', null],
+    ['allow', null], ['two defaults', null], ['renamed', null], ['orphan styles', null],
+    ['missing settings', null], ['Normal', true], ['basedOn', true], ['defaults', true],
+    ['table', true], ['conditional', true], ['override', false], ['no default', null],
+    ['external settings', null], ['no mode', null], ['mixed case without root', false], ['normalized root', false],
+    ['uppercase root', false],
+  ] as const) {
+    it(`seeds the same cell edge style from bytes and a parsed document with ${kind}`, async () => {
+      const bytes = cellEdgeFixture(kind);
+      const parsed = await parseDocx(bytes.slice().buffer, { preloadFonts: false });
+      const engine = await createYrsSession();
+      const projected = await createYrsSession();
+      try {
+        engine.seedFromDocx(bytes);
+        documentToYrs(projected, parsed);
+        const expected = inherited === null ? undefined : { styleId: 'N', inherited };
+        expectCellSpacing(engine, expected);
+        expectCellSpacing(projected, expected);
+      } finally {
+        projected.destroy();
+        engine.destroy();
+      }
+    });
+  }
+
+  it('normalizes both member names and bounds the directory and root relationships before seeding', async () => {
+    const bytes = cellEdgeFixture('standard');
+    const parsed = await parseDocx(bytes.slice().buffer, { preloadFonts: false });
+    const check = async (originalBuffer: ArrayBuffer, eligible: boolean) => {
+      const session = await createYrsSession();
+      try {
+        documentToYrs(session, { ...parsed, originalBuffer });
+        expectCellSpacing(session, eligible ? { styleId: 'N', inherited: false } : undefined);
+      } finally {
+        session.destroy();
+      }
+    };
+    const root = '_rels/.rels';
+    const main = 'word/document.xml';
+    const parts = readDocxContainer(bytes.slice().buffer);
+    const external = readDocxContainer(cellEdgeFixture('external').slice().buffer);
+    const zip = (name: string, rels: string, xml: Uint8Array) =>
+      rezipPartsToArrayBuffer(new Map([[name, parts.file(main)!], [rels, xml]]));
+    await check(zip('./Word\\Document.xml', root, parts.file(root)!), true);
+    await check(zip(main, './_rels\\.rels', external.file(root)!), false);
+    await check(zip(main, './_RELS\\.rels', external.file(root)!), true);
+    const limit = 1024 * 1024;
+    for (const size of [limit, limit + 1]) {
+      await check(zip(main, root, toBytes(parts.text(root)!.padEnd(size))), size === limit);
+    }
+    const padded = await new JSZip()
+      .file(root, parts.file(root)!, { compression: 'DEFLATE', createFolders: false })
+      .file(main, new Uint8Array(limit), { createFolders: false })
+      .generateAsync({ type: 'arraybuffer' });
+    const member = readModelSaveDirectory(padded)!.get(root)!;
+    for (const size of [limit, limit + 1]) {
+      new DataView(padded).setUint32(member.centralOffset + 20, size, true);
+      await check(padded, size === limit);
+    }
+    const many = new JSZip().file(main, parts.file(main)!, { createFolders: false });
+    for (let i = 1; i < 5_000; i++) many.file(String(i), '');
+    await check(await many.generateAsync({ type: 'arraybuffer' }), true);
+    many.file('extra', '');
+    await check(await many.generateAsync({ type: 'arraybuffer' }), false);
+  });
+
+  it('omits the parsed cell edge style without a readable original package', async () => {
+    const bytes = cellEdgeFixture('standard');
+    const parsed = await parseDocx(bytes.slice().buffer, { preloadFonts: false });
+    const detached = bytes.slice().buffer;
+    structuredClone(detached, { transfer: [detached] });
+    const external = cellEdgeFixture('external').slice().buffer;
+    for (const originalBuffer of [undefined, detached, external, new ArrayBuffer(0), new ArrayBuffer(32)]) {
+      const session = await createYrsSession();
+      try {
+        documentToYrs(session, { ...parsed, originalBuffer });
+        expectCellSpacing(session);
+      } finally {
+        session.destroy();
+      }
+    }
+  });
 
   it('exports reanchored comments with metadata intact through three undo/redo cycles', async () => {
     const bytes = buildFixtureDocx('comments');

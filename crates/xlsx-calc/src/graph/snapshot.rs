@@ -12,7 +12,7 @@ pub struct SnapshotGraphBuilder {
     indices_growth: MapGrowth<(Option<SheetId>, String), usize>,
     tables_growth: MapGrowth<String, Table>,
     deps_growth: MapGrowth<NodeKey, NodeEntry>,
-    reverse_growth: MapGrowth<SheetId, Vec<(CellRange, NodeKey)>>,
+    reverse_growth: MapGrowth<SheetId, SheetEdges>,
     volatile_growth: SetGrowth<NodeKey>,
     spills_growth: MapGrowth<NodeKey, CellRange>,
     spill_sheets_growth: MapGrowth<SheetId, Vec<(NodeKey, CellRange)>>,
@@ -240,16 +240,12 @@ impl SnapshotGraphBuilder {
                 )?;
                 if let Some((sheet, defined)) = resolved {
                     let key = (sheet, name.2.to_ascii_lowercase());
+                    let owner = defined.local_sheet.unwrap_or(sheet);
                     if formula.expanded.insert(key)
-                        && let Some(expression) = parse_cached(
-                            &self.graph.asts,
-                            defined
-                                .formula
-                                .strip_prefix('=')
-                                .unwrap_or(&defined.formula),
-                        )
+                        && let Some(expression) =
+                            self.graph
+                                .parse_definition(&self.graph.asts, owner, defined)
                     {
-                        let owner = defined.local_sheet.unwrap_or(sheet);
                         formula.names.pop_front();
                         formula.expression(&self.graph, owner, &expression);
                         return Ok((false, 1, bytes));
@@ -275,12 +271,10 @@ impl SnapshotGraphBuilder {
                     && formula
                         .volatile_expanded
                         .insert((sheet, name.2.to_ascii_lowercase()))
-                    && let Some(expression) = parse_cached(
+                    && let Some(expression) = self.graph.parse_definition(
                         &self.graph.asts,
-                        defined
-                            .formula
-                            .strip_prefix('=')
-                            .unwrap_or(&defined.formula),
+                        defined.local_sheet.unwrap_or(sheet),
+                        defined,
                     )
                 {
                     formula.volatile = push_volatile_name_uses(
@@ -405,6 +399,7 @@ impl SnapshotGraphBuilder {
                             header_rows: table.header_rows,
                             totals_rows: table.totals_rows,
                             columns,
+                            style: Vec::new(),
                         });
                         self.column = 0;
                         return Ok((false, 1, bytes));
@@ -448,10 +443,11 @@ impl SnapshotGraphBuilder {
                     };
                     let bytes = admit(cell.formula.as_ref().map_or(1, String::len), max_bytes)?;
                     self.last_cell = Some((at.row, at.col));
+                    let key = NodeKey::new(SheetId(self.index as u32), at);
                     if let Some(source) = &cell.formula
-                        && let Some(ast) = parse_cached(&self.graph.asts, formula_source(source))
+                        && let Some(ast) =
+                            self.graph.parse_formula(key.sheet, formula_source(source))
                     {
-                        let key = NodeKey::new(SheetId(self.index as u32), at);
                         let mut formula = Formula {
                             key,
                             ast: Arc::clone(&ast),
@@ -489,7 +485,13 @@ impl SnapshotGraphBuilder {
                                 .reverse
                                 .pop_first()
                                 .ok_or_else(|| "snapshot reverse edges are missing".to_owned())?;
-                            self.graph.by_sheet.insert(sheet, edges.finish()?);
+                            self.graph.by_sheet.insert(
+                                sheet,
+                                SheetEdges {
+                                    edges: edges.finish()?,
+                                    ..SheetEdges::default()
+                                },
+                            );
                         }
                         return Ok((false, 1, bytes));
                     }
@@ -651,6 +653,6 @@ mod tests {
         let graph = builder.finish().unwrap();
         assert_eq!(graph.deps.len(), 50_000);
         assert_eq!(graph.volatile.len(), 50_000);
-        assert_eq!(graph.by_sheet[&SheetId(0)].len(), 50_000);
+        assert_eq!(graph.by_sheet[&SheetId(0)].edges.len(), 50_000);
     }
 }

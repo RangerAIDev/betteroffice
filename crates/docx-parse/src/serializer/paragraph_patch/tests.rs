@@ -1,4 +1,4 @@
-use super::{NamespaceScopes, PatchContext, patch_paragraph_v1};
+use super::{NamespaceScopes, ParagraphPatchSource, PatchContext, patch_paragraph_v1};
 use crate::paragraph_patch::{
     AttrDeltaV1, Attrs, DonorV1, InheritanceV1, InsertedTextV1, ParagraphPatchV1, PatchErrorCode,
     RunEditV1, SeedV1, SlotV1, TextEditV1, UnitV1, result_sha256, unit_sha256,
@@ -66,6 +66,84 @@ fn write(
     plan: &ParagraphPatchV1,
 ) -> Result<String, crate::paragraph_patch::ParagraphPatchError> {
     patch_paragraph_v1(source, plan, &PatchContext::word_document())
+}
+
+fn word_replacement_plans() -> (ParagraphPatchV1, ParagraphPatchV1) {
+    let mut base = patch(
+        vec![text("aKEEPz", json!({}))],
+        vec![text("bKEEPy", json!({}))],
+    );
+    let mut recorded = base.clone();
+    replace(&mut base, 0, 1, "b", json!({}));
+    replace(&mut base, 5, 6, "y", json!({}));
+    replace(&mut recorded, 0, 6, "bKEEPy", json!({}));
+    (base, recorded)
+}
+
+#[test]
+fn base_preserving_more_runs_refuses_different_smart_tag_ancestry() {
+    let source = concat!(
+        r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:smartTag w:uri="urn:test" w:element="name"><w:r><w:t>a</w:t></w:r></w:smartTag>"#,
+        "<w:r><w:t>KEEP</w:t></w:r><w:r><w:t>z</w:t></w:r></w:p>"
+    );
+    let (base, recorded) = word_replacement_plans();
+    let base_xml = write(source, &base).unwrap();
+    let recorded_xml = write(source, &recorded).unwrap();
+    assert!(base_xml.contains("<w:t>b</w:t></w:r></w:smartTag>"));
+    assert!(recorded_xml.contains("<w:t>bKEEPy</w:t></w:r></w:smartTag>"));
+    let source = ParagraphPatchSource::new(source.to_owned());
+    assert!(
+        source
+            .base_preserving_more_runs(0, &base, &recorded, 0)
+            .is_none()
+    );
+}
+
+fn assert_word_replacement_keeps_recorded(body: &str) {
+    let (base, recorded) = word_replacement_plans();
+    let word = super::lower::WORD;
+    let source = ParagraphPatchSource::new(format!(
+        r#"<w:p xmlns:w="{word}" xmlns:x="urn:test">{body}</w:p>"#
+    ));
+    let base_xml = write(source.as_str(), &base).unwrap();
+    let recorded_xml = write(source.as_str(), &recorded).unwrap();
+    assert!(base_xml.contains("<w:t>KEEP</w:t>"));
+    assert!(!recorded_xml.contains("<w:t>KEEP</w:t>"));
+    assert!(
+        source
+            .base_preserving_more_runs(0, &base, &recorded, 0)
+            .is_none()
+    );
+}
+
+#[test]
+fn base_preserving_more_runs_refuses_proof_errors() {
+    assert_word_replacement_keeps_recorded(concat!(
+        "<w:r><w:t>a</w:t></w:r>",
+        r#"<w:proofErr w:type="spellStart"/><w:r><w:t>KEEP</w:t></w:r>"#,
+        r#"<w:proofErr w:type="spellEnd"/><w:r><w:t>z</w:t></w:r>"#
+    ));
+}
+
+#[test]
+fn base_preserving_more_runs_refuses_extension_run_attributes() {
+    assert_word_replacement_keeps_recorded(concat!(
+        "<w:r><w:t>a</w:t></w:r><w:r><w:t>KEEP</w:t></w:r>",
+        r#"<w:r x:rsidR="second"><w:t>z</w:t></w:r>"#
+    ));
+}
+
+#[test]
+fn base_preserving_more_runs_refuses_adjacent_smart_tags_with_properties() {
+    assert_word_replacement_keeps_recorded(concat!(
+        r#"<w:smartTag w:uri="urn:test" w:element="name">"#,
+        r#"<w:smartTagPr><w:attr w:name="k" w:val="first"/></w:smartTagPr>"#,
+        "<w:r><w:t>a</w:t></w:r><w:r><w:t>KEEP</w:t></w:r><w:r><w:t>z</w:t></w:r></w:smartTag>",
+        r#"<w:smartTag w:uri="urn:test" w:element="name">"#,
+        r#"<w:smartTagPr><w:attr w:name="k" w:val="second"/></w:smartTagPr>"#,
+        "<w:r><w:t/></w:r></w:smartTag>"
+    ));
 }
 
 fn marker_properties(start: u32, end: u32) -> Attrs {
@@ -548,6 +626,53 @@ fn paragraph_patch_splits_run_and_inserts_bold_in_schema_order() {
 }
 
 #[test]
+fn paragraph_patch_escapes_only_a_literal_cdata_end_in_text() {
+    let paragraph = |raw: &str| format!("<w:p><w:r><w:t>{raw}</w:t></w:r></w:p>");
+    for (before, from, to, insert, after, expected) in [
+        ("]]X>", 2, 3, "", "]]>", "]]&gt;"),
+        (">", 0, 0, "]]", "]]>", "]]&gt;"),
+        ("]]a", 2, 2, ">", "]]>a", "]]&gt;a"),
+    ] {
+        let mut plan = patch(vec![text(before, json!({}))], vec![text(after, json!({}))]);
+        replace(&mut plan, from, to, insert, json!({}));
+        assert_eq!(
+            write(&paragraph(before), &plan).unwrap(),
+            paragraph(expected)
+        );
+    }
+
+    let markup = "<![CDATA[x]]><!-- ]]> --><?keep ]]> ?>";
+    let raw = format!("{markup}a > b ]] > ]]&gt; ]]&#62; &#93;&#93;>");
+    let decoded = format!("{markup}a > b ]] > ]]> ]]> ]]>");
+    let mut plan = patch(
+        vec![text(&format!("]]X>{decoded}"), json!({}))],
+        vec![text(&format!("]]>{decoded}"), json!({}))],
+    );
+    replace(&mut plan, 2, 3, "", json!({}));
+    assert_eq!(
+        write(&paragraph(&format!("]]X>{raw}")), &plan).unwrap(),
+        paragraph(&format!("]]&gt;{raw}"))
+    );
+
+    let unchanged = patch(vec![text("]]>", json!({}))], vec![text("]]>", json!({}))]);
+    assert_eq!(
+        write(&paragraph("]]>"), &unchanged).unwrap(),
+        paragraph("]]>")
+    );
+}
+
+#[test]
+fn paragraph_patch_keeps_text_boundaries_when_merging_runs() {
+    let source = "<w:p><w:r><w:t>]]X</w:t></w:r><w:r><w:t>Y></w:t></w:r></w:p>";
+    let mut plan = patch(vec![text("]]XY>", json!({}))], vec![text("]]>", json!({}))]);
+    replace(&mut plan, 2, 4, "", json!({}));
+    assert_eq!(
+        write(source, &plan).unwrap(),
+        "<w:p><w:r><w:t>]]</w:t><w:t>></w:t></w:r></w:p>"
+    );
+}
+
+#[test]
 fn paragraph_patch_drops_only_emptied_text_runs() {
     for (tail, kept) in [
         ("<w:t>]</w:t>", ""),
@@ -986,6 +1111,62 @@ fn paragraph_patch_empty_donor_resets_inherited_bold() {
         write("<w:p/>", &plan).unwrap(),
         "<w:p><w:r><w:rPr><w:b w:val=\"0\"/></w:rPr><w:t>x</w:t></w:r></w:p>"
     );
+}
+
+#[test]
+fn paragraph_patch_empty_donor_respects_explicit_complex_script_bold() {
+    let empty = "<w:p/>";
+    let direct = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t/></w:r></w:p>";
+    let disabled = r#"<w:p><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t/></w:r></w:p>"#;
+    let unordered = "<w:p><w:r><w:rPr><w:noProof/><w:b/></w:rPr><w:t/></w:r></w:p>";
+    let bold_off = r#"<w:p><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>x</w:t></w:r></w:p>"#;
+    let both_off =
+        r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:bCs w:val="0"/></w:rPr><w:t>x</w:t></w:r></w:p>"#;
+    for (source, attrs_json, expected) in [
+        (
+            empty,
+            json!({"bold": true}),
+            "<w:p><w:r><w:t>x</w:t></w:r></w:p>",
+        ),
+        (empty, json!({}), both_off),
+        (empty, json!({"boldCs": false}), both_off),
+        (empty, json!({"boldCs": true}), bold_off),
+        (direct, json!({}), both_off),
+        (direct, json!({"boldCs": false}), both_off),
+        (disabled, json!({}), bold_off),
+        (disabled, json!({"boldCs": false}), both_off),
+        (
+            unordered,
+            json!({}),
+            r#"<w:p><w:r><w:rPr><w:noProof/><w:b w:val="0"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        ),
+        (
+            "<w:p><w:r><w:rPr><w:b/><w:bCs/><w:bCs/></w:rPr><w:t/></w:r></w:p>",
+            json!({}),
+            r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:bCs/><w:bCs/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        ),
+        (
+            r#"<w:p><w:r><w:rPr><w:b/><w:bCs w:extra="1"/></w:rPr><w:t/></w:r></w:p>"#,
+            json!({}),
+            concat!(
+                r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:bCs w:extra="1"/>"#,
+                "</w:rPr><w:t>x</w:t></w:r></w:p>",
+            ),
+        ),
+        (
+            empty,
+            json!({"bold": true, "boldCs": false}),
+            r#"<w:p><w:r><w:rPr><w:bCs w:val="0"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        ),
+    ] {
+        let mut plan = patch(Vec::new(), vec![text("x", attrs_json.clone())]);
+        replace(&mut plan, 0, 0, "x", attrs_json.clone());
+        plan.text_edits[0].donor = DonorV1::Pilcrow;
+        plan.text_edits[0].insert[0].inherit = attrs(json!({"bold": true, "boldCs": true}));
+        plan.mark_inherit = plan.text_edits[0].insert[0].inherit.clone();
+        plan.seed.inherit.paragraph_mark = plan.mark_inherit.clone();
+        assert_eq!(write(source, &plan).unwrap(), expected, "{attrs_json}");
+    }
 }
 
 #[test]
@@ -1885,6 +2066,7 @@ fn model_run(text: &str) -> String {
         formatting: None,
         property_changes: None,
         content,
+        direction_scopes: Vec::new(),
     };
     let mut context =
         crate::serializer::SerializerContext::new(&crate::serializer::s10::SerializerDeterminism {

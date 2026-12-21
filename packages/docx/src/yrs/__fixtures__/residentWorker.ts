@@ -47,7 +47,7 @@ const STUBS: Record<string, string> = {
     export const extractEmbeddedFontFaces = (...args) => testHarness.extractEmbeddedFontFaces(...args);
     export const getEmbeddedFontFaces = (...args) => testHarness.getEmbeddedFontFaces(...args);
   `,
-  '../layout/render/glyphCache': 'export class GlyphCache {}',
+  '../../../../shared/glyphCache': 'export class GlyphCache {}',
   '../layout/render/canvasBackend': `
     export const rasterizeDisplayPageToBackBuffer = async (buffer, page, _options, dpr = 1, zoom = 1) => {
       const scale = dpr * zoom;
@@ -90,6 +90,10 @@ export async function residentWorkerFactory(options: { transferBuffers?: boolean
       {
         name: 'in-process-resident-worker',
         setup(build) {
+          build.onLoad({ filter: /\/docxWorker\.browser\.ts$/ }, () => ({
+            contents: "import { startWorker } from './residentEngineWorker';\nstartWorker(self);\n",
+            loader: 'ts',
+          }));
           build.onLoad({ filter: /\/rustDisplayList\.ts$/ }, () => ({
             contents: `
               export const encodeDisplayListFrameExtras = (...args) => testHarness.encodeDisplayListFrameExtras(...args);

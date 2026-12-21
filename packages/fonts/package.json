@@ -1,6 +1,6 @@
 {
   "name": "@betteroffice/fonts",
-  "version": "0.4.2",
+  "version": "0.6.0",
   "description": "Bundled open fonts for the BetterOffice engine: metric-compatible Latin faces (Carlito, Caladea, Liberation, Gelasio, Comic Relief), common presentation families (Inter, Roboto, Montserrat and more) plus Noto RTL script-coverage faces, with a lazy same-origin loader. Optional coverage faces ship separately in @betteroffice/fonts-cjk and @betteroffice/fonts-intl.",
   "sideEffects": false,
   "type": "module",
@@ -19,10 +19,20 @@
       "import": "./dist/cdn.js",
       "default": "./dist/cdn.js"
     },
+    "./options": {
+      "types": "./dist/options.d.ts",
+      "import": "./dist/options.js",
+      "default": "./dist/options.js"
+    },
     "./progressive": {
       "types": "./dist/progressive.d.ts",
       "import": "./dist/progressive.js",
       "default": "./dist/progressive.js"
+    },
+    "./remote": {
+      "types": "./dist/remote.d.ts",
+      "import": "./dist/remote.js",
+      "default": "./dist/remote.js"
     }
   },
   "files": [

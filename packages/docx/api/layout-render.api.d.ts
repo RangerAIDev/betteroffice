@@ -37,7 +37,6 @@ files/layout/render/displayListImages.api.d.ts
 files/layout/render/displayListQueries.api.d.ts
 files/layout/render/displayListTables.api.d.ts
 files/layout/render/frameDelta.api.d.ts
-files/layout/render/glyphCache.api.d.ts
 files/layout/render/glyphOutlineWasm.api.d.ts
 files/layout/render/index.api.d.ts
 files/layout/render/interactiveOverlay.api.d.ts
@@ -51,6 +50,7 @@ files/plugin-api/types.api.d.ts
 files/shared/collaboration-pipe/main.api.d.ts
 files/shared/collaboration-pipe/protocol.api.d.ts
 files/shared/collaboration-pipe/worker.api.d.ts
+files/shared/glyphCache.api.d.ts
 files/shared/host-contracts/edits.api.d.ts
 files/shared/host-contracts/exports.api.d.ts
 files/shared/office-session/commands/spec.api.d.ts
@@ -114,6 +114,7 @@ files/wasm/fontDecoder.api.d.ts
 files/wasm/generated/edit/docx_edit.api.d.ts
 files/wasm/loadWasmAsset.api.d.ts
 files/yrs/cellRefusal.api.d.ts
+files/yrs/cellSelectionFormatting.api.d.ts
 files/yrs/clipboardFragment.api.d.ts
 files/yrs/contentControls.api.d.ts
 files/yrs/dirtyProjectionStories.api.d.ts
@@ -128,6 +129,7 @@ files/yrs/formattingError.api.d.ts
 files/yrs/index.api.d.ts
 files/yrs/inputPositionMap.api.d.ts
 files/yrs/layoutMeta.api.d.ts
+files/yrs/listCommands.api.d.ts
 files/yrs/pagedExport.api.d.ts
 files/yrs/paragraphIdentity.api.d.ts
 files/yrs/peerMetadata.api.d.ts

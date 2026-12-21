@@ -7,11 +7,12 @@ import type { ResidentPartGeometry, ResidentPartMetadata } from './residentParts
 import type { ResidentControlSnapshot } from './residentControls';
 import type { ResidentPropertyTarget, ResidentPropertySnapshot } from './residentProperties';
 import type { ResidentSectionSnapshot } from './residentSections';
-import type { YrsStoryRange } from './index';
+import type { YrsRevisionInfo, YrsStoryRange, YrsTableRange } from './index';
 import type { DocxReviewSnapshot, DocxReviewTarget, DocxReviewTargetRanges } from './residentReview';
 import type { ResidentCommentInsertionRange } from './residentCommentProjection';
 import type { DocxToolbarMetadata } from './residentToolbarMetadata';
 import type { LayoutMetaV1 } from './layoutMeta';
+import type { DocxSavedDocument } from './saveYrsDocx';
 import type { Checkpoint } from '../../../../shared/office-session/commands/types';
 import type { ReplyError } from '../../../../shared/office-session/protocol';
 import type { SessionFailureCode } from '../../../../shared/office-session/types';
@@ -34,7 +35,7 @@ import type { Document } from '../types/document';
 import type { EmbeddedFontFace } from '../utils/embeddedFonts';
 import type { DocxProposalRegistryState, DocxProposalRequest, DocxProposalResult, DocxProposalStateRequest, DocxProposalWithdrawRequest } from './proposals';
 import type { DocxParagraphAnchor, DocxParagraphAnchorResult, DocxParagraphIdentitySnapshot } from './paragraphIdentity';
-import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxReadTextMarksResult, DocxTextTarget } from './edits';
+import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxReadTextMarksResult, DocxTextRange, DocxTextTarget } from './edits';
 import type { DocxListStoriesResult } from './stories';
 import type { AnchorGeometryTarget, ProposalGeometryMirror, ProposalGeometryTarget, resolveNavigationTarget } from './proposalGeometry';
 import type { DocxPageExportOptions } from './pagedExport';
@@ -82,6 +83,12 @@ export interface ResidentProposalResponse {
         requirementsJson: string;
     };
 }
+type WorkerDocumentProjection = {
+    comments: Comment[];
+    /** `host` when `comments` is the host's list and wins over the worker's own comments. @internal */
+    commentsSource?: 'host';
+    host?: Document;
+};
 /** @internal */
 export type DocxDocumentRead = {
     kind: 'collabStateVector';
@@ -113,6 +120,10 @@ export type DocxDocumentRead = {
     target: ResidentPropertyTarget;
 } | {
     kind: 'sectionProperties';
+    paragraphs?: {
+        story: string;
+        paraId: string;
+    }[];
 } | {
     kind: 'exportStructuredWithPages';
     options: DocxPageExportOptions;
@@ -148,15 +159,26 @@ export type DocxDocumentRead = {
 } | {
     kind: 'resolveParagraphAnchors';
     anchors: DocxParagraphAnchor[];
-} | {
+} | ({
+    kind: 'document';
+} & Partial<WorkerDocumentProjection>) | {
     kind: 'readParagraphs';
     request: DocxReadParagraphsRequest;
+} | {
+    kind: 'readRevisions';
+} | {
+    kind: 'readReview';
+} | {
+    kind: 'commentLiveness';
+    includeComments?: boolean;
 } | {
     kind: 'rawSelectionInfo';
     selection: DocxCommandSelection;
 } | {
     kind: 'clipboardSlice';
     selection: DocxCommandSelection;
+    /** The cell selection to copy in place of `selection`, null for none; omitted, the live one applies. */
+    cells?: YrsTableRange | null;
 } | {
     kind: 'listStories';
 } | {
@@ -201,6 +223,9 @@ export type DocxDocumentRead = {
 } | {
     kind: 'reviewTarget';
     target: DocxReviewTarget;
+} | {
+    kind: 'textRangeTarget';
+    range: DocxTextRange;
 } | {
     kind: 'pointPosition';
     hit: PointPosition;
@@ -293,7 +318,25 @@ export interface DocxDocumentReadValues {
     resolveParagraphAnchors: {
         results: DocxParagraphAnchorResult[];
     };
+    document: Document;
     readParagraphs: DocxReadParagraphsResult;
+    readRevisions: YrsRevisionInfo[];
+    readReview: {
+        revisions: YrsRevisionInfo[];
+        comments: {
+            id: number;
+            parentId: number | null;
+            author: string;
+            date: string | null;
+            text: string;
+            done: boolean;
+            anchors: YrsStoryRange[];
+        }[];
+    };
+    commentLiveness: {
+        live: number[];
+        comments?: Comment[];
+    };
     rawSelectionInfo: YrsSelectionText;
     clipboardSlice: DocxClipboardSlice;
     listStories: DocxListStoriesResult;
@@ -308,6 +351,10 @@ export interface DocxDocumentReadValues {
     } | null;
     anchorTargets: ProposalGeometryTarget[];
     reviewTarget: DocxReviewTargetRanges | null;
+    textRangeTarget: {
+        start: YrsLoc;
+        end: YrsLoc;
+    } | null;
     searchText: ResidentSearchResult;
     findParagraphs: DocxParagraphMatch[];
     stickyAnchors: Array<YrsStickyPosition | null>;
@@ -446,17 +493,13 @@ export type DocxEngineWorkerRequest = {
     id: number;
     type: 'encodeState';
     peerMetadata?: true;
-} | {
+} | ({
     id: number;
     type: 'save';
-    comments: Comment[];
-    /** `host` when `comments` is the host's list and wins over the worker's own comments. @internal */
-    commentsSource?: 'host';
-    host?: Document;
     stateVector?: Uint8Array;
     /** The editor peer's marked stories. @internal */
     stories?: readonly string[];
-} | {
+} & WorkerDocumentProjection) | {
     id: number;
     type: 'syncUpdate';
     update: Uint8Array;
@@ -665,6 +708,7 @@ export type DocxEngineWorkerResponse = ({
     peerMetadataReason?: string;
     /** @internal */
     saved?: ArrayBuffer;
+    saveReport?: Pick<DocxSavedDocument, 'keptUnchanged' | 'structureDropped'>;
     revisionCount?: number;
     /** @internal */
     proposals?: DocxProposalRegistryState;

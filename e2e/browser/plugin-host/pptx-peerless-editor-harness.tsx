@@ -5,6 +5,7 @@ import JSZip from 'jszip';
 import { EditorToolbar, PptxEditor, type PptxAsyncEditorApi, type PptxAsyncEditorProps, type PptxAsyncCollaborationOptions } from '@betteroffice/pptx-react';
 import type { AsyncCollaborationReplica, PptxFontFace } from '@betteroffice/pptx';
 import type { PresentationCommandClient } from '@betteroffice/pptx/worker';
+import { createSessionWorker } from '../../../packages/pptx/src/session/sessionWorker.browser';
 import { peerlessPainterFactories, peerlessSessionOpener } from '../../../packages/pptx-react/src/worker/usePeerlessPresentation';
 import type { PeerlessConfirmedFrame } from '../../../packages/pptx-react/src/worker/peerlessViewStore';
 import type { PeerlessEditorProbe } from './pptx-peerless-editor-probe';
@@ -18,7 +19,7 @@ function deferred<T>() {
 interface ReplyGate { held: boolean; queued: (() => void)[] }
 
 function gatedWorker(gate: ReplyGate): Worker {
-  const worker = new Worker(new URL('../../../packages/pptx/src/session/pptxSessionWorker.mjs', import.meta.url), { type: 'module' });
+  const worker = createSessionWorker();
   const add = worker.addEventListener.bind(worker);
   const remove = worker.removeEventListener.bind(worker);
   const wrappers = new Map<EventListenerOrEventListenerObject, EventListener>();
@@ -102,6 +103,8 @@ export async function mountPeerlessEditor(root: Root, bytes: Uint8Array, fonts: 
     createElement<PptxAsyncEditorProps>(PptxEditor, { file: slot.file, fonts, clientId: 4200 + index, collaboration: slot.collaboration,
       initialZoom: propsQuery.has('propsZoom') ? Number(propsQuery.get('propsZoom')) : undefined,
       downloadOnSave: propsQuery.has('propsDownload') ? true : undefined,
+      autosave: propsQuery.has('autosave') ? true : undefined,
+      onSaveState: (state) => { document.documentElement.dataset.saveState = state; },
       onDocumentChange: ({ version }) => { documentVersions.push(version); document.documentElement.dataset.documentVersions = JSON.stringify(documentVersions); },
       readOnly, toolbar: retainToolbar ? createElement(EditorToolbar, { mode: 'commands' }) : undefined,
       onError: (error: Error) => errors.push(error.message), onSave: (saved: Uint8Array) => { slot.saved = saved; saves.push(Array.from(saved)); },

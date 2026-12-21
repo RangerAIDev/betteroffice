@@ -18,7 +18,7 @@ import type {
   DisplayBorderStyle,
   DisplayPaintClip,
 } from './displayList';
-import type { GlyphCache } from './glyphCache';
+import type { GlyphCache } from '../../../../../shared/glyphCache';
 import { glyphRunRect, textRunRect, type GeoRect } from './displayListGeometry';
 
 /**
@@ -49,6 +49,7 @@ export interface DrawPageOptions {
 /** What a picture that cannot be drawn paints for PNG export: a light box with a border, no text. */
 const PLACEHOLDER_FILL = 'rgb(242, 242, 242)';
 const PLACEHOLDER_BORDER = 'rgb(191, 191, 191)';
+const IMAGE_REVISION_UNDERLINE_GAP = 3;
 
 /** Paints the placeholder; `inside` keeps a frame's border within it, a shape's border is centred on its outline. */
 function paintPicturePlaceholder(ctx: CanvasRenderingContext2D, trace: () => void, inside: boolean): void {
@@ -477,6 +478,21 @@ function warnSyntheticPaintClipOnce(): void {
 }
 
 /** Paints cached glyph outlines, falling back to `fillText` for unresolved runs. */
+function baselineSnapOffset(ctx: CanvasRenderingContext2D, y: number): number {
+  let m: DOMMatrix | null | undefined;
+  try {
+    m = typeof ctx.getTransform === 'function' ? ctx.getTransform() : undefined;
+  } catch {
+    return 0;
+  }
+  if (!m || m.b !== 0 || m.c !== 0 || m.d === 0 || !Number.isFinite(m.d) || !Number.isFinite(m.f)) return 0;
+  const scaleY = Math.abs(m.d);
+  if (Math.abs(scaleY - Math.round(scaleY)) <= 1e-6) return 0;
+  const device = m.d * y + m.f;
+  const offset = (Math.round(device) - device) / m.d;
+  return Number.isFinite(offset) ? offset : 0;
+}
+
 function drawGlyphRun(
   ctx: CanvasRenderingContext2D,
   run: GlyphRunPrimitive,
@@ -498,17 +514,19 @@ function drawGlyphRun(
   }
   if (cache) {
     try {
-      const outlines = run.glyphs.map((g) => cache.get(run.fontId, g.id));
+      const outlines = run.glyphs.map((g) => cache.get(run.fontId, g.id, run.syntheticBold === true));
       const effects = run.modernEffects;
       const paint = modernTextFillStyle(ctx, effects, rect, run.color);
       const paintOutlines = (): void => {
+        const anchor = run.glyphs.find((_, i) => outlines[i].path);
+        const dy = anchor ? baselineSnapOffset(ctx, anchor.y) : 0;
         for (let i = 0; i < run.glyphs.length; i++) {
           const { path, upem } = outlines[i];
           if (!path) continue; // whitespace / empty-contour glyph
           const g = run.glyphs[i];
           const scale = run.size / upem;
           ctx.save();
-          ctx.translate(g.x, g.y);
+          ctx.translate(g.x, dy === 0 ? g.y : g.y + dy);
           ctx.scale(scale, -scale);
           const modernOutline = effects?.textOutline;
           if (run.textOutline || modernOutline) {
@@ -1149,13 +1167,19 @@ function drawShapeLineEnds(
   color: string,
   width: number
 ): void {
-  const endpoints = shapePathEndpoints(shape.geometryPath);
+  const shapeType = shape.shapeType;
+  const hasShapeType = typeof shapeType === 'string';
+  if (hasShapeType && (!head?.type || head.type === 'none') && (!tail?.type || tail.type === 'none')) {
+    return;
+  }
+  const endpoints = shapePathEndpoints(shape.geometryPath, hasShapeType);
   if (!endpoints) return;
+  const solidArrow = hasShapeType && /^(?:bentConnector[2-5]|curvedConnector2)$/.test(shapeType);
   if (head?.type && head.type !== 'none') {
-    drawLineEnd(ctx, endpoints.start, endpoints.next, head, color, width);
+    drawLineEnd(ctx, endpoints.start, endpoints.next, head, color, width, solidArrow);
   }
   if (tail?.type && tail.type !== 'none') {
-    drawLineEnd(ctx, endpoints.end, endpoints.prev, tail, color, width);
+    drawLineEnd(ctx, endpoints.end, endpoints.prev, tail, color, width, solidArrow);
   }
 }
 
@@ -1165,14 +1189,32 @@ interface Point {
 }
 
 function shapePathEndpoints(
-  commands: ShapePrimitive['geometryPath']
+  commands: ShapePrimitive['geometryPath'],
+  useTangents: boolean
 ): { start: Point; next: Point; prev: Point; end: Point } | null {
   const points: Point[] = [];
-  for (const command of commands) {
-    if (command.type === 'move' || command.type === 'line')
-      points.push({ x: command.x, y: command.y });
-    else if (command.type === 'quad') points.push({ x: command.x, y: command.y });
-    else if (command.type === 'cubic') points.push({ x: command.x, y: command.y });
+  if (useTangents) {
+    const push = (x: number, y: number): void => {
+      const previous = points[points.length - 1];
+      if (!previous || previous.x !== x || previous.y !== y) points.push({ x, y });
+    };
+    for (const command of commands) {
+      if (command.type === 'close') continue;
+      if (command.type === 'quad') {
+        push(command.cpx, command.cpy);
+      } else if (command.type === 'cubic') {
+        push(command.cp1x, command.cp1y);
+        push(command.cp2x, command.cp2y);
+      }
+      push(command.x, command.y);
+    }
+  } else {
+    for (const command of commands) {
+      if (command.type === 'move' || command.type === 'line')
+        points.push({ x: command.x, y: command.y });
+      else if (command.type === 'quad') points.push({ x: command.x, y: command.y });
+      else if (command.type === 'cubic') points.push({ x: command.x, y: command.y });
+    }
   }
   if (points.length < 2) return null;
   return {
@@ -1189,7 +1231,8 @@ function drawLineEnd(
   toward: Point,
   end: { type?: string; width?: string; length?: string },
   color: string,
-  strokeWidth: number
+  strokeWidth: number,
+  solidArrow: boolean
 ): void {
   const angle = Math.atan2(toward.y - tip.y, toward.x - tip.x);
   const length = strokeWidth * lineEndScale(end.length, 4);
@@ -1219,8 +1262,10 @@ function drawLineEnd(
     ctx.lineTo(baseX + normalX, baseY + normalY);
     ctx.lineTo(baseX - normalX, baseY - normalY);
     ctx.closePath();
-    if (end.type === 'arrow') ctx.stroke();
-    else ctx.fill();
+    if (end.type === 'arrow') {
+      if (solidArrow) ctx.setLineDash([]);
+      ctx.stroke();
+    } else ctx.fill();
   }
   ctx.restore();
 }
@@ -1525,12 +1570,24 @@ async function drawImagePrimitive(
     drawCroppedImage(ctx, source, frame, image.crop);
   }
   drawImageBorder(ctx, image, frame);
-  if (image.revision) {
-    ctx.strokeStyle = image.revision.kind === 'ins' ? 'rgb(46, 125, 50)' : 'rgb(198, 40, 40)';
+  const revision = image.revision;
+  const revisionColor = revision && 'revisionColor' in revision ? revision.revisionColor : undefined;
+  if (revision && typeof revisionColor === 'string' && revisionColor && revision.kind !== 'format') {
+    const inserted = revision.kind === 'ins';
+    const y = inserted ? frame.y + frame.h + IMAGE_REVISION_UNDERLINE_GAP : frame.y + frame.h / 2;
+    ctx.strokeStyle = revisionColor;
+    ctx.lineWidth = inserted ? 1 : 2;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(frame.x, y);
+    ctx.lineTo(frame.x + frame.w, y);
+    ctx.stroke();
+  } else if (revision && !revisionColor) {
+    ctx.strokeStyle = revision.kind === 'ins' ? 'rgb(46, 125, 50)' : 'rgb(198, 40, 40)';
     ctx.lineWidth = 2;
     ctx.setLineDash([]);
     ctx.strokeRect(frame.x, frame.y, frame.w, frame.h);
-    if (image.revision.kind === 'del') {
+    if (revision.kind === 'del') {
       ctx.beginPath();
       ctx.moveTo(frame.x, frame.y + frame.h);
       ctx.lineTo(frame.x + frame.w, frame.y);

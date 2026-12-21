@@ -618,12 +618,16 @@ fn block_cells(arg: &Expr, ctx: &EvalContext<'_>) -> Result<Vec<CellValue>, Erro
 }
 
 /// PERCENTOF(data_subset, data_all): SUM(data_subset) / SUM(data_all), each
-/// read the way SUM reads it; a zero total is `#DIV/0!`.
+/// read the way SUM reads it; a sum that overflows is `#NUM!` and a zero
+/// total is `#DIV/0!`.
 pub(crate) fn percentof(args: &[Expr], ctx: &EvalContext<'_>) -> CellValue {
     compute(|| {
         arity(args, 2, 2)?;
         let part: f64 = collect_numbers(&args[..1], ctx)?.iter().sum();
         let whole: f64 = collect_numbers(&args[1..], ctx)?.iter().sum();
+        if !part.is_finite() || !whole.is_finite() {
+            return Err(ErrorValue::Num);
+        }
         if whole == 0.0 {
             return Err(ErrorValue::Div0);
         }
@@ -946,7 +950,11 @@ fn date_argument(
 ) -> Result<(i64, i64, i64), ErrorValue> {
     let value = evaluate(&args[index], ctx);
     let parsed = match &value {
-        CellValue::Text { value } => datetime::parse_date_text(value, ctx),
+        CellValue::Text { value }
+            if crate::coercion::CurrencyCoercion::grouped_number(value.trim()).is_none() =>
+        {
+            datetime::parse_date_text(value, ctx)
+        }
         _ => None,
     };
     let serial = match parsed {

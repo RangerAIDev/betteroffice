@@ -17,7 +17,14 @@ import {
   nativeBudgetFailure,
 } from '../../shared/office-session/trap';
 import { readClipboardSlice, readTableFragment, type ClipboardTableReader } from '../../packages/docx/src/yrs/clipboardFragment';
-import type { YrsStorySegment } from '../../packages/docx/src/yrs/index';
+import type { DocxParagraphSavePlan, YrsStorySegment } from '../../packages/docx/src/yrs/index';
+import {
+  SAVE_SEED_MAX_GROWTH,
+  SAVE_SEED_MAX_SLICE_BYTES,
+  SAVE_SEED_MIN_SLICE_BYTES,
+  SAVE_SEED_SLICE_BYTES,
+  nextPrimeByteBudget,
+} from '../../packages/docx/src/yrs/residentEngineWorker';
 
 type Engine = typeof wasm;
 type Session = wasm.EditSession;
@@ -46,6 +53,35 @@ beforeAll(async () => {
     '_rels/.rels': encoder.encode('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
     'word/document.xml': encoder.encode('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Engine text</w:t></w:r></w:p><w:sectPr/></w:body></w:document>'),
   });
+});
+
+test('opening bytes resolves Word paragraph defaults', () => {
+  const cases: { xml: string; after: number | null; line: number | null }[] = JSON.parse(
+    readFileSync(new URL('../../crates/docx-edit/tests/fixtures/paragraph-defaults/cases.json', import.meta.url), 'utf8')
+  );
+  const encoder = new TextEncoder();
+  for (const { xml, after, line } of cases) {
+    const parts = wasm.unzip_docx(fixture) as Record<string, Uint8Array>;
+    const types = new TextDecoder().decode(parts['[Content_Types].xml']);
+    parts['[Content_Types].xml'] = encoder.encode(types.replace('</Types>',
+      '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>'));
+    parts['word/_rels/document.xml.rels'] = encoder.encode(
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
+    );
+    parts['word/styles.xml'] = encoder.encode(`<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+      xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">${xml}</w:styles>`);
+    const session = new native.EditSession(42);
+    try {
+      session.seed_from_docx(wasm.rezip_docx(parts), 'opening');
+      const { properties } = JSON.parse(session.paragraphs('body'))[0];
+      expect(properties.spaceAfter ?? null).toBe(after);
+      expect(properties.lineSpacing ?? null).toBe(line);
+      expect(properties.lineSpacingRule ?? null).toBe(line === null ? null : 'auto');
+    } finally {
+      session.free();
+    }
+  }
 });
 
 function read(session: Session): ParagraphRead {
@@ -804,6 +840,38 @@ describe('docx native engine parity', () => {
     }
   });
 
+  test.each(['session', 'module'])('%s measure-font registration accepts WOFF2', (scope) => {
+    const face = (suffix: 'ttf' | 'woff2') => new Uint8Array(readFileSync(new URL(
+      `../../crates/betteroffice-fonts/tests/fixtures/Synthetic-Regular.${suffix}`, import.meta.url,
+    )));
+    const woff2 = face('woff2');
+    const session = scope === 'session' ? new native.EditSession(82) : undefined;
+    const engine = session ?? native;
+    const measure = (bytes: Uint8Array) => {
+      const font = engine.register_measure_font(bytes);
+      return JSON.parse(engine.measure_paragraph_json(JSON.stringify({
+        block: { kind: 'paragraph', id: 1, runs: [{ kind: 'text', text: 'ABC CBA' }] },
+        maxWidth: 160,
+        fontChains: { 'synthetic host|0|0': [font] },
+        defaults: { fontSize: 12, fontFamily: 'Synthetic Host' },
+        authoritativeShaping: true,
+      }))) as { lines: { width: number; glyphRuns?: string }[] };
+    };
+
+    try {
+      engine.clear_measure_fonts();
+      expect(caughtValue(() => engine.register_measure_font(woff2.subarray(0, 64))))
+        .toBe('font parse error: Invalid sfnt version 0x774F4632');
+      const reference = measure(face('ttf'));
+      expect(reference.lines.some((line) => line.width > 0 && line.glyphRuns)).toBe(true);
+      engine.clear_measure_fonts();
+      expect(measure(woff2)).toEqual(reference);
+    } finally {
+      if (session) session.free();
+      else native.clear_measure_fonts();
+    }
+  });
+
   test('region layouts, retained metadata, frames and resident input match', () => {
     const expected = new wasm.EditSession(91);
     const actual = new native.EditSession(91);
@@ -1219,6 +1287,34 @@ describe('docx native engine parity', () => {
     }
   });
 
+  test('paragraph save plans use local provenance only when requested', () => {
+    const parts = wasm.unzip_docx(fixture) as Record<string, Uint8Array>;
+    const part = 'word/document.xml';
+    const xml = new TextDecoder().decode(parts[part]);
+    const runs = '<w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:noProof/></w:rPr><w:t>KEEP</w:t></w:r><w:r><w:t>z</w:t></w:r>';
+    parts[part] = new TextEncoder().encode(xml.replace('<w:r><w:t>Engine text</w:t></w:r>', runs));
+    const bytes = wasm.rezip_docx(parts);
+    const plans = [wasm, native].map(engine => {
+      const session = new engine.EditSession(17);
+      try {
+        session.open_docx(bytes, true, 'opening');
+        const paraId = paragraphId(session);
+        session.replace_range('body', paraId, 0, paraId, 6, 'bKEEPy');
+        const base = JSON.parse(session.paragraph_save_plan()) as DocxParagraphSavePlan;
+        const recorded = JSON.parse(session.paragraph_save_plan_with_local_provenance()) as DocxParagraphSavePlan;
+        const edits = (plan: DocxParagraphSavePlan) => plan.splicedParts?.find(entry => entry.part === part)
+          ?.paragraphPatches?.[0]?.textEdits.map(({ from, to, insert }) => [from, to, insert.map(run => run.text).join('')]);
+        expect(edits(base)).toEqual([[0, 1, 'b'], [5, 6, 'y']]);
+        expect(edits(recorded)).toEqual([[0, 6, 'bKEEPy']]);
+        expect(recorded).not.toHaveProperty('provenanceNet');
+        return { base, recorded };
+      } finally {
+        session.free();
+      }
+    });
+    expect(plans[1]).toEqual(plans[0]);
+  });
+
   test('an unreadable relationships part warns the same way in both engines', () => {
     const parts = wasm.unzip_docx(fixture) as Record<string, Uint8Array>;
     const damaged = wasm.rezip_docx({ ...parts, 'word/_rels/header1.xml.rels': new TextEncoder().encode('<Relationships><not closed') });
@@ -1327,6 +1423,32 @@ describe('docx native engine parity', () => {
       fresh.free();
     }
   });
+
+  for (const poison of [false, true]) {
+    test(`an observed native session clears both observers and frees ${poison ? 'after hitting its heap limit' : 'while healthy'}`, () => {
+      expect(native.set_wasm_heap_counting(true)).toBe(true);
+      const session = new native.EditSession(21);
+      try {
+        session.open_docx(fixture, true, 'opening');
+        session.start_update_event_observation();
+        session.set_update_observer(() => {});
+        if (poison) {
+          native.set_wasm_heap_limit(0);
+          const budget = caughtValue(() => session.open_docx(fixture, true, 'again'));
+          expect(isEngineTrap(budget)).toBe(true);
+          expectSameBudgetFailure(caughtValue(() => session.version()), budget);
+        }
+        expect(() => session.clear_update_event_observation()).not.toThrow();
+        expect(() => session.clear_update_observer()).not.toThrow();
+        expect(() => session.free()).not.toThrow();
+      } finally {
+        if (poison) native.set_wasm_heap_limit(Infinity);
+        session.free();
+      }
+      expect(() => session.clear_update_event_observation()).toThrow('EditSession was freed');
+      expect(() => session.clear_update_observer()).toThrow('EditSession was freed');
+    });
+  }
 
   test('a limit set while the thread is past it fails the next call that allocates', () => {
     const session = new native.EditSession(20);
@@ -1473,6 +1595,78 @@ describe('docx native engine parity', () => {
     } finally {
       actual.free();
       expected.free();
+    }
+  });
+
+  test('prime_last_slice_cost reports the same cost after each slice as wasm', () => {
+    const expected = new wasm.EditSession(64);
+    const actual = new native.EditSession(64);
+    try {
+      expected.seed_from_docx(fixture, 'opening');
+      actual.seed_from_docx(fixture, 'opening');
+      expect(Number(actual.prime_last_slice_cost())).toBe(Number(expected.prime_last_slice_cost()));
+      let answer = 1;
+      let sawCost = false;
+      for (let slice = 0; slice < 10_000 && answer === 1; slice += 1) {
+        answer = expected.prime_save_seed_states_slice(1_000, 64 * 1024 * 1024, 64);
+        expect(actual.prime_save_seed_states_slice(1_000, 64 * 1024 * 1024, 64)).toBe(answer);
+        const cost = Number(expected.prime_last_slice_cost());
+        expect(Number(actual.prime_last_slice_cost())).toBe(cost);
+        sawCost ||= cost > 64;
+      }
+      expect(answer).toBe(0);
+      expect(sawCost).toBe(true);
+    } finally {
+      actual.free();
+      expected.free();
+    }
+  });
+
+  test('priming many tiny stories through the slice budget controller stays off the floor and the cap', () => {
+    const encoder = new TextEncoder();
+    const paragraph = '<w:p><w:r><w:t>C</w:t></w:r></w:p>';
+    let controls = '';
+    let rows = '';
+    for (let index = 0; index < 60; index += 1) {
+      controls += `<w:sdt><w:sdtPr><w:id w:val="${-1000 - index}"/></w:sdtPr><w:sdtContent>${paragraph}</w:sdtContent></w:sdt>`;
+      rows += `<w:tr><w:tc><w:tcPr/>${paragraph}</w:tc></w:tr>`;
+    }
+    const table = `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`;
+    const bytes = wasm.rezip_docx({
+      '[Content_Types].xml': encoder.encode('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+      '_rels/.rels': encoder.encode('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+      'word/document.xml': encoder.encode(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraph}${controls}${table}${paragraph}<w:sectPr/></w:body></w:document>`),
+    });
+    for (const engine of [wasm, native]) {
+      const session = new engine.EditSession(65);
+      try {
+        session.seed_from_docx(bytes, 'opening');
+        let budget = SAVE_SEED_SLICE_BYTES;
+        const offered: number[] = [];
+        const costs: number[] = [];
+        let answer = 1;
+        for (let slice = 0; slice < 10_000 && answer === 1; slice += 1) {
+          offered.push(budget);
+          answer = session.prime_save_seed_states_slice(1_000, 64 * 1024 * 1024, budget);
+          const cost = Number(session.prime_last_slice_cost());
+          costs.push(cost);
+          budget = nextPrimeByteBudget(budget, cost, 1, 10, SAVE_SEED_MAX_GROWTH);
+        }
+        expect(answer).toBe(0);
+        const firstCharged = costs.findIndex((cost) => cost > 0);
+        expect(firstCharged).toBeGreaterThan(0);
+        expect(offered.slice(0, firstCharged + 1)).toEqual(Array(firstCharged + 1).fill(SAVE_SEED_SLICE_BYTES));
+        for (let slice = 1; slice < offered.length; slice += 1) {
+          expect(offered[slice]).toBeLessThanOrEqual(offered[slice - 1] * SAVE_SEED_MAX_GROWTH);
+        }
+        const total = costs.reduce((sum, cost) => sum + cost, 0);
+        expect(total).toBeGreaterThanOrEqual(60 * 1024);
+        expect(offered.length).toBeLessThanOrEqual(Math.ceil(total / SAVE_SEED_SLICE_BYTES) + 2 + firstCharged);
+        expect(Math.min(...offered)).toBeGreaterThan(SAVE_SEED_MIN_SLICE_BYTES);
+        expect(Math.max(...offered.slice(0, firstCharged + 2))).toBeLessThan(SAVE_SEED_MAX_SLICE_BYTES);
+      } finally {
+        session.free();
+      }
     }
   });
 
@@ -2580,4 +2774,13 @@ describe('docx native panic hook', () => {
     const report = lines.findIndex((line, index) => index > prefixed[0]! && /^thread .* panicked at /.test(line));
     expect(report, child.stderr).toBeGreaterThan(prefixed[0]!);
   });
+});
+
+test('native and wasm decode standard WOFF2 to the reference font', () => {
+  const bytes = new Uint8Array(readFileSync(new URL('../../crates/betteroffice-fonts/tests/fixtures/Synthetic-Regular.woff2', import.meta.url)));
+  for (const engine of [wasm, native]) {
+    const { font, payload } = engine.decodeFontFace(bytes, 'woff2');
+    expect(new Bun.CryptoHasher('sha256').update(font).digest('hex')).toBe('82f68c00d05d85acb6393df3a6ced1b89cd44bb879b505b69eff507236209cd0');
+    expect(payload).toBeUndefined();
+  }
 });

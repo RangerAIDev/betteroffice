@@ -1,15 +1,19 @@
 //! Bounded, resolver-free OOXML event/tree core.
 
+use std::sync::{Arc, Mutex};
+
 use indexmap::IndexMap;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use thiserror::Error;
 
 /// Maximum block and inline nesting depth.
-pub const MAX_NESTING_DEPTH: usize = 64;
+pub const MAX_NESTING_DEPTH: usize = crate::nesting::MAX_NESTING_DEPTH;
 
 const MAX_GROUP_TEXT_BOX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GROUP_TEXT_BOX_NESTING: usize = 4;
+/// The bytes of `w:dir`/`w:bdo` data a document may copy onto the children inside them.
+pub(crate) const MAX_DIRECTION_SCOPE_BYTES: usize = 64 * 1024 * 1024;
 
 /// OOXML namespace URIs.
 pub mod namespaces {
@@ -33,7 +37,7 @@ pub mod namespaces {
 }
 
 /// Conservative defaults for the XML/relationship foundation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseLimits {
     pub max_xml_bytes: usize,
     pub max_xml_events: usize,
@@ -59,7 +63,7 @@ impl Default for ParseLimits {
             max_xml_bytes: 128 * 1024 * 1024,
             max_xml_events: 4_000_000,
             max_xml_text_bytes: 128 * 1024 * 1024,
-            max_xml_depth: 256,
+            max_xml_depth: crate::nesting::MAX_XML_DEPTH,
             max_attributes_per_element: 1024,
             max_attribute_bytes: 4 * 1024 * 1024,
             max_relationships: 250_000,
@@ -98,6 +102,11 @@ pub struct ParseBudget<'a> {
     group_text_box_bytes: usize,
     group_text_box_depth: usize,
     paragraph_runs: Vec<Option<usize>>,
+    direction_scopes: u32,
+    direction_scope_bytes: std::cell::Cell<usize>,
+    unmodeled_inline: Vec<(String, usize)>,
+    pub(crate) preview_connectors: Option<Arc<Mutex<crate::s9::PreviewConnectorSources>>>,
+    pub(crate) connector_story: Option<(String, Option<String>)>,
 }
 
 impl<'a> ParseBudget<'a> {
@@ -122,6 +131,34 @@ impl<'a> ParseBudget<'a> {
             group_text_box_bytes: 0,
             group_text_box_depth: 0,
             paragraph_runs: Vec::new(),
+            direction_scopes: 0,
+            direction_scope_bytes: std::cell::Cell::new(0),
+            unmodeled_inline: Vec::new(),
+            preview_connectors: None,
+            connector_story: None,
+        }
+    }
+
+    pub(crate) fn connector_story(&mut self, part: &str, item: Option<String>) {
+        if self.preview_connectors.is_some() {
+            self.connector_story = Some((part.trim_start_matches('/').to_owned(), item));
+        }
+    }
+
+    pub(crate) fn record_connector(
+        &mut self,
+        baseline: &crate::shape::Shape,
+        guides: crate::s9::PreviewConnectorGuides,
+    ) {
+        if !guides.is_empty()
+            && let (Some(sources), Some(story)) = (&self.preview_connectors, &self.connector_story)
+        {
+            sources
+                .lock()
+                .unwrap()
+                .entry(story.clone())
+                .or_default()
+                .push((baseline.clone(), guides));
         }
     }
 
@@ -210,6 +247,59 @@ impl<'a> ParseBudget<'a> {
 
     pub(crate) fn take_paragraph_runs(&mut self) -> Vec<Option<usize>> {
         std::mem::take(&mut self.paragraph_runs)
+    }
+
+    /// Starts the `w:dir`/`w:bdo` ordinals of a paragraph, returning the enclosing one's.
+    pub(crate) fn begin_direction_scopes(&mut self) -> u32 {
+        std::mem::take(&mut self.direction_scopes)
+    }
+
+    pub(crate) fn end_direction_scopes(&mut self, enclosing: u32) {
+        self.direction_scopes = enclosing;
+    }
+
+    /// Charge a copy of direction scope data onto one child, before it is made. Every walk of
+    /// the document charges this one counter, including walks that only hold a shared borrow.
+    pub(crate) fn charge_direction_scope_bytes(
+        &self,
+        amount: usize,
+        part: &str,
+    ) -> Result<(), ParseError> {
+        let mut used = self.direction_scope_bytes.get();
+        charge(
+            &mut used,
+            amount,
+            MAX_DIRECTION_SCOPE_BYTES,
+            "directionScopeBytes",
+            part,
+        )?;
+        self.direction_scope_bytes.set(used);
+        Ok(())
+    }
+
+    pub(crate) fn next_direction_scope(&mut self) -> u32 {
+        let id = self.direction_scopes;
+        self.direction_scopes = id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn record_unmodeled_inline(&mut self, name: &str, chars: usize) {
+        match self
+            .unmodeled_inline
+            .iter_mut()
+            .find(|(known, _)| *known == name)
+        {
+            Some((_, total)) => *total = total.saturating_add(chars),
+            None => self.unmodeled_inline.push((name.to_owned(), chars)),
+        }
+    }
+
+    /// One `DOCX_UNMODELED_INLINE` warning per text-bearing element name kept as raw XML.
+    pub(crate) fn take_unmodeled_inline_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unmodeled_inline)
+            .into_iter()
+            .map(|(name, chars)| format!("DOCX_UNMODELED_INLINE {name} chars={chars}"))
+            .collect()
     }
 
     /// XML events charged so far.
@@ -322,11 +412,28 @@ impl<'a> ParseBudget<'a> {
 
     /// Check the shared story/container depth before descending.
     pub fn check_nesting_depth(&self, depth: usize, part: &str) -> Result<(), ParseError> {
-        if depth > self.limits.max_nesting_depth {
+        if depth
+            > self
+                .limits
+                .max_nesting_depth
+                .min(crate::nesting::MAX_NESTING_CEILING)
+        {
             return Err(ParseError::ResourceLimit {
                 kind: "nestingDepth",
                 part: part.to_owned(),
             });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_inline_depth(&self, depth: usize, part: &str) -> Result<(), ParseError> {
+        let limit = self
+            .limits
+            .max_nesting_depth
+            .min(crate::nesting::MAX_NESTING_CEILING)
+            + crate::nesting::MAX_INLINE_WRAPPERS;
+        if depth > limit {
+            return Err(crate::nesting::limit("nestingDepth", part));
         }
         Ok(())
     }
@@ -1361,23 +1468,39 @@ pub(crate) fn parse_xml_strict(
     let mut roots = Vec::new();
     let mut stack: Vec<XmlElement> = Vec::new();
     let mut starts = Vec::new();
+    let mut bookmarks_below: Vec<bool> = Vec::new();
     let mut paragraphs = 0u32;
     let mut local_names = false;
     let mut number = |mut element: XmlElement, ancestors: &[XmlElement]| {
+        let namespace = |prefix: &str| {
+            let declaration = format!("xmlns:{prefix}");
+            std::iter::once(&element)
+                .chain(ancestors.iter().rev())
+                .find_map(|scope| scope.attributes.get(&declaration))
+                .map(String::as_str)
+        };
         if element.name == "w:p" {
-            element.paragraph_ordinal = Some(paragraphs);
-            paragraphs += 1;
             element.para_id_attribute = crate::paragraph_identity::word_para_id_name(
                 element.attributes.keys().map(String::as_str),
-                |prefix| {
-                    let declaration = format!("xmlns:{prefix}");
-                    std::iter::once(&element)
-                        .chain(ancestors.iter().rev())
-                        .find_map(|scope| scope.attributes.get(&declaration))
-                        .map(String::as_str)
-                },
+                namespace,
             )
             .map(str::to_owned);
+            element.paragraph_ordinal = Some(paragraphs);
+            paragraphs += 1;
+        } else if element.name == "w:contextualSpacing"
+            && !element.attributes.contains_key("w:val")
+            && namespace("w").is_none_or(|uri| is_wordprocessing(Some(uri)))
+        {
+            let alias = element.attributes.keys().position(|key| {
+                key.strip_suffix(":val")
+                    .is_some_and(|prefix| is_wordprocessing(namespace(prefix)))
+            });
+            if let Some(index) = alias {
+                let (_, value) = element.attributes.shift_remove_index(index).unwrap();
+                element
+                    .attributes
+                    .shift_insert(index, "w:val".into(), value);
+            }
         }
         element
     };
@@ -1400,6 +1523,7 @@ pub(crate) fn parse_xml_strict(
                 let element = number(element, &stack);
                 stack.push(element);
                 starts.push(offset);
+                bookmarks_below.push(false);
             }
             Event::Empty(start) => {
                 if stack.len() + 1 > budget.limits.max_xml_depth {
@@ -1412,7 +1536,11 @@ pub(crate) fn parse_xml_strict(
                 scope_name_matching(&mut element, &mut stack, &mut local_names);
                 let mut element = number(element, &stack);
                 retain_bookmark_xml(&mut element, xml, offset, reader.buffer_position() as usize);
-                retain_replayed_namespace_aliases(&mut element, &stack, part, budget)?;
+                let holds = is_bookmark_boundary(&element);
+                retain_replayed_namespace_aliases(&mut element, &stack, holds, part, budget)?;
+                if let Some(parent) = bookmarks_below.last_mut() {
+                    *parent |= holds;
+                }
                 append_element(element, &mut stack, &mut roots, part)?;
             }
             Event::End(_) => {
@@ -1422,8 +1550,12 @@ pub(crate) fn parse_xml_strict(
                     message: "unexpected closing element".to_owned(),
                 })?;
                 let start = starts.pop().unwrap();
+                let holds = bookmarks_below.pop().unwrap() || is_bookmark_boundary(&element);
                 retain_bookmark_xml(&mut element, xml, start, reader.buffer_position() as usize);
-                retain_replayed_namespace_aliases(&mut element, &stack, part, budget)?;
+                retain_replayed_namespace_aliases(&mut element, &stack, holds, part, budget)?;
+                if let Some(parent) = bookmarks_below.last_mut() {
+                    *parent |= holds;
+                }
                 append_element(element, &mut stack, &mut roots, part)?;
             }
             Event::Text(text) => {
@@ -1559,9 +1691,14 @@ pub(crate) fn canonical_namespace(prefix: &str) -> Option<&'static str> {
         .map(|standard| standard.transitional)
 }
 
+fn is_bookmark_boundary(element: &XmlElement) -> bool {
+    matches!(element.local_name(), "bookmarkStart" | "bookmarkEnd")
+}
+
 fn retain_replayed_namespace_aliases(
     element: &mut XmlElement,
     ancestors: &[XmlElement],
+    holds_bookmark: bool,
     part: &str,
     budget: &mut ParseBudget<'_>,
 ) -> Result<(), ParseError> {
@@ -1575,6 +1712,10 @@ fn retain_replayed_namespace_aliases(
     {
         return retain_bookmark_bindings(element, ancestors, part, budget);
     }
+    if element.matches_name("w", "ffData") {
+        normalize_form_field_data(element, ancestors);
+    }
+    let form_data = element.name == "w:ffData";
     let row = element.name == "w:tr" && !element.attributes.is_empty();
     let smart_art =
         element.local_name() == "drawing" && crate::smart_art::is_smart_art_drawing(element);
@@ -1583,7 +1724,8 @@ fn retain_replayed_namespace_aliases(
             child.local_name() == "drawing" && crate::smart_art::is_smart_art_drawing(child)
         });
     let drawing = matches!(element.local_name(), "drawing" | "AlternateContent");
-    let bookmarked_drawing = drawing && crate::text_box::has_bookmarked_text_box(element);
+    let bookmarked_drawing =
+        drawing && holds_bookmark && crate::text_box::has_bookmarked_text_box(element);
     let text_box_drawing =
         drawing && !bookmarked_drawing && crate::text_box::contains_text_box(element);
     if !row
@@ -1592,6 +1734,7 @@ fn retain_replayed_namespace_aliases(
         && !bookmarked_drawing
         && !text_box_drawing
         && !matches!(element.local_name(), "pict" | "object")
+        && !form_data
     {
         return Ok(());
     }
@@ -1600,7 +1743,9 @@ fn retain_replayed_namespace_aliases(
         for (name, value) in &ancestor.attributes {
             if name == "xmlns" || name.starts_with("xmlns:") {
                 let prefix = name.strip_prefix("xmlns:").unwrap_or("");
-                if canonical_namespace(prefix) == Some(value.as_str()) {
+                if canonical_namespace(prefix) == Some(value.as_str())
+                    || (form_data && prefix == "w" && is_wordprocessing(Some(value.as_str())))
+                {
                     bindings.shift_remove(name.as_str());
                 } else {
                     bindings.insert(name.as_str(), value.as_str());
@@ -1649,6 +1794,12 @@ fn retain_replayed_namespace_aliases(
             {
                 used_prefixes.insert(prefix.to_owned());
             }
+            if form_data
+                && !name.starts_with("xmlns")
+                && let Some(prefix) = value_prefix(value)
+            {
+                used_prefixes.insert(prefix.to_owned());
+            }
         }
         if !row {
             pending.extend(
@@ -1684,6 +1835,143 @@ fn retain_replayed_namespace_aliases(
         element.attributes.insert(name.to_owned(), value.to_owned());
     }
     Ok(())
+}
+
+fn namespace_declaration<'a>(
+    (name, value): (&'a String, &'a String),
+) -> Option<(&'a str, &'a str)> {
+    match name.strip_prefix("xmlns") {
+        Some("") => Some(("", value.as_str())),
+        Some(rest) => rest
+            .strip_prefix(':')
+            .map(|prefix| (prefix, value.as_str())),
+        None => None,
+    }
+}
+
+fn is_wordprocessing(namespace: Option<&str>) -> bool {
+    namespace.is_some_and(|namespace| {
+        namespace == namespaces::W || strict_namespace(namespaces::W) == Some(namespace)
+    })
+}
+
+fn resolve<'a>(scope: &[(&'a str, &'a str)], prefix: &str) -> Option<&'a str> {
+    scope
+        .iter()
+        .rev()
+        .find(|(declared, _)| *declared == prefix)
+        .map(|(_, namespace)| *namespace)
+}
+
+fn declares_foreign_w(element: &XmlElement) -> bool {
+    element
+        .attributes
+        .get("xmlns:w")
+        .is_some_and(|namespace| !is_wordprocessing(Some(namespace.as_str())))
+        || element.child_elements().any(declares_foreign_w)
+}
+
+/// Rewrites a kept `w:ffData` to the `w` prefix and drops its own WordprocessingML declarations.
+fn normalize_form_field_data(element: &mut XmlElement, ancestors: &[XmlElement]) {
+    let scope: Vec<(&str, &str)> = ancestors
+        .iter()
+        .flat_map(|ancestor| ancestor.attributes.iter())
+        .filter_map(namespace_declaration)
+        .collect();
+    let own: Vec<(&str, &str)> = scope
+        .iter()
+        .copied()
+        .chain(element.attributes.iter().filter_map(namespace_declaration))
+        .collect();
+    if !is_wordprocessing(resolve(&scope, "w"))
+        || !is_wordprocessing(resolve(&own, element.namespace_prefix().unwrap_or("")))
+        || declares_foreign_w(element)
+    {
+        return;
+    }
+    let mut scope: Vec<(String, String)> = scope
+        .into_iter()
+        .map(|(prefix, namespace)| (prefix.to_owned(), namespace.to_owned()))
+        .collect();
+    let mut kept = std::collections::HashSet::new();
+    collect_value_prefixes(element, &mut kept);
+    rename_wordprocessing_names(element, &mut scope, &kept);
+}
+
+/// The prefix an attribute value names a QName with, as `xsi:type="q:CT_FFData"` does.
+fn value_prefix(value: &str) -> Option<&str> {
+    let (prefix, _) = value.split_once(':')?;
+    let qualified = !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    qualified.then_some(prefix)
+}
+
+fn collect_value_prefixes(element: &XmlElement, prefixes: &mut std::collections::HashSet<String>) {
+    for (name, value) in &element.attributes {
+        if namespace_declaration((name, value)).is_none()
+            && let Some(prefix) = value_prefix(value)
+        {
+            prefixes.insert(prefix.to_owned());
+        }
+    }
+    for child in element.child_elements() {
+        collect_value_prefixes(child, prefixes);
+    }
+}
+
+fn bound_to_wordprocessing(scope: &[(String, String)], prefix: &str) -> bool {
+    is_wordprocessing(
+        scope
+            .iter()
+            .rev()
+            .find(|(declared, _)| declared == prefix)
+            .map(|(_, namespace)| namespace.as_str()),
+    )
+}
+
+fn rename_wordprocessing_names(
+    element: &mut XmlElement,
+    scope: &mut Vec<(String, String)>,
+    kept: &std::collections::HashSet<String>,
+) {
+    let declared = scope.len();
+    scope.extend(
+        element
+            .attributes
+            .iter()
+            .filter_map(namespace_declaration)
+            .map(|(prefix, namespace)| (prefix.to_owned(), namespace.to_owned())),
+    );
+    let current: &[(String, String)] = scope;
+    if bound_to_wordprocessing(current, element.namespace_prefix().unwrap_or("")) {
+        element.name = format!("w:{}", element.local_name());
+    }
+    element.attributes = std::mem::take(&mut element.attributes)
+        .into_iter()
+        .filter(|(name, value)| match namespace_declaration((name, value)) {
+            Some((prefix, namespace)) => {
+                !is_wordprocessing(Some(namespace)) || kept.contains(prefix)
+            }
+            None => true,
+        })
+        .map(|(name, value)| {
+            let renamed = name
+                .split_once(':')
+                .filter(|(prefix, _)| {
+                    !matches!(*prefix, "xml" | "xmlns") && bound_to_wordprocessing(current, prefix)
+                })
+                .map(|(_, local)| format!("w:{local}"));
+            (renamed.unwrap_or(name), value)
+        })
+        .collect();
+    for child in &mut element.children {
+        if let XmlNode::Element(child) = child {
+            rename_wordprocessing_names(child, scope, kept);
+        }
+    }
+    scope.truncate(declared);
 }
 
 /// Records, beside the exact source slice, the bindings a block bookmark needs
@@ -1971,9 +2259,9 @@ pub fn namespace_prefix(name: &str) -> Option<&str> {
     name.split_once(':').map(|(prefix, _)| prefix)
 }
 
-/// Parse integer twips or an OOXML universal measure into whole twips.
+/// Parse twips or an OOXML universal measure into whole twips.
 pub(crate) fn parse_twips_measure(value: &str, signed: bool) -> Option<f64> {
-    let value = value.trim_matches([' ', '\t', '\r', '\n']);
+    let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
     let unit = [
         ("mm", 1440.0 / 25.4),
         ("cm", 1440.0 / 2.54),
@@ -1983,8 +2271,16 @@ pub(crate) fn parse_twips_measure(value: &str, signed: bool) -> Option<f64> {
         ("pi", 240.0),
     ]
     .into_iter()
-    .find_map(|(suffix, scale)| value.strip_suffix(suffix).map(|number| (number, scale)));
+    .find_map(|(suffix, scale)| trimmed.strip_suffix(suffix).map(|number| (number, scale)));
     let Some((number, scale)) = unit else {
+        let value = if let Some((integer, fraction)) = trimmed.split_once('.') {
+            if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            integer
+        } else {
+            trimmed
+        };
         let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
@@ -2133,6 +2429,38 @@ mod tests {
     }
 
     #[test]
+    fn contextual_spacing_reads_only_word_val_aliases_in_scope() {
+        for uri in [namespaces::W, strict_namespace(namespaces::W).unwrap()] {
+            let xml = format!(
+                r#"<w:pPr xmlns:x="{uri}">
+                    <w:contextualSpacing x:val="0"/>
+                    <w:contextualSpacing x:val="off"></w:contextualSpacing>
+                    <w:contextualSpacing xmlns:x="urn:other" x:val="0"/>
+                    <w:contextualSpacing w:val="1" x:val="0"/>
+                    <w:contextualSpacing xmlns:w="urn:other" x:val="0"/>
+                    <w:contextualSpacing xmlns:w="{uri}" x:val="0"/>
+                    <w:keepNext x:val="0"/>
+                    <w:pPr xmlns:x="urn:other">
+                        <w:contextualSpacing x:val="0"/>
+                        <w:contextualSpacing xmlns:x="{uri}" x:val="0"/>
+                    </w:pPr>
+                </w:pPr>"#
+            );
+            let doc = parse(&xml).unwrap();
+            let root = doc.root().unwrap();
+            let flags = |parent: &XmlElement| {
+                parent
+                    .children_named("w", "contextualSpacing")
+                    .map(|child| child.parse_boolean("w"))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flags(root), [false, false, true, true, true, false]);
+            assert!(root.child("w", "keepNext").unwrap().parse_boolean("w"));
+            assert_eq!(flags(root.child("w", "pPr").unwrap()), [true, false]);
+        }
+    }
+
+    #[test]
     fn parses_boolean_attributes() {
         let doc = parse(
             r#"<w:spacing w:beforeAutospacing=" On " w:afterAutospacing="off" invalid="garbage"/>"#,
@@ -2165,6 +2493,11 @@ mod tests {
             ("1440", 1440.0),
             ("+1440", 1440.0),
             (" \t1440\r\n", 1440.0),
+            ("0.5", 0.0),
+            (" 1.5", 1.0),
+            ("1.5 ", 1.0),
+            ("  1.5 ", 1.0),
+            ("+1.5", 1.0),
             (" 10mm ", 567.0),
             ("0.5pt", 10.0),
             ("0mm", 0.0),
@@ -2173,6 +2506,10 @@ mod tests {
         }
         assert_eq!(parse_twips_measure("-720", true), Some(-720.0));
         assert_eq!(parse_twips_measure("-720", false), None);
+        assert_eq!(parse_twips_measure("+720.5", true), Some(720.0));
+        assert_eq!(parse_twips_measure("+720.5", false), Some(720.0));
+        assert_eq!(parse_twips_measure("-0.5", false), None);
+        assert_eq!(parse_twips_measure("-0.5", true), Some(0.0));
         assert_eq!(parse_twips_measure("-1.25cm", true), Some(-709.0));
         for value in [
             "",
@@ -2186,7 +2523,6 @@ mod tests {
             "10PT",
             "10mmjunk",
             "10 mm",
-            "0.5",
             "NaN",
             "Infinity",
             "--1pt",
@@ -2198,6 +2534,25 @@ mod tests {
             parse_twips_measure(&format!("{}in", "9".repeat(310)), true),
             None
         );
+    }
+
+    #[test]
+    fn decimal_twips_keep_integer_magnitude_limits() {
+        for length in [400, 10_000] {
+            let value = format!("{}.5", "9".repeat(length));
+            assert_eq!(parse_twips_measure(&value, true), None);
+            assert_eq!(parse_twips_measure(&value, false), None);
+        }
+        let value = format!("850.{}", "9".repeat(10_000));
+        for signed in [false, true] {
+            assert_eq!(parse_twips_measure(&value, signed), Some(850.0));
+            assert_eq!(parse_twips_measure(&format!("{value}x"), signed), None);
+        }
+        let max = format!("{}.99", u64::MAX);
+        assert_eq!(parse_twips_measure(&max, false), Some(u64::MAX as f64));
+        let overflow = "18446744073709551616.5";
+        assert_eq!(parse_twips_measure(overflow, false), None);
+        assert_eq!(parse_twips_measure(overflow, true), Some(2_f64.powi(64)));
     }
 
     #[test]
@@ -2727,5 +3082,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn budget_clones_share_preview_connector_captures() {
+        let limits = ParseLimits::default();
+        let mut budget = ParseBudget::new(&limits);
+        budget.preview_connectors = Some(Default::default());
+        let shape = crate::shape::Shape::empty("bentConnector2".to_owned(), Default::default());
+        let guides = || vec![(Vec::new(), "bentConnector2".to_owned(), Default::default())];
+        budget.connector_story("word/header1.xml", None);
+        budget.record_connector(&shape, guides());
+
+        let checkpoint = budget.clone();
+        budget.connector_story("word/footer1.xml", None);
+        budget.record_connector(&shape, guides());
+        assert!(format!("{:?}", checkpoint.preview_connectors).contains("word/footer1.xml"));
     }
 }

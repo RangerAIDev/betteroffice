@@ -13,10 +13,12 @@ use xlsx_model::{
 };
 
 use crate::formula::SharedFormulas;
+use crate::merges::normalize_merges;
 use crate::styles::parse_stylesheet;
+use crate::table_style::TableStyleInfo;
 use crate::xml::{
-    attr, collect_text, find_part, local_name, next_event, reader, resolve_entity,
-    resolve_part_path, xml_err,
+    PartNames, attr, collect_text, find_part, local_name, next_event, reader, resolve_entity,
+    resolve_part_name, resolve_part_path, xml_err,
 };
 use crate::{
     MAX_CELLS, MAX_COL_STYLES, MAX_DEFINED_NAME_BYTES, MAX_HYPERLINKS, MAX_ROW_STYLES,
@@ -42,7 +44,8 @@ pub(crate) struct IndexedWorkbook {
     pub(crate) workbook: Workbook,
     pub(crate) active_sheet: SheetId,
     pub(crate) shared_string_cells: Vec<SharedStringCells>,
-    pub(crate) cell_facts: Vec<SourceCellFacts>,
+    pub(crate) cell_facts: Vec<WorksheetCellFacts>,
+    pub(crate) table_parts: Vec<String>,
     pub(crate) legacy_dimensions: Vec<LegacySheetDimensions>,
     /// The style table releases that needed an explicit `applyX` flag read,
     /// present only when it differs. A legacy collaboration fingerprint is the
@@ -69,6 +72,14 @@ pub struct LegacySheetDimensions {
 pub(crate) fn parse_workbook_indexed(
     parts: &[(String, Vec<u8>)],
 ) -> Result<IndexedWorkbook, ParseError> {
+    parse_workbook_indexed_subset(parts, None, false)
+}
+
+pub(crate) fn parse_workbook_indexed_subset(
+    parts: &[(String, Vec<u8>)],
+    included: Option<&BTreeSet<usize>>,
+    implicit_default_style: bool,
+) -> Result<IndexedWorkbook, ParseError> {
     let wb_xml = find_part(parts, "xl/workbook.xml")
         .ok_or_else(|| ParseError::MissingPart("xl/workbook.xml".into()))?;
     let meta = parse_workbook_xml(wb_xml)?;
@@ -76,13 +87,13 @@ pub(crate) fn parse_workbook_indexed(
     let wb_rels = find_part(parts, "xl/_rels/workbook.xml.rels");
     let rels = wb_rels.map(parse_rels).transpose()?.unwrap_or_default();
 
-    let (shared_strings, rich_shared_strings) =
-        match typed_part(parts, wb_rels, "sharedStrings", "xl/sharedStrings.xml")? {
-            Some(bytes) => parse_shared_strings(bytes)?,
-            None => Default::default(),
-        };
-    let styles_bytes = typed_part(parts, wb_rels, "styles", "xl/styles.xml")?;
-    let theme_bytes = typed_part(parts, wb_rels, "theme", "xl/theme/theme1.xml")?;
+    let [strings_path, styles_path, theme_path] = workbook_style_and_string_paths(wb_rels)?;
+    let (shared_strings, rich_shared_strings) = match find_part(parts, &strings_path) {
+        Some(bytes) => parse_shared_strings(bytes)?,
+        None => Default::default(),
+    };
+    let styles_bytes = find_part(parts, &styles_path);
+    let theme_bytes = find_part(parts, &theme_path);
     let (mut styles, legacy_styles) = parse_stylesheet(styles_bytes, theme_bytes)?;
 
     let mut sheets = Vec::with_capacity(meta.sheets.len());
@@ -94,6 +105,13 @@ pub(crate) fn parse_workbook_indexed(
     for (idx, entry) in meta.sheets.iter().enumerate() {
         xlsx_model::progress::pulse();
         let relationship = entry.rid.as_deref().and_then(|rid| rels.get(rid));
+        if included.is_some_and(|included| !included.contains(&idx)) {
+            sheets.push(Sheet::new(&entry.name));
+            shared_string_cells.push(SharedStringCells::new());
+            cell_facts.push(WorksheetCellFacts::default());
+            legacy_dimensions.push(LegacySheetDimensions::default());
+            continue;
+        }
         if relationship.is_some_and(|relationship| !relationship.is_worksheet()) {
             let mut sheet = Sheet::new(&entry.name);
             if let Some(path) = relationship
@@ -104,7 +122,7 @@ pub(crate) fn parse_workbook_indexed(
             }
             sheets.push(sheet);
             shared_string_cells.push(SharedStringCells::new());
-            cell_facts.push(SourceCellFacts::default());
+            cell_facts.push(WorksheetCellFacts::default());
             legacy_dimensions.push(LegacySheetDimensions::default());
             continue;
         }
@@ -116,7 +134,7 @@ pub(crate) fn parse_workbook_indexed(
             .unwrap_or_default();
         let mut indices = SharedStringCells::new();
         let mut legacy = LegacySheetDimensions::default();
-        let mut facts = SourceCellFacts::default();
+        let mut facts = WorksheetCellFacts::default();
         let mut sheet = parse_worksheet(
             &entry.name,
             bytes,
@@ -128,14 +146,18 @@ pub(crate) fn parse_workbook_indexed(
             &styles.dxfs,
         )?;
         sheet.charts = crate::chart::parse_sheet_charts(parts, &path, &mut declined_parts)?;
-        collect_tables(parts, &path, &sheet_rels, SheetId(idx as u32), &mut tables)?;
+        if included.is_none() {
+            collect_tables(parts, &path, &sheet_rels, SheetId(idx as u32), &mut tables)?;
+        }
         sheets.push(sheet);
         shared_string_cells.push(indices);
         cell_facts.push(facts);
         legacy_dimensions.push(legacy);
     }
 
-    if styles.cell_xfs.is_empty() && references_zero_style(&sheets) {
+    let (table_parts, tables) = tables.into_iter().unzip();
+    let tables = crate::table_style::resolve_tables(tables, styles_bytes, &styles)?;
+    if styles.cell_xfs.is_empty() && (implicit_default_style || references_zero_style(&sheets)) {
         styles.cell_xfs.push(xlsx_model::Xf::default());
     }
     Ok(IndexedWorkbook {
@@ -143,6 +165,7 @@ pub(crate) fn parse_workbook_indexed(
             sheets,
             date_system: meta.date_system,
             full_precision: meta.full_precision,
+            iterate: meta.iterate,
             defined_names: meta.defined_names,
             shared_strings,
             styles,
@@ -151,6 +174,7 @@ pub(crate) fn parse_workbook_indexed(
         active_sheet: meta.active_sheet,
         shared_string_cells,
         cell_facts,
+        table_parts,
         legacy_dimensions,
         legacy_styles,
         declined_parts,
@@ -181,9 +205,19 @@ fn references_zero_style(sheets: &[Sheet]) -> bool {
     })
 }
 
+pub(crate) fn workbook_style_and_string_paths(
+    wb_rels: Option<&[u8]>,
+) -> Result<[String; 3], ParseError> {
+    Ok([
+        typed_part_name(wb_rels, "sharedStrings", "xl/sharedStrings.xml")?,
+        styles_part_name(wb_rels)?,
+        typed_part_name(wb_rels, "theme", "xl/theme/theme1.xml")?,
+    ])
+}
+
 /// resolve an optional part by relationship type suffix, falling back to
 /// excel's conventional path when the rels are absent or lack the type.
-fn typed_part<'a>(
+pub(crate) fn typed_part<'a>(
     parts: &'a [(String, Vec<u8>)],
     wb_rels: Option<&[u8]>,
     type_suffix: &str,
@@ -215,12 +249,11 @@ fn typed_part_name(
 /// `/{type_suffix}`.
 fn rel_target_by_type(data: &[u8], type_suffix: &str) -> Result<Option<String>, ParseError> {
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let needle = format!("/{type_suffix}");
 
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
             Event::Start(e) if local_name(&e) == b"Relationship" => {
                 if let (Some(ty), Some(target)) = (attr(&e, b"Type")?, attr(&e, b"Target")?)
                     && ty.ends_with(&needle)
@@ -273,6 +306,7 @@ fn check_workbook_root(e: &quick_xml::events::BytesStart) -> Result<(), ParseErr
 
 struct WorkbookMeta {
     full_precision: bool,
+    iterate: bool,
     date_system: DateSystem,
     active_sheet: SheetId,
     sheets: Vec<SheetEntry>,
@@ -286,12 +320,26 @@ pub fn workbook_full_precision(data: &[u8]) -> Result<bool, ParseError> {
     parse_workbook_xml(data).map(|meta| meta.full_precision)
 }
 
+/// whether the workbook requests iterative calculation.
+pub fn workbook_iterate(data: &[u8]) -> Result<bool, ParseError> {
+    parse_workbook_xml(data).map(|meta| meta.iterate)
+}
+
+/// the workbook's full precision and iterate settings.
+pub fn workbook_calculation_settings(data: &[u8]) -> Result<(bool, bool), ParseError> {
+    parse_workbook_xml(data).map(|meta| (meta.full_precision, meta.iterate))
+}
+
+pub(crate) fn workbook_defined_names(data: &[u8]) -> Result<Vec<DefinedName>, ParseError> {
+    parse_workbook_xml(data).map(|meta| meta.defined_names)
+}
+
 fn parse_workbook_xml(data: &[u8]) -> Result<WorkbookMeta, ParseError> {
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut date_system = DateSystem::V1900;
     let mut full_precision = true;
+    let mut iterate = false;
     let mut active_sheet = None;
     let mut sheets_depth = None;
     let mut sheets = Vec::new();
@@ -299,7 +347,7 @@ fn parse_workbook_xml(data: &[u8]) -> Result<WorkbookMeta, ParseError> {
     let mut defined_name_bytes = 0usize;
 
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
             Event::Start(e) if depth == 1 => check_workbook_root(&e)?,
             Event::Start(e) => match local_name(&e).as_slice() {
                 // the save rewrites the root's `sheets` child, so only it lists sheets
@@ -307,6 +355,7 @@ fn parse_workbook_xml(data: &[u8]) -> Result<WorkbookMeta, ParseError> {
                 b"calcPr" if depth == 2 => {
                     full_precision = attr(&e, b"fullPrecision")?
                         .is_none_or(|value| !matches!(value.as_str(), "0" | "false"));
+                    iterate = attr(&e, b"iterate")?.as_deref().is_some_and(is_truthy);
                 }
                 b"workbookPr" => {
                     if let Some(v) = attr(&e, b"date1904")?
@@ -334,7 +383,7 @@ fn parse_workbook_xml(data: &[u8]) -> Result<WorkbookMeta, ParseError> {
                         .and_then(|value| value.parse::<u32>().ok())
                         .map(SheetId);
                     let hidden = attr(&e, b"hidden")?.is_some_and(|value| is_truthy(&value));
-                    let formula = collect_text(&mut reader, &mut buf, &mut depth)?;
+                    let formula = collect_text(&mut reader, &mut depth)?;
                     let defined = DefinedName {
                         name,
                         formula,
@@ -362,6 +411,7 @@ fn parse_workbook_xml(data: &[u8]) -> Result<WorkbookMeta, ParseError> {
     }
     Ok(WorkbookMeta {
         full_precision,
+        iterate,
         date_system,
         active_sheet: active_sheet.unwrap_or(SheetId(0)),
         sheets,
@@ -395,12 +445,11 @@ impl Relationship {
 /// map relationship id -> relationship metadata from a `.rels` part.
 fn parse_rels(data: &[u8]) -> Result<BTreeMap<String, Relationship>, ParseError> {
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut map = BTreeMap::new();
 
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
             Event::Start(e) if local_name(&e) == b"Relationship" => {
                 if let (Some(id), Some(target)) = (attr(&e, b"Id")?, attr(&e, b"Target")?) {
                     let kind = attr(&e, b"Type")?;
@@ -423,6 +472,8 @@ fn parse_rels(data: &[u8]) -> Result<BTreeMap<String, Relationship>, ParseError>
     Ok(map)
 }
 
+type ParsedTable = (Table, Option<TableStyleInfo>);
+
 /// Read every `table` relationship of one worksheet into the model. A part that
 /// is absent or lacks a usable `ref`/name is skipped: it stays preserved on the
 /// package either way, and a structured reference to it reports `#REF!`.
@@ -431,14 +482,18 @@ fn collect_tables(
     worksheet_path: &str,
     sheet_rels: &BTreeMap<String, Relationship>,
     sheet: SheetId,
-    out: &mut Vec<Table>,
+    out: &mut Vec<(String, ParsedTable)>,
 ) -> Result<(), ParseError> {
     let base = worksheet_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut seen = PartNames::default();
     for relationship in sheet_rels.values() {
         if relationship.external || !relationship.is_table() {
             continue;
         }
-        let path = resolve_part_path(base, &relationship.target);
+        let path = resolve_part_name(base, &relationship.target);
+        if !seen.push(path.clone()) {
+            continue;
+        }
         let Some(bytes) = find_part(parts, &path) else {
             continue;
         };
@@ -446,22 +501,43 @@ fn collect_tables(
             if out.len() >= MAX_TABLES {
                 return Err(ParseError::Malformed("table count exceeded cap".into()));
             }
-            out.push(table);
+            out.push((path, table));
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Table parts parsed since the last call.
+#[cfg(test)]
+pub(crate) fn take_table_parses() -> usize {
+    TABLE_PARSES.replace(0)
+}
+
+struct TableAlternate {
+    depth: usize,
+    column_count: usize,
+    branch: bool,
+}
+
 /// One `xl/tables/tableN.xml` part. `headerRowCount` defaults to 1 and
 /// `totalsRowCount` to 0, both clamped to the rows the `ref` actually spans.
-fn parse_table(data: &[u8], sheet: SheetId) -> Result<Option<Table>, ParseError> {
+fn parse_table(data: &[u8], sheet: SheetId) -> Result<Option<ParsedTable>, ParseError> {
+    #[cfg(test)]
+    TABLE_PARSES.set(TABLE_PARSES.get() + 1);
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut table: Option<Table> = None;
+    let mut style = None;
+    let mut alternates: Vec<TableAlternate> = Vec::new();
+    let mut columns = None;
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
-            Event::Start(e) if local_name(&e) == b"table" && table.is_none() => {
+        match next_event(&mut reader, &mut depth)? {
+            Event::Start(e) if depth == 1 && local_name(&e) == b"table" => {
                 let Some(reference) = attr(&e, b"ref")? else {
                     return Ok(None);
                 };
@@ -481,24 +557,65 @@ fn parse_table(data: &[u8], sheet: SheetId) -> Result<Option<Table>, ParseError>
                     header_rows,
                     totals_rows,
                     columns: Vec::new(),
+                    style: Vec::new(),
                 });
             }
-            Event::Start(e) if local_name(&e) == b"tableColumn" => {
-                if let Some(table) = table.as_mut() {
-                    if table.columns.len() >= MAX_TABLE_COLUMNS {
-                        return Err(ParseError::Malformed(
-                            "table column count exceeded cap".into(),
-                        ));
+            Event::Start(e) if local_name(&e) == b"tableStyleInfo" && table.is_some() => {
+                style = TableStyleInfo::parse(&e)?;
+            }
+            Event::Start(e) => {
+                let Some(table) = table.as_mut() else {
+                    continue;
+                };
+                let name = e.local_name();
+                if let Some(alternate) = alternates.last_mut() {
+                    if depth == alternate.depth + 1 {
+                        alternate.branch = table.columns.len() == alternate.column_count
+                            && matches!(name.as_ref(), b"Choice" | b"Fallback");
+                        continue;
                     }
-                    let name = attr(&e, b"name")?.unwrap_or_default();
-                    table.columns.push(unescape_name(&name));
+                    if !alternate.branch {
+                        continue;
+                    }
+                }
+                let table_depth = depth - 2 * alternates.len();
+                match (table_depth, name.as_ref()) {
+                    (2, b"tableColumns") => columns = Some(depth),
+                    (2 | 3, b"AlternateContent") if table_depth == 2 || columns.is_some() => {
+                        alternates.push(TableAlternate {
+                            depth,
+                            column_count: table.columns.len(),
+                            branch: false,
+                        });
+                    }
+                    (3, b"tableColumn") if columns.is_some() => {
+                        if table.columns.len() >= MAX_TABLE_COLUMNS {
+                            return Err(ParseError::Malformed(
+                                "table column count exceeded cap".into(),
+                            ));
+                        }
+                        let name = attr(&e, b"name")?.unwrap_or_default();
+                        table.columns.push(unescape_name(&name));
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                if columns == Some(depth + 1) {
+                    columns = None;
+                }
+                if alternates
+                    .last()
+                    .is_some_and(|alternate| alternate.depth == depth + 1)
+                {
+                    alternates.pop();
                 }
             }
             Event::Eof => break,
             _ => {}
         }
     }
-    Ok(table)
+    Ok(table.map(|table| (table, style)))
 }
 
 fn row_count_attr(
@@ -563,18 +680,17 @@ fn relationship_part_path(path: &str) -> String {
 /// noting which entries carried formatted runs.
 fn parse_shared_strings(data: &[u8]) -> Result<(Vec<String>, BTreeSet<usize>), ParseError> {
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut strings = Vec::new();
     let mut rich = BTreeSet::new();
 
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
             Event::Start(e) if local_name(&e) == b"si" => {
                 if strings.len() >= MAX_SHARED_STRINGS {
                     return Err(ParseError::TooManyStrings);
                 }
-                let (text, runs) = collect_string_item(&mut reader, &mut buf, &mut depth)?;
+                let (text, runs) = collect_string_item(&mut reader, &mut depth)?;
                 if runs {
                     rich.insert(strings.len());
                 }
@@ -587,38 +703,54 @@ fn parse_shared_strings(data: &[u8]) -> Result<(Vec<String>, BTreeSet<usize>), P
     Ok((strings, rich))
 }
 
-/// [`collect_text`] over a string item (`<si>` or `<is>`), and whether it holds `<r>` runs.
+/// [`collect_text`] over a string item (`<si>` or `<is>`) without its `<rPh>` phonetic text,
+/// and whether it holds `<r>` runs.
 fn collect_string_item(
     reader: &mut quick_xml::Reader<&[u8]>,
-    buf: &mut Vec<u8>,
     depth: &mut usize,
 ) -> Result<(String, bool), ParseError> {
     let target = *depth;
     let mut out = String::new();
     let mut runs = false;
     let mut text: Option<(usize, String)> = None;
+    let mut phonetic: Option<usize> = None;
     loop {
-        match next_event(reader, buf, depth)? {
-            Event::Start(e) => {
-                if *depth == target + 1 && local_name(&e) == b"r" {
+        match next_event(reader, depth)? {
+            Event::Start(e) if phonetic.is_none() => {
+                let name = local_name(&e);
+                if *depth == target + 1 && name == b"r" {
                     runs = true;
                 }
-                if text.is_none() && local_name(&e) == b"t" {
+                if name == b"rPh" {
+                    phonetic = Some(*depth);
+                } else if text.is_none() && name == b"t" {
                     text = Some((*depth, String::new()));
                 }
             }
-            Event::Text(t) => {
+            Event::Text(t) if phonetic.is_some() => {
+                t.xml10_content().map_err(xml_err)?;
+            }
+            Event::Text(t) if phonetic.is_none() => {
                 push_item_text(&mut text, &mut out, &t.xml10_content().map_err(xml_err)?)
             }
-            Event::CData(t) => {
+            Event::CData(t) if phonetic.is_some() => {
+                t.xml10_content().map_err(xml_err)?;
+            }
+            Event::CData(t) if phonetic.is_none() => {
                 push_item_text(&mut text, &mut out, &t.xml10_content().map_err(xml_err)?)
             }
-            Event::GeneralRef(r) => {
+            Event::GeneralRef(r) if phonetic.is_some() => {
+                resolve_entity(&r.decode().map_err(xml_err)?)?;
+            }
+            Event::GeneralRef(r) if phonetic.is_none() => {
                 let name = r.decode().map_err(xml_err)?;
                 push_item_text(&mut text, &mut out, &resolve_entity(&name)?);
             }
             Event::End(_) if *depth < target => break,
             Event::End(_) => {
+                if phonetic.is_some_and(|opened| *depth < opened) {
+                    phonetic = None;
+                }
                 if let Some((_, value)) = text.take_if(|(opened, _)| *depth < *opened) {
                     out.push_str(&unescape_name(&value));
                 }
@@ -644,16 +776,48 @@ fn push_item_text(text: &mut Option<(usize, String)>, out: &mut String, value: &
 pub struct SourceCellFacts {
     /// Formula cells written without a cached `<v>` result.
     pub uncached_formulas: BTreeSet<(u32, u32)>,
+    /// Cells with a formula or `t` type but no `<v>` text and no `t="inlineStr"` `<is>` text.
+    pub blank_results: BTreeSet<(u32, u32)>,
+    /// Whether an array formula's range was too large or malformed to keep.
+    pub dropped_array_ranges: bool,
     /// Inline strings authored with formatted runs, with the text the model keeps.
     pub rich_inline: BTreeMap<(u32, u32), String>,
-    /// Whether a formula cell sits inside `mc:AlternateContent`, where another
-    /// branch's cell can stand in for it in the model.
+    /// A formula read from a wrapped cell whose address can recur in another branch.
     pub alternate_formulas: bool,
+    pub alternate_cells: BTreeSet<(u32, u32)>,
+    pub alternate_rows: BTreeSet<u32>,
+    pub(crate) alternate_spans: Vec<crate::patch::AlternateSpan>,
+    pub(crate) non_inert_alternate: bool,
+    pub(crate) sheet_data_alternate_formulas: bool,
+    pub(crate) alternate_formula_texts: Vec<String>,
+}
+
+impl SourceCellFacts {
+    pub fn has_sheet_data_alternates(&self) -> bool {
+        self.non_inert_alternate || !self.alternate_spans.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorksheetCellFacts {
+    pub(crate) source: SourceCellFacts,
+    pub(crate) saved_scroll_cell: Option<CellRef>,
+    pub(crate) alternate_cells: BTreeSet<(u32, u32)>,
+    // The XML and model disagree about whether these cells hold a cache.
+    cache_presence_overrides: BTreeSet<(u32, u32)>,
+}
+
+impl WorksheetCellFacts {
+    pub(crate) fn has_cached_value(&self, at: CellRef, cell: Option<&Cell>) -> bool {
+        cell.is_some_and(|cell| cell.value != CellValue::Empty)
+            ^ self.cache_presence_overrides.contains(&(at.row, at.col))
+    }
 }
 
 /// in-progress cell state accumulated between a `<c>` start and its end.
 #[derive(Default)]
 struct CellBuild {
+    depth: usize,
     addr: Option<CellRef>,
     ty: Option<String>,
     style: Option<u32>,
@@ -661,6 +825,10 @@ struct CellBuild {
     inline_text: Option<String>,
     inline_runs: bool,
     formula: Option<String>,
+    /// Depth of an `mc:AlternateContent` directly under the cell.
+    alternate: Option<usize>,
+    /// Depth of that block's `mc:Fallback`, whose children are read as the cell's own.
+    fallback: Option<usize>,
 }
 
 /// parse one worksheet into a `Sheet`: cells (values, cached formulas, types),
@@ -673,11 +841,10 @@ fn parse_worksheet(
     relationships: &BTreeMap<String, Relationship>,
     shared_string_cells: &mut SharedStringCells,
     legacy: &mut LegacySheetDimensions,
-    facts: &mut SourceCellFacts,
+    facts: &mut WorksheetCellFacts,
     dxfs: &[DifferentialFormat],
 ) -> Result<Sheet, ParseError> {
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut sheet = Sheet::new(name);
     let mut cur_row: Option<u32> = None;
@@ -689,9 +856,56 @@ fn parse_worksheet(
     let mut columns = ColumnRuns::default();
     let mut shared_formulas = SharedFormulas::default();
     let mut alternate_depth: usize = 0;
+    let mut seen_view = false;
+    let mut in_sheet_views = false;
+    let mut seen_scroll_view = false;
+    let mut has_pane = false;
 
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
+            Event::Start(e) if cur.is_some() => {
+                let Some(c) = cur.as_mut() else {
+                    continue;
+                };
+                let name = local_name(&e);
+                if depth == c.depth + 1 {
+                    let alternate = name.as_slice() == b"AlternateContent";
+                    c.alternate = alternate.then_some(depth);
+                    c.fallback = None;
+                    if alternate {
+                        continue;
+                    }
+                }
+                if c.alternate.is_some_and(|at| depth == at + 1) {
+                    c.fallback = (name.as_slice() == b"Fallback").then_some(depth);
+                    continue;
+                }
+                let direct = depth == c.depth + 1;
+                if !direct && !c.fallback.is_some_and(|at| depth == at + 1) {
+                    continue;
+                }
+                match name.as_slice() {
+                    b"v" => c.value_text = Some(collect_text(&mut reader, &mut depth)?),
+                    b"f" => {
+                        let text = collect_text(&mut reader, &mut depth)?;
+                        if c.formula.is_some() && !direct {
+                            continue;
+                        }
+                        if let Some(origin) = c.addr {
+                            shared_formulas.record(&e, origin, &text)?;
+                            record_array_formula(&e, origin, &mut sheet, facts)?;
+                        }
+                        c.formula = Some(text);
+                        facts.source.alternate_formulas |= alternate_depth > 0;
+                    }
+                    b"is" => {
+                        let (text, runs) = collect_string_item(&mut reader, &mut depth)?;
+                        c.inline_text = Some(text);
+                        c.inline_runs = runs;
+                    }
+                    _ => {}
+                }
+            }
             Event::Start(e) => match local_name(&e).as_slice() {
                 b"row" => {
                     let row = match attr(&e, b"r")? {
@@ -736,42 +950,21 @@ fn parse_worksheet(
                             .map_err(|_| ParseError::Malformed(format!("bad cell ref {v:?}")))?,
                         None => CellRef::new(cur_row.unwrap_or(0), col_cursor),
                     };
+                    if alternate_depth > 0 {
+                        facts.alternate_cells.insert((addr.row, addr.col));
+                    }
                     col_cursor = addr.col;
                     let style = attr(&e, b"s")?.and_then(|v| v.parse::<u32>().ok());
                     cur = Some(CellBuild {
+                        depth,
                         addr: Some(addr),
                         ty: attr(&e, b"t")?,
                         style,
                         ..CellBuild::default()
                     });
                 }
-                b"v" => {
-                    let text = collect_text(&mut reader, &mut buf, &mut depth)?;
-                    if let Some(c) = cur.as_mut() {
-                        c.value_text = Some(text);
-                    }
-                }
-                b"f" => {
-                    let text = collect_text(&mut reader, &mut buf, &mut depth)?;
-                    let array_ref = array_formula_range(&e)?;
-                    if let Some(c) = cur.as_mut() {
-                        if let Some(origin) = c.addr {
-                            shared_formulas.record(&e, origin, &text)?;
-                            if let Some(range) = array_ref.filter(|range| range.contains(origin)) {
-                                sheet.set_array_formula(origin, range);
-                            }
-                        }
-                        c.formula = Some(text);
-                        facts.alternate_formulas |= alternate_depth > 0;
-                    }
-                }
-                b"AlternateContent" => alternate_depth += 1,
-                b"is" => {
-                    let (text, runs) = collect_string_item(&mut reader, &mut buf, &mut depth)?;
-                    if let Some(c) = cur.as_mut() {
-                        c.inline_text = Some(text);
-                        c.inline_runs = runs;
-                    }
+                b"AlternateContent" => {
+                    alternate_depth += 1;
                 }
                 b"mergeCell" => {
                     if let Some(r) = attr(&e, b"ref")? {
@@ -781,6 +974,7 @@ fn parse_worksheet(
                     }
                 }
                 b"pane" => {
+                    has_pane = true;
                     if sheet.freeze_pane.is_none() {
                         sheet.freeze_pane = parse_freeze_pane(&e)?;
                     }
@@ -810,10 +1004,35 @@ fn parse_worksheet(
                         base_col_width: attr(&e, b"baseColWidth")?
                             .and_then(|v| v.parse::<u32>().ok())
                             .filter(|w| f64::from(*w) <= MAX_COL_WIDTH_CHARS),
+                        ..sheet.format
                     };
+                }
+                b"sheetViews" if depth == 2 => in_sheet_views = true,
+                b"sheetView" => {
+                    if !seen_view {
+                        seen_view = true;
+                        sheet.format.hide_gridlines = attr(&e, b"showGridLines")?
+                            .is_some_and(|value| matches!(value.as_str(), "0" | "false"));
+                    }
+                    if in_sheet_views && depth == 3 && !seen_scroll_view {
+                        seen_scroll_view = true;
+                        facts.saved_scroll_cell = e
+                            .try_get_attribute(b"topLeftCell")
+                            .ok()
+                            .flatten()
+                            .and_then(|attribute| {
+                                let value = attribute
+                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()?;
+                                CellRef::parse_a1(&value).ok()
+                            })
+                            .filter(|cell| cell.row != 0 || cell.col != 0)
+                            .map(|cell| CellRef::new(cell.row, cell.col));
+                    }
                 }
                 _ => {}
             },
+            Event::End(_) if cur.as_ref().is_some_and(|cell| depth >= cell.depth) => {}
             Event::End(e) => {
                 let name = e.name();
                 match name.local_name().as_ref() {
@@ -831,13 +1050,19 @@ fn parse_worksheet(
                         col_cursor += 1;
                     }
                     b"row" => cur_row = None,
-                    b"AlternateContent" => alternate_depth = alternate_depth.saturating_sub(1),
+                    b"sheetViews" if depth == 1 => in_sheet_views = false,
+                    b"AlternateContent" => {
+                        alternate_depth = alternate_depth.saturating_sub(1);
+                    }
                     _ => {}
                 }
             }
             Event::Eof => break,
             _ => {}
         }
+    }
+    if has_pane {
+        facts.saved_scroll_cell = None;
     }
     shared_formulas.resolve(&mut sheet)?;
     normalize_merges(&mut sheet.merges);
@@ -859,13 +1084,12 @@ fn parse_auto_filter(data: &[u8]) -> Result<Option<xlsx_model::AutoFilter>, Pars
         return Ok(None);
     };
     let mut reader = reader(&source.bytes);
-    let mut buf = Vec::new();
     let mut depth = 0;
     let mut range = None;
     let mut filter_columns = Vec::new();
     let mut has_sort_state = false;
     loop {
-        match next_event(&mut reader, &mut buf, &mut depth)? {
+        match next_event(&mut reader, &mut depth)? {
             Event::Start(e) | Event::Empty(e) => match local_name(&e).as_slice() {
                 b"autoFilter" if range.is_none() => {
                     range = attr(&e, b"ref")?.and_then(|value| CellRange::parse_a1(&value).ok());
@@ -905,7 +1129,6 @@ fn parse_conditional_formats(
 ) -> Result<Vec<ConditionalFormatting>, ParseError> {
     let bom = crate::xml::utf8_bom_len(data);
     let mut reader = reader(data);
-    let mut buf = Vec::new();
     let mut depth = 0usize;
     let mut groups: Vec<ConditionalFormatting> = Vec::new();
     let mut group: Option<ConditionalFormatting> = None;
@@ -915,7 +1138,7 @@ fn parse_conditional_formats(
     let mut next_id = 1u64;
     loop {
         let before = bom + reader.buffer_position() as usize;
-        let event = next_event(&mut reader, &mut buf, &mut depth)?;
+        let event = next_event(&mut reader, &mut depth)?;
         let after = bom + reader.buffer_position() as usize;
         match event {
             Event::Start(e) if local_name(&e) == b"conditionalFormatting" && depth == 2 => {
@@ -979,7 +1202,9 @@ fn parse_conditional_formats(
                     rule.formulas.push(formula);
                 }
             }
-            Event::End(e) if e.name().local_name().as_ref() == b"cfRule" && rule.is_some() => {
+            Event::End(e)
+                if e.name().local_name().as_ref() == b"cfRule" && depth == 2 && rule.is_some() =>
+            {
                 let mut rule = rule.take().unwrap();
                 rule.raw_xml = std::str::from_utf8(&data[rule_start.min(after)..after])
                     .ok()
@@ -990,6 +1215,7 @@ fn parse_conditional_formats(
             }
             Event::End(e)
                 if e.name().local_name().as_ref() == b"conditionalFormatting"
+                    && depth == 1
                     && group.is_some() =>
             {
                 groups.push(group.take().unwrap());
@@ -1001,23 +1227,36 @@ fn parse_conditional_formats(
     Ok(groups)
 }
 
-/// the rectangle an `<f t="array" ref="...">` fills. anything malformed or
-/// larger than the spill limit is read as an ordinary formula.
-fn array_formula_range(
-    element: &quick_xml::events::BytesStart,
-) -> Result<Option<CellRange>, ParseError> {
-    if attr(element, b"t")?.as_deref() != Some("array") {
-        return Ok(None);
+/// The attribute `name` of the `<cfRule>` a rule's `raw_xml` holds.
+pub fn cf_rule_attribute(raw_xml: &str, name: &str) -> Option<String> {
+    let mut reader = reader(raw_xml.as_bytes());
+    let mut depth = 0;
+    match next_event(&mut reader, &mut depth).ok()? {
+        Event::Start(e) if local_name(&e) == b"cfRule" => attr(&e, name.as_bytes()).ok()?,
+        _ => None,
     }
-    let Some(reference) = attr(element, b"ref")? else {
-        return Ok(None);
-    };
-    let Ok(range) = CellRange::parse_a1(&reference) else {
-        return Ok(None);
-    };
-    let rows = u64::from(range.end.row - range.start.row) + 1;
-    let cols = u64::from(range.end.col - range.start.col) + 1;
-    Ok((rows * cols <= xlsx_model::MAX_SPILL_CELLS as u64).then_some(range))
+}
+
+fn record_array_formula(
+    element: &quick_xml::events::BytesStart,
+    origin: CellRef,
+    sheet: &mut Sheet,
+    facts: &mut WorksheetCellFacts,
+) -> Result<(), ParseError> {
+    if attr(element, b"t")?.as_deref() != Some("array") {
+        return Ok(());
+    }
+    let range = attr(element, b"ref")?.and_then(|reference| CellRange::parse_a1(&reference).ok());
+    if let Some(range) = range.filter(|range| {
+        let rows = u64::from(range.end.row - range.start.row) + 1;
+        let cols = u64::from(range.end.col - range.start.col) + 1;
+        rows * cols <= xlsx_model::MAX_SPILL_CELLS as u64 && range.contains(origin)
+    }) {
+        sheet.set_array_formula(origin, range);
+    } else {
+        facts.source.dropped_array_ranges = true;
+    }
+    Ok(())
 }
 
 fn parse_hyperlink(
@@ -1085,28 +1324,6 @@ fn frozen_count(value: Option<String>, limit: u32) -> u32 {
         .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
         .map(|value| value.min(f64::from(limit)) as u32)
         .unwrap_or(0)
-}
-
-fn normalize_merges(merges: &mut Vec<CellRange>) {
-    let mut index = 0;
-    while index < merges.len() {
-        let range = merges[index];
-        if merges[..index]
-            .iter()
-            .any(|kept| ranges_intersect(*kept, range))
-        {
-            merges.remove(index);
-        } else {
-            index += 1;
-        }
-    }
-}
-
-fn ranges_intersect(left: CellRange, right: CellRange) -> bool {
-    left.start.row <= right.end.row
-        && left.end.row >= right.start.row
-        && left.start.col <= right.end.col
-        && left.end.col >= right.start.col
 }
 
 /// apply a `<col>` width and style across its `[min, max]` span (clamped to
@@ -1183,20 +1400,34 @@ fn finalize_cell(
     sheet: &mut Sheet,
     columns: &ColumnRuns,
     shared_string_cells: &mut SharedStringCells,
-    facts: &mut SourceCellFacts,
+    facts: &mut WorksheetCellFacts,
 ) -> Result<(), ParseError> {
     let addr = match c.addr {
         Some(a) => a,
         None => return Ok(()),
     };
+    let key = (addr.row, addr.col);
     if c.formula.is_some() && c.value_text.is_none() && c.inline_text.is_none() {
-        facts.uncached_formulas.insert((addr.row, addr.col));
+        facts.source.uncached_formulas.insert(key);
+    }
+    let has_cache =
+        c.value_text.as_ref().is_some_and(|value| !value.is_empty()) || c.inline_text.is_some();
+    let cached = c
+        .value_text
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || (c.ty.as_deref() == Some("inlineStr")
+            && c.inline_text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty()));
+    if (c.formula.is_some() || c.ty.is_some()) && !cached {
+        facts.source.blank_results.insert(key);
     }
     if c.inline_runs
         && c.ty.as_deref() == Some("inlineStr")
         && let Some(text) = &c.inline_text
     {
-        facts.rich_inline.insert((addr.row, addr.col), text.clone());
+        facts.source.rich_inline.insert(key, text.clone());
     }
     let value = match c.ty.as_deref() {
         Some("s") => {
@@ -1256,7 +1487,18 @@ fn finalize_cell(
         }
         cell.style = Some(0);
     }
-    if cell != Cell::default() {
+    let retained = cell != Cell::default();
+    let cache_presence_differs = has_cache != (cell.value != CellValue::Empty);
+    if (cache_presence_differs || !facts.cache_presence_overrides.is_empty())
+        && (retained || sheet.cell(addr).is_none())
+    {
+        if cache_presence_differs {
+            facts.cache_presence_overrides.insert(key);
+        } else {
+            facts.cache_presence_overrides.remove(&key);
+        }
+    }
+    if retained {
         sheet.set_cell(addr, cell);
     }
     Ok(())

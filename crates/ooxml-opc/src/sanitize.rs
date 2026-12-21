@@ -955,7 +955,7 @@ fn sanitize_relationships(
                 if remove {
                     skip_depth = 1;
                 } else {
-                    write_start(&mut writer, start.into_owned(), false, path)?;
+                    write_start(&mut writer, start, false, path)?;
                 }
             }
             Event::Empty(start) => {
@@ -967,7 +967,7 @@ fn sanitize_relationships(
                         path,
                     );
                 if !remove {
-                    write_start(&mut writer, start.into_owned(), true, path)?;
+                    write_start(&mut writer, start, true, path)?;
                 }
             }
             Event::DocType(_) => return Err(format!("DTD is forbidden in {path}")),
@@ -1514,7 +1514,7 @@ fn neutralize_fields(
                 let output = if local == "fldSimple" {
                     neutralize_instruction_attribute(&reader, start, path)?
                 } else {
-                    start.into_owned()
+                    start
                 };
                 stack.push(local);
                 write_start(&mut writer, output, false, path)?;
@@ -1527,7 +1527,7 @@ fn neutralize_fields(
                 let output = if local.as_ref() == b"fldSimple" {
                     neutralize_instruction_attribute(&reader, start, path)?
                 } else {
-                    start.into_owned()
+                    start
                 };
                 write_start(&mut writer, output, true, path)?;
             }
@@ -3716,9 +3716,6 @@ mod tests {
 
     #[test]
     fn preserves_shipping_format_sanitizer_goldens() {
-        // Compared as parts, not container bytes: zip records the writing host in
-        // every central directory header, so the same output differs byte for byte
-        // between a Windows and a Unix build.
         for (format, source, expected) in [
             (
                 "docx",

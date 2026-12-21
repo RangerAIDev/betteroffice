@@ -4,12 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use betteroffice_fonts::catalog::catalog;
-use betteroffice_fonts::{BundledFontOptions, FontPack, FontSource, set_default_font_source};
+use betteroffice_fonts::{
+    BundledFontOptions, FontPack, FontSource, resolve_word_family_substitute,
+    set_default_font_source,
+};
 use pyo3::exceptions::{
     PyModuleNotFoundError, PyOSError, PyRuntimeError, PyRuntimeWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+
+pub mod host_font;
 
 const FONT_PACK_MODULE: &str = "betteroffice_fonts_packs";
 const FONT_PACKS: [FontPack; 3] = [FontPack::Latin, FontPack::Intl, FontPack::Cjk];
@@ -112,6 +117,13 @@ pub fn font_packs() -> Option<(PathBuf, Vec<&'static str>)> {
     })
 }
 
+/// The substitution table entry for an Office family name as `(remote, generic)`, or None.
+#[pyfunction]
+pub fn font_substitute(family: &str) -> Option<(Option<String>, String)> {
+    resolve_word_family_substitute(family)
+        .map(|entry| (entry.remote.clone(), entry.generic.clone()))
+}
+
 /// Decodes a font pack face, returning font bytes and an optional transformed payload.
 #[pyfunction]
 #[pyo3(signature = (data, codec, *, dict=None, max_output=None))]
@@ -124,8 +136,11 @@ pub fn decode_font_face<'py>(
 ) -> PyResult<(Bound<'py, PyBytes>, Option<Bound<'py, PyBytes>>)> {
     let max_output = match max_output {
         Some(value)
-            if codec.parse::<betteroffice_fonts::Codec>().is_ok()
-                && betteroffice_fonts::is_zstd(data) =>
+            if codec
+                .parse::<betteroffice_fonts::Codec>()
+                .is_ok_and(|codec| {
+                    codec == betteroffice_fonts::Codec::Woff2 || betteroffice_fonts::is_zstd(data)
+                }) =>
         {
             Some(
                 value

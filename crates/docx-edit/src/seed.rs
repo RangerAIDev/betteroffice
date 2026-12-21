@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use docx_parse::serializer::{XmlWriter, escape_xml, js_number};
 use ooxml_opc::PackageBytes;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -16,27 +17,43 @@ use yrs::{
 use crate::control_source::safety_key;
 use crate::identity::{
     OOXML_PARA_ID, PARA_ORIGIN, SOURCE_PARA_ID, SYNTHETIC, SeededParagraph, SourceIndex,
-    SourcePackage, SourcePartInput, SourceStoryKind,
+    SourcePackage, SourcePartInput, SourceStory, SourceStoryKind,
 };
+use crate::list_marker::{LEVELS, numbering_level};
+use crate::ops::{paragraph::ParagraphRecord, text::OverlayRun};
 use crate::script_fonts::ScriptFontUse;
 use crate::structured::source::{
-    CellLayout, CommentWrites, InlineRecord, InlineSource, Pin, Provenance, RawSource, ReadSource,
-    Relocated, Represented, RowLayout, SourceMerge, SourceParts, Step, TableLayout, Witness,
-    story_root,
+    CellLayout, CommentWrites, DOCUMENT_PART, InlineRecord, InlineSource, Pin, Provenance,
+    RawSource, ReadSource, RelationshipTarget, Relocated, Represented, RowLayout, SourceMerge,
+    SourceParts, Step, TableLayout, Witness, story_root,
 };
 use crate::structured::{BreakType, Revision, RevisionKind, StoryKind};
 use crate::{EditCtx, EditingDoc, RawOp};
 
 type JsonObject = BTreeMap<String, Value>;
 pub(crate) type PatchTableStyles = BTreeMap<String, (Option<Value>, Option<Value>)>;
+pub(crate) const CELL_EDGE_CONTEXTUAL_SPACING: &str = "cellEdgeContextualSpacing";
 
 /// Marks state seeded with sequence metadata. State written before sequence numbering
 /// lacks this key and keeps cached SEQ results.
 pub(crate) const OPAQUE_SEQUENCES: &str = "opaqueSequences";
 
+/// `_kind` of the embed a kept inline element holding content seeds as: its `xml` is written back
+/// as it was, and it shows and searches as nothing.
+pub(crate) const RAW_INLINE_KIND: &str = "rawInline";
+
 /// Writes the first marker, so a seed keeps the operation ids an earlier seed of the same
 /// document gave its stories and session: replicas that seeded it before still converge.
 const SEQUENCE_METADATA_CLIENT: u64 = 0x1_0000_05e9;
+
+fn cell_spacing_client(style_id: &str, inherited: bool) -> u64 {
+    let hash = style_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    (1 << 51) | ((hash & ((1 << 50) - 1)) << 1) | u64::from(inherited)
+}
 
 pub(crate) fn seed_opaque_sequences(document: &EditingDoc, names: &[String], seeded: Option<bool>) {
     let mut txn = document.transact_for(&EditCtx::system(""));
@@ -44,12 +61,13 @@ pub(crate) fn seed_opaque_sequences(document: &EditingDoc, names: &[String], see
         .get_map(crate::identity::SESSION)
         .expect("session root is declared by EditingDoc::new");
     let previous = session.get(&txn, OPAQUE_SEQUENCES);
+    let depth = document.package_depth.get();
     if let Some(seeded) = seeded {
-        debug_assert_eq!(seeded, holds_sequence_fields(&txn));
+        debug_assert_eq!(seeded, holds_sequence_fields(&txn, depth));
     }
     if previous.is_none()
         && names.is_empty()
-        && !seeded.unwrap_or_else(|| holds_sequence_fields(&txn))
+        && !seeded.unwrap_or_else(|| holds_sequence_fields(&txn, depth))
     {
         return;
     }
@@ -74,20 +92,55 @@ pub(crate) fn seed_opaque_sequences(document: &EditingDoc, names: &[String], see
         return;
     }
     drop(txn);
-    let marker = yrs::Doc::with_client_id(SEQUENCE_METADATA_CLIENT);
-    let root = marker.get_or_insert_map(crate::identity::SESSION);
-    let mut marker_txn = marker.transact_mut();
-    root.insert(&mut marker_txn, OPAQUE_SEQUENCES, names);
-    let update = marker_txn.encode_update_v1();
-    drop(marker_txn);
+    let update = seed_marker(SEQUENCE_METADATA_CLIENT, OPAQUE_SEQUENCES, names);
     document
         .apply_verbatim_v1(&update)
         .expect("a one-entry session update applies");
 }
 
+pub(crate) fn seed_cell_edge_spacing(document: &EditingDoc, spacing: Option<(&str, bool)>) {
+    use yrs::updates::decoder::Decode;
+
+    let mut txn = document.transact_for(&EditCtx::system(""));
+    let session = txn
+        .get_map(crate::identity::SESSION)
+        .expect("session root is declared by EditingDoc::new");
+    let key = CELL_EDGE_CONTEXTUAL_SPACING;
+    let previous = session.get(&txn, key);
+    let Some((style_id, inherited)) = spacing else {
+        if previous.is_some() {
+            session.remove(&mut txn, key);
+        }
+        return;
+    };
+    let value = HashMap::from([
+        ("styleId".to_owned(), Any::String(style_id.into())),
+        ("inherited".to_owned(), Any::Bool(inherited)),
+    ]);
+    let value = Any::Map(value.into());
+    let client = cell_spacing_client(style_id, inherited);
+    if previous.is_some() || txn.before_state().get(&yrs::ClientID::new(client)) != 0 {
+        if previous != Some(Out::Any(value.clone())) {
+            session.insert(&mut txn, key, value);
+        }
+        return;
+    }
+    let update = seed_marker(client, key, value);
+    txn.apply_update(yrs::Update::decode_v1(&update).unwrap())
+        .expect("a one-entry session update applies");
+}
+
+fn seed_marker(client: u64, key: &'static str, value: Any) -> Vec<u8> {
+    let marker = yrs::Doc::with_client_id(client);
+    let root = marker.get_or_insert_map(crate::identity::SESSION);
+    let mut marker_txn = marker.transact_mut();
+    root.insert(&mut marker_txn, key, value);
+    marker_txn.encode_update_v1()
+}
+
 /// Whether a story embeds anything that names a SEQ field (a field instruction, nested
 /// sequence names, shape text). A document without one seeds exactly as before.
-fn holds_sequence_fields<T: ReadTxn>(txn: &T) -> bool {
+fn holds_sequence_fields<T: ReadTxn>(txn: &T, depth: usize) -> bool {
     let Some(stories) = txn.get_map(crate::STORIES) else {
         return false;
     };
@@ -113,7 +166,7 @@ fn holds_sequence_fields<T: ReadTxn>(txn: &T) -> bool {
         let mut values = vec![any];
         while let Some(value) = values.pop() {
             match value {
-                Any::String(text) if text.contains("SEQ") => return true,
+                Any::String(text) if names_sequence(text, depth) => return true,
                 Any::Array(items) => values.extend(items.iter()),
                 Any::Map(entries) => values.extend(entries.values()),
                 _ => {}
@@ -125,7 +178,10 @@ fn holds_sequence_fields<T: ReadTxn>(txn: &T) -> bool {
 
 /// Whether the embed values a fresh seed writes hold a string with SEQ, as
 /// [`holds_sequence_fields`] reads them back; `None` for ops a seed never writes.
-fn seeded_sequence_fields<'a>(ops: impl IntoIterator<Item = &'a RawOp>) -> Option<bool> {
+fn seeded_sequence_fields<'a>(
+    ops: impl IntoIterator<Item = &'a RawOp>,
+    depth: usize,
+) -> Option<bool> {
     let mut found = false;
     for op in ops {
         match op {
@@ -143,7 +199,7 @@ fn seeded_sequence_fields<'a>(ops: impl IntoIterator<Item = &'a RawOp>) -> Optio
                     !payload.iter().any(|(key, _)| key == crate::KIND_KEY) && kind.contains("SEQ");
                 while !found && let Some(value) = values.pop() {
                     match value {
-                        Any::String(text) => found = text.contains("SEQ"),
+                        Any::String(text) => found = names_sequence(text, depth),
                         Any::Array(items) => values.extend(items.iter()),
                         Any::Map(entries) => values.extend(entries.values()),
                         _ => {}
@@ -151,11 +207,37 @@ fn seeded_sequence_fields<'a>(ops: impl IntoIterator<Item = &'a RawOp>) -> Optio
                 }
             }
             RawOp::Insert { .. } | RawOp::Format { .. } | RawOp::InsertEmbed { .. } => {}
-            RawOp::SetComment { .. } | RawOp::RemoveComment { .. } => {}
+            RawOp::SetComment { .. } | RawOp::RemoveComment { .. } | RawOp::SetRawMark { .. } => {}
             RawOp::Delete { .. } | RawOp::SetEmbedAttr { .. } => return None,
         }
     }
     Some(found)
+}
+
+/// Whether an embed string names SEQ, leaving out the run a complex field keeps as read.
+fn names_sequence(text: &str, depth: usize) -> bool {
+    if !text.contains("SEQ") {
+        return false;
+    }
+    if !text.contains("\"sourceRunXml\"") {
+        return true;
+    }
+    let Ok(mut value) = docx_parse::json::reparse_scanned_model::<Value>(text, depth) else {
+        return true;
+    };
+    drop_field_runs(&mut value);
+    value.to_string().contains("SEQ")
+}
+
+fn drop_field_runs(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("sourceRunXml");
+            object.values_mut().for_each(drop_field_runs);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_field_runs),
+        _ => {}
+    }
 }
 
 /// A parsed node's `w:p` occurrence in its part: read for identity, never seeded.
@@ -193,6 +275,7 @@ struct StoryPlan {
     story_id: String,
     units: Vec<InlineUnit>,
     comment_marks: Vec<CommentMark>,
+    raw_marks: Vec<RawMark>,
     comment_coverage: Vec<(String, Vec<(u32, u32)>)>,
     /// How many units [`StoryPlan::width`] has measured, and their width.
     measured: (usize, u32),
@@ -233,6 +316,7 @@ struct StoryOptions {
 }
 
 struct LoweringContext {
+    package_depth: usize,
     styles: StyleResolver,
     theme: Option<Value>,
     source_json: Arc<BTreeMap<String, String>>,
@@ -291,8 +375,23 @@ struct SourceStructure {
     #[serde(skip)]
     seeded_content: HashMap<String, (u32, u32)>,
     #[serde(skip)]
+    body_inline_slots: HashMap<String, BTreeMap<u32, BodyInlineSlot>>,
+    #[serde(skip)]
+    body_paragraph_properties: HashMap<String, BTreeMap<String, Any>>,
+    #[serde(skip)]
+    raw_marks: HashMap<String, Any>,
+    #[serde(skip)]
     patch_table_styles: PatchTableStyles,
 }
+
+struct BodyInlineSlot {
+    node: usize,
+    run_item: Option<usize>,
+    field_payload: Option<BTreeMap<String, Any>>,
+    attributes: BTreeMap<String, Any>,
+}
+
+const RETAINED_PARAGRAPH_PROPERTIES: [&str; 3] = ["tabs", "borders", "shading"];
 
 /// Package context retained after lowering, for planning host edits and exporting in Rust.
 #[derive(Serialize, Deserialize)]
@@ -305,11 +404,15 @@ pub(crate) struct SourceMetadata {
     peer_patch_table_styles: OnceLock<PatchTableStyles>,
     #[serde(skip)]
     patch_paragraph_styles: OnceLock<Option<PatchParagraphStyles>>,
+    #[serde(skip)]
+    pub(crate) preview_shape_sources: Option<crate::bridge::GroupPictureSources>,
 }
 
 struct PatchParagraphStyles {
     defaults_supported: bool,
     unsupported: BTreeSet<String>,
+    numbered_defaults_supported: bool,
+    numbered_styles: BTreeMap<String, bool>,
 }
 
 impl PatchParagraphStyles {
@@ -348,6 +451,16 @@ impl PatchParagraphStyles {
             .child("w", "docDefaults")
             .and_then(|defaults| defaults.child("w", "pPrDefault"))
             .and_then(|defaults| defaults.child("w", "pPr"));
+        let run_defaults = root
+            .child("w", "docDefaults")
+            .and_then(|defaults| defaults.child("w", "rPrDefault"));
+        let mut numbered_styles = BTreeMap::new();
+        for style in root.children_named("w", "style") {
+            if let Some(id) = style.attribute(Some("w"), "styleId") {
+                let supported = numbered_style_properties_supported(Some(style));
+                *numbered_styles.entry(id.to_owned()).or_insert(true) &= supported;
+            }
+        }
         let unsupported = root
             .children_named("w", "style")
             .filter(|style| !supported(style.child("w", "pPr")))
@@ -356,8 +469,97 @@ impl PatchParagraphStyles {
         Some(Self {
             defaults_supported: supported(defaults),
             unsupported,
+            numbered_defaults_supported: numbered_paragraph_properties_supported(defaults)
+                && numbered_style_properties_supported(run_defaults),
+            numbered_styles,
         })
     }
+}
+
+fn numbered_run_properties_supported(run: &docx_parse::XmlElement) -> bool {
+    run.child_elements().all(|property| {
+        property.namespace_prefix() == Some("w")
+            && matches!(property.local_name(), "b" | "i" | "sz" | "lang")
+    })
+}
+
+fn numbered_paragraph_properties_supported(properties: Option<&docx_parse::XmlElement>) -> bool {
+    properties.is_none_or(|properties| {
+        properties.child_elements().all(|property| {
+            property.namespace_prefix() == Some("w")
+                && match property.local_name() {
+                    "rPr" => numbered_run_properties_supported(property),
+                    "contextualSpacing"
+                    | "ind"
+                    | "keepLines"
+                    | "keepNext"
+                    | "numPr"
+                    | "outlineLvl"
+                    | "pBdr"
+                    | "shd"
+                    | "snapToGrid"
+                    | "spacing"
+                    | "suppressAutoHyphens"
+                    | "suppressLineNumbers"
+                    | "tabs" => true,
+                    _ => false,
+                }
+        })
+    })
+}
+
+fn numbered_style_properties_supported(style: Option<&docx_parse::XmlElement>) -> bool {
+    style.is_none_or(|style| {
+        style
+            .children_named("w", "rPr")
+            .all(numbered_run_properties_supported)
+            && style
+                .children_named("w", "pPr")
+                .all(|properties| numbered_paragraph_properties_supported(Some(properties)))
+    })
+}
+
+fn bounded_insert_numbering(
+    numbering: &docx_parse::NumberingMap,
+    properties: &docx_parse::NumberingProperties,
+) -> Option<()> {
+    const MAX_DEFINITIONS: usize = 256;
+    const MAX_LEVEL_TEXT_BYTES: usize = 256;
+
+    let num_id = properties.num_id.filter(|id| *id != 0.0)?;
+    let ilvl = properties.ilvl.unwrap_or(0.0);
+    numbering_level(ilvl)?;
+    if numbering.definitions.nums.len() > MAX_DEFINITIONS
+        || numbering.definitions.abstract_nums.len() > MAX_DEFINITIONS
+    {
+        return None;
+    }
+    let instance = numbering.get_instance(num_id)?;
+    let overrides = instance.level_overrides.as_deref().unwrap_or_default();
+    let abstract_numbering = numbering.get_abstract(instance.abstract_num_id)?;
+    if overrides.len() > LEVELS
+        || abstract_numbering.levels.len() > LEVELS
+        || (abstract_numbering.levels.is_empty()
+            && abstract_numbering
+                .num_style_link
+                .as_ref()
+                .is_some_and(|link| !link.is_empty()))
+    {
+        return None;
+    }
+    let level = |ilvl| {
+        overrides
+            .iter()
+            .find(|value| value.ilvl == ilvl)
+            .and_then(|value| value.lvl.as_ref())
+            .or_else(|| numbering.get_abstract_level(instance.abstract_num_id, ilvl))
+    };
+    level(ilvl)?;
+    (0..LEVELS)
+        .all(|ilvl| {
+            level(ilvl as f64).is_none_or(|level| level.lvl_text.len() <= MAX_LEVEL_TEXT_BYTES)
+        })
+        .then_some(())
 }
 
 /// A paragraph's style-derived pilcrow properties and run formatting.
@@ -431,7 +633,184 @@ pub(crate) fn cell_margin_sides(margins: Option<&Value>, bidi: bool) -> [Option<
     ]
 }
 
+/// A table's style resolved for cells the seed never projected.
+pub(crate) struct UnseededTableStyle<'a> {
+    styles: &'a StyleResolver,
+    table: Value,
+    theme: Option<Value>,
+    columns: usize,
+    edge_columns: usize,
+}
+
+impl UnseededTableStyle<'_> {
+    /// The borders and background color the table's style gives the cell in grid columns
+    /// `start_column..end_column` of row `row_index`, as seeding projects them.
+    pub(crate) fn cell(
+        &self,
+        row_index: usize,
+        start_column: usize,
+        end_column: usize,
+        rowspan: usize,
+    ) -> (Option<Value>, Option<String>) {
+        let table = &self.table;
+        let formatting = field(Some(table), "formatting");
+        let (style, borders) = table_style_borders(formatting, self.styles);
+        let rows = array(field(Some(table), "rows")).len();
+        let outer = cell_outer_edges(rows, row_index, start_column, end_column, self.edge_columns);
+        let style_cell = table_cell_style_properties(
+            table,
+            style,
+            row_index,
+            start_column,
+            end_column,
+            self.columns,
+            rowspan,
+            outer,
+        );
+        let mut attrs = project_cell(
+            &json!({}),
+            CellOptions {
+                is_header: false,
+                rowspan,
+                grid_width: None,
+                first_row: outer[0],
+                last_row: outer[1],
+                first_column: outer[2],
+                last_column: outer[3],
+                table_borders: borders,
+                style_cell: style_cell.as_ref(),
+                default_margins: None,
+                theme: self.theme.as_ref(),
+                table_bidi: truthy(field(formatting, "bidi")),
+            },
+        )
+        .attrs;
+        let background = attrs
+            .remove("backgroundColor")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        (attrs.remove("borders"), background)
+    }
+
+    /// Whether the table has a style: its own, else the default table style.
+    pub(crate) fn styled(&self) -> bool {
+        table_style_borders(field(Some(&self.table), "formatting"), self.styles)
+            .0
+            .is_some()
+    }
+
+    /// The paragraph and run properties the table's style gives the text of the cell in grid
+    /// columns `start_column..end_column` of row `row_index`, as seeding projects them.
+    pub(crate) fn cell_text(
+        &self,
+        row_index: usize,
+        start_column: usize,
+        end_column: usize,
+    ) -> (Option<Value>, Option<Value>) {
+        let (style, _) = table_style_borders(field(Some(&self.table), "formatting"), self.styles);
+        let formatting = |property: &str| {
+            table_cell_style_formatting(
+                &self.table,
+                style,
+                row_index,
+                start_column,
+                end_column,
+                self.columns,
+                property,
+            )
+        };
+        (formatting("pPr"), formatting("rPr"))
+    }
+}
+
+/// Style resolution for the text of a cell of a table the seed never projected: what an export
+/// writes for it is compared against the styles alone, and what reopening that export seeds
+/// resolves through the cell's table style properties as well.
+pub(crate) struct CellTextStyle {
+    source: Arc<SourceMetadata>,
+    styles: StyleResolver,
+}
+
+impl std::fmt::Debug for CellTextStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CellTextStyle").finish_non_exhaustive()
+    }
+}
+
+impl CellTextStyle {
+    pub(crate) fn new(source: Arc<SourceMetadata>) -> Self {
+        let styles = source.styles.clone();
+        Self { source, styles }
+    }
+
+    /// Resolves through the table style paragraph and run properties of one cell.
+    pub(crate) fn set_cell(&mut self, (paragraph, run): (Option<Value>, Option<Value>)) {
+        self.styles.set_table_paragraph_formatting(paragraph);
+        self.styles.set_table_run_formatting(run);
+    }
+
+    /// What an export compares a run of `run_style` in a paragraph of `paragraph_style` against.
+    pub(crate) fn exported_run_inheritance(
+        &self,
+        paragraph_style: Option<&str>,
+        run_style: Option<&str>,
+    ) -> JsonObject {
+        self.source.styles.run_attrs(paragraph_style, run_style)
+    }
+
+    /// What an export compares the properties of a paragraph of `paragraph_style` against.
+    pub(crate) fn exported_paragraph_inheritance(
+        &self,
+        paragraph_style: Option<&str>,
+    ) -> Option<Value> {
+        self.source
+            .styles
+            .resolve_paragraph_style(paragraph_style)
+            .paragraph
+            .clone()
+    }
+
+    /// The attributes seeding gives a run saved with `formatting` in a paragraph of
+    /// `paragraph_style` in the cell.
+    pub(crate) fn run_attrs(
+        &self,
+        paragraph_style: Option<&str>,
+        formatting: Value,
+    ) -> Result<Vec<(String, Any)>, String> {
+        payload(seed_run_attrs(&self.styles, paragraph_style, formatting))
+    }
+
+    /// The pilcrow properties seeding gives a paragraph saved with `formatting` in the cell.
+    pub(crate) fn paragraph_values(&self, formatting: Value) -> Result<Vec<(String, Any)>, String> {
+        let paragraph = json!({ "type": "paragraph", "formatting": formatting, "content": [] });
+        payload(para_attrs_to_ppr(paragraph_attrs(
+            &paragraph,
+            &self.styles,
+            &[],
+            &[],
+            None,
+        )))
+    }
+}
+
 impl SourceMetadata {
+    /// Style resolution for the cells of `table`, a table the seed never projected, in the parsed
+    /// model shape: `formatting`, `columnWidths` and `rows` with their `formatting` and `cells`.
+    pub(crate) fn unseeded_table_style(
+        &self,
+        table: Value,
+        theme: Option<Value>,
+    ) -> UnseededTableStyle<'_> {
+        let columns = table_column_count(&table);
+        let edge_columns = row_total_columns(&table);
+        UnseededTableStyle {
+            styles: &self.styles,
+            table,
+            theme,
+            columns,
+            edge_columns,
+        }
+    }
+
     pub(crate) fn table_cell_margins(
         &self,
         style_id: Option<&str>,
@@ -478,6 +857,57 @@ impl SourceMetadata {
             current = string(field(Some(style), "basedOn"));
         }
         false
+    }
+
+    pub(crate) fn seed_identity(&self, story: &str) -> Option<(u32, u32)> {
+        self.structure.seeded_content.get(story).copied()
+    }
+
+    pub(crate) fn body_inline_slot(
+        &self,
+        paragraph: &str,
+        offset: u32,
+        field_payload: Option<&BTreeMap<String, Any>>,
+        attributes: &BTreeMap<String, Any>,
+    ) -> Option<(usize, Option<usize>)> {
+        let slot = self
+            .structure
+            .body_inline_slots
+            .get(paragraph)?
+            .get(&offset)?;
+        (slot.field_payload.as_ref() == field_payload && slot.attributes == *attributes)
+            .then_some((slot.node, slot.run_item))
+    }
+
+    pub(crate) fn changed_body_paragraph_property(
+        &self,
+        paragraph: &str,
+        attributes: &BTreeMap<String, Any>,
+    ) -> Option<&'static str> {
+        let seeded = self.structure.body_paragraph_properties.get(paragraph);
+        RETAINED_PARAGRAPH_PROPERTIES.into_iter().find(|key| {
+            let live = attributes
+                .get(*key)
+                .filter(|value| !matches!(value, Any::Null | Any::Undefined));
+            live != seeded.and_then(|seeded| seeded.get(*key))
+        })
+    }
+
+    pub(crate) fn raw_marks_match(&self, txn: &impl ReadTxn) -> bool {
+        let seeded = &self.structure.raw_marks;
+        txn.get_map(crate::RAW_INLINES).map_or_else(
+            || seeded.is_empty(),
+            |marks| {
+                marks.len(txn) as usize == seeded.len()
+                    && marks.iter(txn).all(|(id, value)| {
+                        matches!(value, Out::Any(value) if seeded.get(id) == Some(&value))
+                    })
+            },
+        )
+    }
+
+    pub(crate) fn has_seed_identities(&self) -> bool {
+        !self.structure.seeded_content.is_empty()
     }
 
     pub(crate) fn seed_identities(&self) -> BTreeMap<String, (u32, u32)> {
@@ -562,6 +992,34 @@ impl SourceMetadata {
             })
     }
 
+    pub(crate) fn is_seeded_paragraph<T: ReadTxn>(
+        &self,
+        txn: &T,
+        story: &TextRef,
+        story_id: &str,
+        pilcrow: u32,
+    ) -> bool {
+        let Some(&(clock, len)) = self.structure.seeded_content.get(story_id) else {
+            return false;
+        };
+        let BranchID::Nested(origin) = AsRef::<yrs::branch::Branch>::as_ref(story).id() else {
+            return false;
+        };
+        if origin.clock >= clock {
+            return false;
+        }
+        let Some(end) = clock.checked_add(len) else {
+            return false;
+        };
+        let Some(mark) = story
+            .sticky_index(txn, pilcrow, Assoc::After)
+            .and_then(|index| index.id().copied())
+        else {
+            return false;
+        };
+        mark.client == origin.client && mark.clock >= clock && mark.clock < end
+    }
+
     pub(crate) fn restyle_run_boundaries(&self, story: &str, para_id: &str) -> Option<Any> {
         let runs = self
             .structure
@@ -584,30 +1042,30 @@ impl SourceMetadata {
         }
     }
 
+    pub(crate) fn story_styles(&self, story: &str) -> Cow<'_, StyleResolver> {
+        let table_context = self.structure.patch_table_styles.get(story).or_else(|| {
+            self.peer_patch_table_styles
+                .get()
+                .and_then(|styles| styles.get(story))
+        });
+        let Some((paragraph, run)) = table_context else {
+            return Cow::Borrowed(&self.styles);
+        };
+        let mut styles = self.styles.clone();
+        styles.set_table_paragraph_formatting(paragraph.clone());
+        styles.set_table_run_formatting(run.clone());
+        Cow::Owned(styles)
+    }
+
     pub(crate) fn patch_inheritance(
         &self,
         story: &str,
         paragraph_style: Option<&str>,
         run_style: Option<&str>,
     ) -> (JsonObject, JsonObject) {
-        let table_context = self.structure.patch_table_styles.get(story).or_else(|| {
-            self.peer_patch_table_styles
-                .get()
-                .and_then(|styles| styles.get(story))
-        });
-        let mut table_styles;
-        let styles = if let Some((paragraph, run)) = table_context {
-            table_styles = self.styles.clone();
-            table_styles.set_table_paragraph_formatting(paragraph.clone());
-            table_styles.set_table_run_formatting(run.clone());
-            &table_styles
-        } else {
-            &self.styles
-        };
-        let formatting = paragraph_style.map_or_else(|| json!({}), |id| json!({ "styleId": id }));
-        let paragraph = json!({ "type": "paragraph", "formatting": formatting, "content": [] });
-        let properties = para_attrs_to_ppr(paragraph_attrs(&paragraph, styles, &[], &[], None));
-        let mut run = inherited_run_attrs(styles, paragraph_style, run_style);
+        let styles = self.story_styles(story);
+        let properties = styles.paragraph_defaults(paragraph_style, None);
+        let mut run = inherited_run_attrs(&styles, paragraph_style, run_style);
         let direct = run_style.map(|id| json!({ "styleId": id }));
         let effective = styles.effective_run_formatting(paragraph_style, direct.as_ref());
         for key in ["boldCs", "italicCs"] {
@@ -630,30 +1088,16 @@ impl SourceMetadata {
         paragraph_style: Option<&str>,
         formatting: Option<&Any>,
     ) -> Result<Vec<(String, Any)>, String> {
-        let table_context = self.structure.patch_table_styles.get(story).or_else(|| {
-            self.peer_patch_table_styles
-                .get()
-                .and_then(|styles| styles.get(story))
-        });
-        let mut table_styles;
-        let styles = if let Some((paragraph, run)) = table_context {
-            table_styles = self.styles.clone();
-            table_styles.set_table_paragraph_formatting(paragraph.clone());
-            table_styles.set_table_run_formatting(run.clone());
-            &table_styles
-        } else {
-            &self.styles
-        };
-        let paragraph =
-            json!({ "type": "paragraph", "formatting": { "styleId": paragraph_style } });
         let formatting = formatting
             .map(serde_json::to_value)
             .transpose()
             .map_err(|error| error.to_string())?
             .unwrap_or_else(|| json!({}));
-        let run = json!({ "type": "run", "formatting": formatting });
-        let style = paragraph_style_formatting(&paragraph, styles, None);
-        payload(marks_to_attrs(&run_marks(&run, style.as_deref(), styles)))
+        payload(seed_run_attrs(
+            &self.story_styles(story),
+            paragraph_style,
+            formatting,
+        ))
     }
 
     pub(crate) fn rebuild_peer_metadata(&mut self) -> Result<(), String> {
@@ -671,13 +1115,184 @@ impl SourceMetadata {
         &self,
         style_id: Option<&str>,
     ) -> Result<StyledParagraph, String> {
-        let formatting = style_id.map_or_else(|| json!({}), |id| json!({ "styleId": id }));
-        let paragraph = json!({ "type": "paragraph", "formatting": formatting, "content": [] });
-        let attrs = paragraph_attrs(&paragraph, &self.styles, &[], &[], None);
         Ok(StyledParagraph {
-            properties: payload(para_attrs_to_ppr(attrs))?,
+            properties: payload(self.styles.paragraph_defaults(style_id, None))?,
             run: payload(inherited_run_attrs(&self.styles, style_id, None))?,
         })
+    }
+
+    pub(crate) fn numbered_insert_styles(
+        &self,
+        style_id: &str,
+        source: &SourceIndex,
+    ) -> Option<docx_parse::StyleMap> {
+        const INHERITED: &[&str] = &[
+            "afterAutospacing",
+            "beforeAutospacing",
+            "borders",
+            "contextualSpacing",
+            "hangingIndent",
+            "hangingIndentChars",
+            "indentFirstLine",
+            "indentFirstLineChars",
+            "indentLeft",
+            "indentLeftChars",
+            "indentRight",
+            "indentRightChars",
+            "keepLines",
+            "keepNext",
+            "lineSpacing",
+            "lineSpacingRule",
+            "numPr",
+            "outlineLevel",
+            "runProperties",
+            "shading",
+            "snapToGrid",
+            "spaceAfter",
+            "spaceAfterLines",
+            "spaceBefore",
+            "spaceBeforeLines",
+            "spacingExplicit",
+            "suppressAutoHyphens",
+            "suppressLineNumbers",
+            "tabs",
+        ];
+        let run_supported = |run| {
+            object(run).is_none_or(|properties| {
+                properties
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "bold" | "italic" | "fontSize" | "language"))
+            })
+        };
+        let supported = |style| {
+            let ppr = field(style, "pPr");
+            run_supported(field(style, "rPr"))
+                && run_supported(field(ppr, "runProperties"))
+                && array(field(ppr, "tabs")).len() <= 64
+                && ppr.and_then(Value::as_object).is_none_or(|properties| {
+                    properties
+                        .keys()
+                        .all(|key| INHERITED.contains(&key.as_str()))
+                })
+        };
+        let defaults = self.styles.doc_defaults.as_ref();
+        let raw = self
+            .patch_paragraph_styles
+            .get_or_init(|| PatchParagraphStyles::from_source(source))
+            .as_ref()?;
+        if !raw.numbered_defaults_supported
+            || field(field(defaults, "pPr"), "numPr").is_some()
+            || !supported(defaults)
+            || !supported(self.styles.default_style("character"))
+        {
+            return None;
+        }
+        let raw_supported = |id: &str| raw.numbered_styles.get(id) == Some(&true);
+        let mut current = self.styles.default_character.as_deref();
+        let mut seen = HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id) || !raw_supported(id) {
+                return None;
+            }
+            current = string(field(self.styles.style(id), "basedOn"));
+        }
+        let mut current = Some(style_id);
+        let mut chain = Vec::new();
+        seen.clear();
+        while let Some(id) = current {
+            let style = self.styles.style(id)?;
+            if id.len() > 256
+                || id.chars().any(char::is_control)
+                || !seen.insert(id)
+                || !raw_supported(id)
+                || !supported(Some(style))
+            {
+                return None;
+            }
+            chain.push((id, style));
+            current = string(field(Some(style), "basedOn"));
+        }
+        let styles: docx_parse::StyleMap = chain
+            .into_iter()
+            .map(|(id, style)| {
+                let p_pr = field(Some(style), "pPr")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .ok()?;
+                Some((
+                    id.to_owned(),
+                    docx_parse::Style {
+                        style_id: id.to_owned(),
+                        style_type: "paragraph".to_owned(),
+                        based_on: string(field(Some(style), "basedOn")).map(str::to_owned),
+                        p_pr,
+                        ..Default::default()
+                    },
+                ))
+            })
+            .collect::<Option<_>>()?;
+        let properties = styles.get(style_id)?.p_pr.as_ref()?.num_pr.as_ref()?;
+        bounded_insert_numbering(&self.read.numbering, properties)?;
+        Some(styles)
+    }
+
+    pub(crate) fn numbered_paragraph(
+        &self,
+        styles: &docx_parse::StyleMap,
+        style_id: &str,
+        text: &str,
+        budget: &mut docx_parse::ParseBudget<'_>,
+        ids: &mut docx_parse::HexIdAllocator,
+    ) -> Result<Option<ParagraphRecord>, docx_parse::ParseError> {
+        let xml = format!(
+            r#"<w:p xmlns:w="{}"><w:pPr><w:pStyle w:val="{}"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+            docx_parse::namespaces::W,
+            escape_xml(style_id),
+            escape_xml(text),
+        );
+        let part = &self.read.document_part;
+        let xml = docx_parse::parse_xml(xml.as_bytes(), part, budget)?;
+        let Some(root) = xml.root() else {
+            return Ok(None);
+        };
+        let paragraph = docx_parse::parse_paragraph(
+            root,
+            None,
+            None,
+            Some(styles),
+            None,
+            Some(&self.read.numbering),
+            part,
+            budget,
+            ids,
+            None,
+            false,
+            0,
+        )?;
+        Ok((|| {
+            paragraph.list_rendering.as_ref()?;
+            let paragraph = serde_json::to_value(paragraph).ok()?;
+            let seeded = paragraph_units(&paragraph, &self.styles, None, &BTreeMap::new());
+            let num_pr = seeded.ppr.get("numPr")?;
+            if field(seeded.ppr.get("_originalFormatting"), "numPrFromStyle") != Some(num_pr) {
+                return None;
+            }
+            let [unit]: [InlineUnit; 1] = seeded.units.try_into().ok()?;
+            let UnitContent::Text(content) = unit.content else {
+                return None;
+            };
+            (content == text).then_some(ParagraphRecord {
+                list: None,
+                text: String::new(),
+                runs: vec![OverlayRun {
+                    text: content,
+                    overlay: payload(unit.attrs).ok()?,
+                }],
+                properties: payload(seeded.ppr).ok()?,
+                run: Vec::new(),
+            })
+        })())
     }
 
     /// The run formatting typed text takes in a paragraph of `style_id` inside a content control
@@ -773,6 +1388,10 @@ impl SourceMetadata {
 
     pub(crate) fn read(&self) -> &ReadSource {
         &self.read
+    }
+
+    pub(crate) fn projection_inheritance(&self) -> RunInheritance {
+        RunInheritance(self.styles.clone())
     }
 
     /// The document's numbering definitions.
@@ -1451,13 +2070,92 @@ pub(crate) fn any_from_value(value: Value) -> Result<Any, String> {
     }
 }
 
-fn yrs_attrs(values: JsonObject) -> Result<Attrs, String> {
-    let mut entries = values
-        .into_iter()
-        .map(|(key, value)| Ok((Arc::<str>::from(key), any_from_value(value)?)))
-        .collect::<Result<Vec<_>, String>>()?;
-    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    Ok(entries.into_iter().collect())
+/// One seed's attribute and embed keys and values, so equal ones share an allocation.
+#[derive(Default)]
+pub(crate) struct SeedAttrs {
+    strings: HashSet<Arc<str>>,
+    composites: HashMap<String, Any>,
+    #[cfg(test)]
+    unshared: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNSHARED_SEED_ATTRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl SeedAttrs {
+    #[cfg(not(test))]
+    pub(crate) fn for_seed() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_seed() -> Self {
+        Self {
+            unshared: UNSHARED_SEED_ATTRS.with(std::cell::Cell::get),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(not(test))]
+    fn unshared(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn unshared(&self) -> bool {
+        self.unshared
+    }
+
+    pub(crate) fn text(&mut self, value: String) -> Arc<str> {
+        if self.unshared() {
+            return Arc::from(value);
+        }
+        if let Some(shared) = self.strings.get(value.as_str()) {
+            return Arc::clone(shared);
+        }
+        let shared = Arc::<str>::from(value);
+        self.strings.insert(Arc::clone(&shared));
+        shared
+    }
+
+    fn value(&mut self, value: Value) -> Result<Any, String> {
+        if self.unshared() {
+            return any_from_value(value);
+        }
+        match value {
+            Value::String(value) => Ok(Any::String(self.text(value))),
+            Value::Array(_) | Value::Object(_) => {
+                // JSON text keeps 1, 1.0, -0.0, "1" and true apart.
+                let text = value.to_string();
+                if let Some(shared) = self.composites.get(&text) {
+                    return Ok(shared.clone());
+                }
+                let shared = any_from_value(value)?;
+                self.composites.insert(text, shared.clone());
+                Ok(shared)
+            }
+            value => any_from_value(value),
+        }
+    }
+
+    fn attrs(&mut self, values: JsonObject) -> Result<Attrs, String> {
+        let mut entries = values
+            .into_iter()
+            .map(|(key, value)| Ok((self.text(key), self.value(value)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(entries.into_iter().collect())
+    }
+
+    /// An embed's payload; its keys are shared when the embed is written.
+    fn payload(&mut self, values: JsonObject) -> Result<Vec<(String, Any)>, String> {
+        values
+            .into_iter()
+            .map(|(key, value)| Ok((key, self.value(value)?)))
+            .collect()
+    }
 }
 
 pub(crate) fn payload(values: JsonObject) -> Result<Vec<(String, Any)>, String> {
@@ -1828,6 +2526,21 @@ impl StyleResolver {
         self.styles.get(style_id)
     }
 
+    fn style_chain_contains(&self, style_id: Option<&str>, ancestor_id: &str) -> bool {
+        let mut current = style_id;
+        let mut seen = HashSet::new();
+        while let Some(id) = current {
+            if id == ancestor_id {
+                return true;
+            }
+            if !seen.insert(id) {
+                break;
+            }
+            current = string(field(self.style(id), "basedOn"));
+        }
+        false
+    }
+
     /// The paragraph style a break at the end of a `style_id` paragraph starts (`w:next`): `None`
     /// when it names the same style or no known paragraph style. `None` means the default style.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
@@ -1836,6 +2549,14 @@ impl StyleResolver {
         let next = string(field(self.style(current), "next"))?;
         (next != current && string(field(self.style(next), "type")) == Some("paragraph"))
             .then(|| next.to_owned())
+    }
+
+    /// Whether paragraph style `style_id`, or the default paragraph style when it is `None` or
+    /// unknown, numbers its paragraphs: its `numPr`, through `basedOn`, names a list other than 0.
+    pub(crate) fn paragraph_style_numbers(&self, style_id: Option<&str>) -> bool {
+        let style = self.resolve_paragraph_style(style_id);
+        let num_pr = field(style.paragraph.as_ref(), "numPr");
+        num_pr.is_some() && number(field(num_pr, "numId")) != Some(0.0)
     }
 
     fn default_style(&self, style_type: &str) -> Option<&Value> {
@@ -1871,6 +2592,19 @@ impl StyleResolver {
             self.memo = StyleMemo::default();
         }
         previous
+    }
+
+    pub(crate) fn paragraph_defaults(
+        &self,
+        style_id: Option<&str>,
+        direct_num_pr: Option<&Value>,
+    ) -> JsonObject {
+        let mut formatting = style_id.map_or_else(|| json!({}), |id| json!({ "styleId": id }));
+        if let Some(num_pr) = direct_num_pr {
+            formatting["numPr"] = num_pr.clone();
+        }
+        let paragraph = json!({ "type": "paragraph", "formatting": formatting, "content": [] });
+        para_attrs_to_ppr(paragraph_attrs(&paragraph, self, &[], &[], None))
     }
 
     fn resolve_paragraph_style(&self, style_id: Option<&str>) -> Arc<ResolvedParagraphStyle> {
@@ -2374,6 +3108,15 @@ fn marks_to_attrs(marks: &[Mark]) -> JsonObject {
                     .map(|(_, value)| value.clone())
                     .unwrap_or(Value::Null),
             );
+        } else if mark.name == crate::format::DIRECTION_SCOPES {
+            attrs.insert(
+                mark.name.clone(),
+                mark.attrs
+                    .iter()
+                    .find(|(key, _)| key == "scopes")
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or(Value::Null),
+            );
         } else if mark.name == "insertion" || mark.name == "deletion" {
             let get = |name: &str| {
                 mark.attrs
@@ -2391,7 +3134,8 @@ fn marks_to_attrs(marks: &[Mark]) -> JsonObject {
                 drop_nulls(json!({
                     "id": get("revisionId"),
                     "author": get("author"),
-                    "date": get("date")
+                    "date": get("date"),
+                    "isMovePair": get("isMovePair").as_bool().filter(|value| *value),
                 })),
             );
         } else {
@@ -2446,7 +3190,14 @@ fn embed_unit(kind: &str, payload: JsonObject, marks: &[Mark], pm_size: u32) -> 
 
 fn run_marks(run: &Value, style_formatting: Option<&Value>, styles: &StyleResolver) -> Vec<Mark> {
     let merged = styles.run_formatting(style_formatting, field(Some(run), "formatting"));
-    run_marks_from_formatting(run, style_formatting, styles, merged.as_ref())
+    let mut marks = run_marks_from_formatting(run, style_formatting, styles, merged.as_ref());
+    if let Some(Value::Array(scopes)) = field(Some(run), crate::format::DIRECTION_SCOPES)
+        && !scopes.is_empty()
+    {
+        let scopes = vec![("scopes".to_owned(), Value::Array(scopes.clone()))];
+        marks.push(mark(crate::format::DIRECTION_SCOPES, scopes));
+    }
+    marks
 }
 
 fn run_marks_from_formatting(
@@ -2498,6 +3249,18 @@ fn run_marks_from_formatting(
         ));
     }
     marks
+}
+
+/// The attributes seeding gives a run of `formatting` in a paragraph of `paragraph_style`.
+fn seed_run_attrs(
+    styles: &StyleResolver,
+    paragraph_style: Option<&str>,
+    formatting: Value,
+) -> JsonObject {
+    let paragraph = json!({ "type": "paragraph", "formatting": { "styleId": paragraph_style } });
+    let run = json!({ "type": "run", "formatting": formatting });
+    let style = paragraph_style_formatting(&paragraph, styles, None);
+    marks_to_attrs(&run_marks(&run, style.as_deref(), styles))
 }
 
 /// What seeding gives an unformatted run carrying only `run_style` in a paragraph of
@@ -2735,47 +3498,299 @@ pub(crate) fn numeric_field_instruction(instruction: &str) -> bool {
     !instruction.is_empty() && instruction.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(crate) fn field_result_formatting(field_value: &Value) -> Option<&Value> {
-    let kind = string(field(Some(field_value), "type"));
-    let key = if kind == Some("simpleField") {
+fn flat_field_result(field_value: &Value) -> &[Value] {
+    let key = if string(field(Some(field_value), "type")) == Some("simpleField") {
         "content"
     } else {
         "fieldResult"
     };
     array(field(Some(field_value), key))
-        .iter()
+}
+
+fn structured_field_result(field_value: &Value) -> Option<&[Value]> {
+    field(field(Some(field_value), "structuredResult"), "inline")?
+        .as_array()
+        .map(Vec::as_slice)
+}
+
+pub(crate) fn is_closed_pageref(value: &Value) -> bool {
+    value["type"] == "complexField"
+        && value["fieldType"] == "PAGEREF"
+        && ["structuredCode", "structuredResult"]
+            .into_iter()
+            .all(|key| part_block_count(value, key) == Some(None))
+}
+
+pub(crate) fn unlinked_toc_entry_runs(value: &Value) -> Option<&[Value]> {
+    if value["type"] != "complexField"
+        || value["fieldType"] != "TOC"
+        || part_block_count(value, "structuredCode")?.is_some()
+        || part_block_count(value, "structuredResult")?.is_none()
+    {
+        return None;
+    }
+    let (page, label) = structured_field_result(value)?.split_last()?;
+    (is_closed_pageref(page)
+        && label.last()?.get("content")?.as_array()?.last()?["type"] == "tab"
+        && label.iter().all(|run| {
+            run["type"] == "run"
+                && array(run.get("content"))
+                    .iter()
+                    .all(|item| matches!(item["type"].as_str(), Some("text" | "tab")))
+        }))
+    .then_some(label)
+}
+
+fn field_result_runs(field_value: &Value, projected: bool) -> &[Value] {
+    match projected {
+        true if unlinked_toc_entry_runs(field_value).is_some() => &[],
+        true => structured_field_result(field_value).unwrap_or(&[]),
+        false => flat_field_result(field_value),
+    }
+}
+
+pub(crate) fn field_result_formatting(field_value: &Value) -> Option<&Value> {
+    field_formatting_from_runs(field_value, flat_field_result(field_value))
+}
+
+fn field_formatting_from_runs<'a>(field_value: &'a Value, runs: &'a [Value]) -> Option<&'a Value> {
+    first_field_run_formatting(runs).or_else(|| {
+        (string(field(Some(field_value), "type")) == Some("complexField"))
+            .then(|| field(Some(field_value), "formatting"))
+            .flatten()
+    })
+}
+
+fn first_field_run_formatting(runs: &[Value]) -> Option<&Value> {
+    runs.iter()
         .filter(|child| string(field(Some(child), "type")) == Some("run"))
         .find_map(|child| field(Some(child), "formatting"))
-        .or_else(|| {
-            (kind == Some("complexField"))
-                .then(|| field(Some(field_value), "formatting"))
-                .flatten()
+}
+
+fn cached_run_texts(run: &Value) -> impl Iterator<Item = &str> {
+    array(field(Some(run), "content"))
+        .iter()
+        .filter(|content| string(field(Some(content), "type")) == Some("text"))
+        .filter_map(|content| string(field(Some(content), "text")))
+}
+
+fn cached_result_children(field_value: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+    let structured = structured_field_result(field_value);
+    structured
+        .unwrap_or_else(|| flat_field_result(field_value))
+        .iter()
+        .filter(move |child| {
+            structured.is_some() || string(field(Some(child), "type")) == Some("run")
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedResultScope {
+    Owner,
+    OwnerHyperlink,
+    OwnerSimpleField,
+    Container,
+    Nested,
+}
+
+fn cached_result_text(
+    field_value: &Value,
+    runs: &[Value],
+    style_formatting: Option<&Value>,
+    styles: Option<&StyleResolver>,
+    projected: bool,
+    show_hidden_text: bool,
+) -> (String, Option<String>) {
+    let owner_runs = runs
+        .iter()
+        .filter(|run| string(field(Some(run), "type")) == Some("run"));
+    let cached_text: String = owner_runs.clone().flat_map(cached_run_texts).collect();
+    let Some(inline) = structured_field_result(field_value) else {
+        return (cached_text, None);
+    };
+    let default_character = styles.and_then(|styles| styles.default_style("character"));
+    let default_character_id = string(field(default_character, "styleId"));
+    let default_run = field(default_character, "rPr")
+        .and_then(|formatting| merge_style_run_formatting(style_formatting, Some(formatting)));
+    let flattened_complex_result =
+        !projected && string(field(Some(field_value), "type")) == Some("complexField");
+    let mut owner_runs = owner_runs.peekable();
+    let mut pending: Vec<_> = inline
+        .iter()
+        .rev()
+        .map(|child| (child, CachedResultScope::Owner))
+        .collect();
+    let mut fragments = Vec::new();
+    let mut has_nested_result = false;
+    while let Some((node, scope)) = pending.pop() {
+        let kind = string(field(Some(node), "type"));
+        let (children, child_scope) = match kind {
+            Some("run") => {
+                if matches!(
+                    scope,
+                    CachedResultScope::Owner
+                        | CachedResultScope::OwnerHyperlink
+                        | CachedResultScope::OwnerSimpleField
+                ) && let Some(run) =
+                    owner_runs.next_if(|run| cached_run_texts(run).eq(cached_run_texts(node)))
+                {
+                    fragments.extend(cached_run_texts(run));
+                } else if matches!(
+                    scope,
+                    CachedResultScope::Nested | CachedResultScope::OwnerSimpleField
+                ) {
+                    if !show_hidden_text {
+                        let direct = field(Some(node), "formatting");
+                        let style_id = string(field(direct, "styleId"));
+                        let inherited = if let (Some(styles), Some(default_id)) =
+                            (styles, default_character_id)
+                            && boolean(field(styles.run_style_own(style_id), "hidden"))
+                                == Some(true)
+                            && styles.style_chain_contains(style_id, default_id)
+                        {
+                            style_formatting
+                        } else {
+                            default_run.as_ref().or(style_formatting)
+                        };
+                        let formatting =
+                            styles.and_then(|styles| styles.run_formatting(inherited, direct));
+                        if boolean(field(formatting.as_ref().or(direct), "hidden")) == Some(true) {
+                            continue;
+                        }
+                    }
+                    fragments.extend(cached_run_texts(node));
+                }
+                continue;
+            }
+            Some("complexField" | "simpleField") => {
+                let owner_simple_field =
+                    scope == CachedResultScope::Owner && kind == Some("simpleField");
+                if projected && owner_simple_field {
+                    continue;
+                }
+                has_nested_result = true;
+                let result_scope = if flattened_complex_result && owner_simple_field {
+                    CachedResultScope::OwnerSimpleField
+                } else {
+                    CachedResultScope::Nested
+                };
+                pending.extend(
+                    cached_result_children(node)
+                        .rev()
+                        .map(|child| (child, result_scope)),
+                );
+                continue;
+            }
+            Some("inlineSdt") => (field(Some(node), "content"), CachedResultScope::Container),
+            Some("hyperlink") => {
+                let children = field(Some(node), "structuredChildren")
+                    .filter(|value| !value.is_null())
+                    .or_else(|| field(Some(node), "children"));
+                if projected && scope == CachedResultScope::Owner {
+                    pending.extend(
+                        array(children)
+                            .iter()
+                            .rev()
+                            .filter(|child| {
+                                string(field(Some(child), "type")) == Some("inlineSdt")
+                                    && !has_tracked_control(child, false, false)
+                            })
+                            .map(|child| (child, CachedResultScope::Container)),
+                    );
+                    continue;
+                }
+                let child_scope = if flattened_complex_result && scope == CachedResultScope::Owner {
+                    CachedResultScope::OwnerHyperlink
+                } else {
+                    CachedResultScope::Container
+                };
+                (children, child_scope)
+            }
+            _ => continue,
+        };
+        let child_scope = if matches!(
+            scope,
+            CachedResultScope::Nested | CachedResultScope::OwnerSimpleField
+        ) {
+            CachedResultScope::Nested
+        } else {
+            child_scope
+        };
+        pending.extend(
+            array(children)
+                .iter()
+                .rev()
+                .map(|child| (child, child_scope)),
+        );
+    }
+    let nested_text = has_nested_result.then(|| {
+        fragments.extend(owner_runs.flat_map(cached_run_texts));
+        fragments.into_iter().collect()
+    });
+    (cached_text, nested_text)
+}
+
+pub(crate) fn nested_field_display_text(
+    field_value: &Value,
+    projected_children: bool,
+) -> Option<String> {
+    cached_result_text(
+        field_value,
+        field_result_runs(field_value, projected_children),
+        None,
+        None,
+        projected_children,
+        true,
+    )
+    .1
+}
+
+#[cfg(test)]
+fn field_display_text(
+    field_value: &Value,
+    show_hidden_text: bool,
+    projected_children: bool,
+) -> String {
+    let (cached_text, nested_text) = cached_result_text(
+        field_value,
+        field_result_runs(field_value, projected_children),
+        None,
+        None,
+        projected_children,
+        show_hidden_text,
+    );
+    nested_text.unwrap_or(cached_text)
 }
 
 fn field_payload(
     field_value: &Value,
     style_formatting: Option<&Value>,
+    styles: &StyleResolver,
     source: &BTreeMap<String, String>,
 ) -> (JsonObject, Vec<Mark>) {
+    field_payload_with_projection(field_value, style_formatting, styles, source, false)
+}
+
+fn field_payload_with_projection(
+    field_value: &Value,
+    style_formatting: Option<&Value>,
+    styles: &StyleResolver,
+    source: &BTreeMap<String, String>,
+    projected: bool,
+) -> (JsonObject, Vec<Mark>) {
     let kind = string(field(Some(field_value), "type")).unwrap_or_default();
-    let runs = if kind == "simpleField" {
-        array(field(Some(field_value), "content"))
-    } else {
-        array(field(Some(field_value), "fieldResult"))
-    };
-    let mut display_text = String::new();
-    for child in runs {
-        if string(field(Some(child), "type")) != Some("run") {
-            continue;
-        }
-        for content in array(field(Some(child), "content")) {
-            if string(field(Some(content), "type")) == Some("text") {
-                display_text.push_str(string(field(Some(content), "text")).unwrap_or_default());
-            }
-        }
-    }
-    let formatting = field_result_formatting(field_value);
+    let runs = field_result_runs(field_value, projected);
+    let (cached_text, nested_text) = cached_result_text(
+        field_value,
+        runs,
+        style_formatting,
+        Some(styles),
+        projected,
+        false,
+    );
+    let has_cached_result = !cached_text.is_empty();
+    let display_text = nested_text.unwrap_or(cached_text);
+    let formatting = field_formatting_from_runs(field_value, runs);
     let merged = merge_text_formatting(style_formatting, formatting);
     (
         map_from_value(json!({
@@ -2786,7 +3801,7 @@ fn field_payload(
             "fldLock": boolean(field(Some(field_value), "fldLock")).unwrap_or(false),
             "dirty": boolean(field(Some(field_value), "dirty")).unwrap_or(false),
             "displayMode": string(field(field(Some(field_value), "fieldTree"), "displayMode")).unwrap_or("result"),
-            "hasCachedResult": !display_text.is_empty(),
+            "hasCachedResult": has_cached_result,
             "fieldData": source_json(field_value, source),
             "modelKind": "field"
         })),
@@ -3097,7 +4112,12 @@ fn run_content_to_units(
                     .unwrap()
                     .insert("commentId".to_owned(), id.clone());
             }
-            vec![embed_unit("field", map_from_value(value), &[], 1)]
+            let revisions: Vec<Mark> = marks
+                .iter()
+                .filter(|mark| matches!(mark.name.as_str(), "insertion" | "deletion"))
+                .cloned()
+                .collect();
+            vec![embed_unit("field", map_from_value(value), &revisions, 1)]
         }
         "drawing" => vec![embed_unit(
             "image",
@@ -3284,7 +4304,7 @@ fn hyperlink_to_units(
             }
             "simpleField" | "complexField" => {
                 opaque_sequences.extend(nested_sequence_names(child));
-                let (payload, marks) = field_payload(child, style_formatting, source);
+                let (payload, marks) = field_payload(child, style_formatting, styles, source);
                 let marks: Vec<Mark> = marks
                     .into_iter()
                     .chain(extra_marks.iter().cloned())
@@ -3332,9 +4352,17 @@ fn field_to_units(
     projection_id: usize,
     opaque_sequences: &mut Vec<String>,
 ) -> Vec<InlineUnit> {
-    let result = array(field(field(Some(value), "structuredResult"), "inline"));
+    if numeric_field_instruction(string(field(Some(value), "instruction")).unwrap_or_default())
+        || string(field(Some(value), "type")) != Some("complexField")
+    {
+        opaque_sequences.extend(nested_sequence_names(value));
+        let (payload, marks) = field_payload(value, style_formatting, styles, source);
+        return vec![embed_unit("field", payload, &marks, 1)];
+    }
+    let result = structured_field_result(value).unwrap_or(&[]);
     let code = array(field(field(Some(value), "structuredCode"), "inline"));
-    let projected_children: Vec<_> = code
+    let entry_runs = unlinked_toc_entry_runs(value).map_or(0, |runs| runs.len());
+    let projected_children = code
         .iter()
         .enumerate()
         .map(|(index, child)| (-(index as isize) - 1, child))
@@ -3343,25 +4371,14 @@ fn field_to_units(
                 .iter()
                 .enumerate()
                 .map(|(index, child)| (index as isize, child)),
-        )
-        .collect();
-    if numeric_field_instruction(string(field(Some(value), "instruction")).unwrap_or_default())
-        || string(field(Some(value), "type")) != Some("complexField")
-        || !projected_children.iter().any(|(_, child)| {
-            matches!(
-                string(field(Some(child), "type")),
-                Some("hyperlink" | "simpleField")
-            )
-        })
-    {
-        opaque_sequences.extend(nested_sequence_names(value));
-        let (payload, marks) = field_payload(value, style_formatting, source);
-        return vec![embed_unit("field", payload, &marks, 1)];
-    }
+        );
     let mut units = Vec::new();
     let mut children = Vec::new();
     for (index, child) in projected_children {
         let mut projected = match string(field(Some(child), "type")) {
+            Some("run") if index >= 0 && (index as usize) < entry_runs => {
+                run_to_units(child, style_formatting, styles, &[], source)
+            }
             Some("hyperlink") => {
                 opaque_sequences.extend(hyperlink_sequence_names(child));
                 hyperlink_to_units(
@@ -3375,7 +4392,7 @@ fn field_to_units(
             }
             Some("simpleField") => {
                 opaque_sequences.extend(nested_sequence_names(child));
-                let (payload, marks) = field_payload(child, style_formatting, source);
+                let (payload, marks) = field_payload(child, style_formatting, styles, source);
                 vec![embed_unit("field", payload, &marks, 1)]
             }
             _ => continue,
@@ -3393,31 +4410,46 @@ fn field_to_units(
         }
         units.extend(projected);
     }
-    let mut visible = value.clone();
-    visible["fieldResult"] = Value::Array(
-        result
-            .iter()
-            .filter(|child| string(field(Some(child), "type")) == Some("run"))
-            .cloned()
-            .collect(),
-    );
-    let (mut payload, marks) = field_payload(&visible, style_formatting, source);
     let sequence_owner = string(field(Some(value), "instruction"))
         .and_then(docx_layout::sequence_fields::sequence_name)
         .is_some();
-    opaque_sequences.extend(nested_sequence_names(if sequence_owner {
-        value
+    if children.is_empty() || sequence_owner {
+        opaque_sequences.extend(nested_sequence_names(value));
     } else {
-        &visible
-    }));
-    payload.insert(
-        "fieldData".to_owned(),
-        Value::String(source_json(value, source)),
+        let mut visible = value.clone();
+        visible["fieldResult"] = Value::Array(
+            result
+                .iter()
+                .filter(|child| string(field(Some(child), "type")) == Some("run"))
+                .cloned()
+                .collect(),
+        );
+        opaque_sequences.extend(nested_sequence_names(&visible));
+    }
+    let (mut payload, marks) = field_payload_with_projection(
+        value,
+        style_formatting,
+        styles,
+        source,
+        !children.is_empty(),
     );
-    payload.insert(
-        "resultProjection".to_owned(),
-        json!({"id":projection_id, "children":children}),
-    );
+    if !children.is_empty() {
+        payload.insert(
+            "resultProjection".to_owned(),
+            json!({"id":projection_id, "children":children}),
+        );
+    }
+    if ["structuredCode", "structuredResult"]
+        .iter()
+        .any(|key| matches!(part_block_count(value, key), Some(Some(_))))
+    {
+        let projection = if entry_runs > 0 {
+            "unlinkedToc"
+        } else {
+            "standard"
+        };
+        payload.insert("spanningFieldProjection".to_owned(), json!(projection));
+    }
     units.push(embed_unit("field", payload, &marks, 1));
     units
 }
@@ -3540,7 +4572,7 @@ fn inline_container_units(
         }
         "simpleField" | "complexField" => {
             opaque_sequences.extend(nested_sequence_names(child));
-            let (payload, marks) = field_payload(child, style_formatting, source);
+            let (payload, marks) = field_payload(child, style_formatting, styles, source);
             vec![embed_unit("field", payload, &marks, 1)]
         }
         "inlineSdt" => vec![embed_unit(
@@ -3646,7 +4678,7 @@ fn sdt_payload(
             }
             "simpleField" | "complexField" => {
                 opaque_sequences.extend(nested_sequence_names(child));
-                let (payload, marks) = field_payload(child, style_formatting, source);
+                let (payload, marks) = field_payload(child, style_formatting, styles, source);
                 append(&mut content, embed_unit("field", payload, &marks, 1));
             }
             "inlineSdt" => append(
@@ -3825,34 +4857,11 @@ fn resolved_text_formatting(formatting: Option<&Value>, styles: &StyleResolver) 
     merge_text_formatting(style.as_deref(), formatting)
 }
 
-fn paragraph_attrs(
-    paragraph: &Value,
-    styles: &StyleResolver,
-    units: &[InlineUnit],
-    unit_counts: &[usize],
-    run_boundaries: Option<Vec<Value>>,
-) -> JsonObject {
-    let formatting = field(Some(paragraph), "formatting");
-    let style_id = string(field(formatting, "styleId"));
-    let list = field(Some(paragraph), "listRendering");
-    let direct_value = field(formatting, "indentFirstLine");
-    let direct_nonzero = direct_value.filter(|value| number(Some(value)) != Some(0.0));
-    let list_value = field(list, "indentFirstLine");
-    let (selected_first, selected_hanging) = if let Some(value) = direct_nonzero {
-        (Some(value), field(formatting, "hangingIndent"))
-    } else if let Some(value) = list_value {
-        (Some(value), field(list, "hangingIndent"))
-    } else if let Some(value) = direct_value {
-        (Some(value), field(formatting, "hangingIndent"))
-    } else {
-        (None, None)
-    };
+/// The list attributes seeding stores for a paragraph whose `listRendering` is `list`; an
+/// attribute the rendering gives no value is left out.
+fn list_rendering_attrs(list: Option<&Value>) -> JsonObject {
     let mut attrs = JsonObject::new();
     for (key, value) in [
-        ("paraId", field(Some(paragraph), "paraId")),
-        ("textId", field(Some(paragraph), "textId")),
-        ("numPr", field(formatting, "numPr")),
-        ("numPrFromStyle", field(formatting, "numPrFromStyle")),
         ("listNumFmt", field(list, "numFmt")),
         ("listIsBullet", field(list, "isBullet")),
         ("listMarker", field(list, "marker")),
@@ -3869,15 +4878,12 @@ fn paragraph_attrs(
         ),
         ("listAbstractNumId", field(list, "abstractNumId")),
         ("listStartOverride", field(list, "startOverride")),
-        ("_originalFormatting", formatting),
-        ("cnfStyle", field(formatting, "cnfStyle")),
     ] {
         if let Some(value) = value.filter(|value| !value.is_null()) {
             attrs.insert(key.to_owned(), drop_nulls(value.clone()));
         }
     }
     for (key, value) in [
-        ("styleId", style_id),
         (
             "listMarkerFontFamily",
             string(field(list, "markerFontFamily")).filter(|value| !value.is_empty()),
@@ -3893,6 +4899,73 @@ fn paragraph_attrs(
     }
     if let Some(size) = number(field(list, "markerFontSize")).filter(|value| *value != 0.0) {
         attrs.insert("listMarkerFontSize".to_owned(), json!(size));
+    }
+    attrs
+}
+
+/// The list attributes seeding stores for a paragraph whose list renders as `rendering`, its
+/// bullet shown as parsing shows it; `None` when an attribute does not convert.
+pub(crate) fn rendered_list_attrs(
+    mut rendering: docx_parse::ListRendering,
+) -> Option<BTreeMap<String, Any>> {
+    if rendering.is_bullet {
+        rendering.marker = crate::paragraph_facts::shown_bullet(
+            &rendering.marker,
+            rendering.marker_font_family.as_deref(),
+        );
+    }
+    let list = serde_json::to_value(rendering).ok()?;
+    list_rendering_attrs(Some(&list))
+        .into_iter()
+        .map(|(key, value)| Some((key, any_from_value(value).ok()?)))
+        .collect()
+}
+
+fn paragraph_attrs(
+    paragraph: &Value,
+    styles: &StyleResolver,
+    units: &[InlineUnit],
+    unit_counts: &[usize],
+    run_boundaries: Option<Vec<Value>>,
+) -> JsonObject {
+    let formatting = field(Some(paragraph), "formatting");
+    let style_id = string(field(formatting, "styleId"));
+    let list = field(Some(paragraph), "listRendering");
+    let num_id = number(field(field(formatting, "numPr"), "numId"));
+    let cancels_style_indents = num_id == Some(0.0)
+        && field(formatting, "numPrFromStyle").is_none_or(Value::is_null)
+        && style_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| styles.style(id))
+            .is_some_and(|style| string(field(Some(style), "type")) == Some("paragraph"));
+    let list_indent = if cancels_style_indents { None } else { list };
+    let direct_value = field(formatting, "indentFirstLine");
+    let direct_nonzero = direct_value.filter(|value| number(Some(value)) != Some(0.0));
+    let list_value = field(list_indent, "indentFirstLine");
+    let (selected_first, selected_hanging) = if let Some(value) = direct_nonzero {
+        (Some(value), field(formatting, "hangingIndent"))
+    } else if let Some(value) = list_value {
+        (Some(value), field(list_indent, "hangingIndent"))
+    } else if let Some(value) = direct_value {
+        (Some(value), field(formatting, "hangingIndent"))
+    } else {
+        (None, None)
+    };
+    let mut attrs = list_rendering_attrs(list);
+    for (key, value) in [
+        ("paraId", field(Some(paragraph), "paraId")),
+        ("textId", field(Some(paragraph), "textId")),
+        ("numPr", field(formatting, "numPr")),
+        ("numPrFromStyle", field(formatting, "numPrFromStyle")),
+        ("_originalFormatting", formatting),
+        ("cnfStyle", field(formatting, "cnfStyle")),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            attrs.insert(key.to_owned(), drop_nulls(value.clone()));
+        }
+    }
+    if let Some(style_id) = style_id {
+        attrs.insert("styleId".to_owned(), Value::String(style_id.to_owned()));
     }
     if styles.enabled {
         let style = styles.resolve_paragraph_style(style_id);
@@ -3913,37 +4986,53 @@ fn paragraph_attrs(
                 .flatten()
                 .unwrap_or(Value::Null),
         );
-        let numbering_removed = number(field(field(formatting, "numPr"), "numId")) == Some(0.0)
+        let numbering_removed = num_id == Some(0.0)
             && field(style_ppr_ref, "numPr").is_some()
             && number(field(field(style_ppr_ref, "numPr"), "numId")) != Some(0.0);
+        let paragraph_style = if cancels_style_indents {
+            style_id.and_then(|id| styles.style(id))
+        } else {
+            None
+        };
+        let style_indents = field(paragraph_style, "pPr");
+        let zero = Value::from(0);
+        let inherited_left = if number(field(style_indents, "indentLeft")).is_some() {
+            Some(&zero)
+        } else {
+            field(style_ppr_ref, "indentLeft")
+        };
+        let cancels_first = number(field(style_indents, "indentFirstLine")).is_some();
+        let (inherited_first, inherited_hanging) = if cancels_first {
+            (Some(&zero), None)
+        } else if numbering_removed {
+            (None, None)
+        } else {
+            (
+                field(style_ppr_ref, "indentFirstLine"),
+                field(style_ppr_ref, "hangingIndent"),
+            )
+        };
         attrs.insert(
             "indentLeft".to_owned(),
             field(formatting, "indentLeft")
-                .or_else(|| field(list, "indentLeft"))
-                .or_else(|| field(style_ppr_ref, "indentLeft"))
+                .or_else(|| field(list_indent, "indentLeft"))
+                .or(inherited_left)
                 .cloned()
                 .unwrap_or(Value::Null),
         );
         attrs.insert(
             "indentFirstLine".to_owned(),
-            if selected_first.is_some() {
-                selected_first
-            } else if numbering_removed {
-                None
-            } else {
-                field(style_ppr_ref, "indentFirstLine")
-            }
-            .cloned()
-            .unwrap_or(Value::Null),
+            selected_first
+                .or(inherited_first)
+                .cloned()
+                .unwrap_or(Value::Null),
         );
         attrs.insert(
             "hangingIndent".to_owned(),
             if selected_first.is_some() {
                 selected_hanging
-            } else if numbering_removed {
-                None
             } else {
-                field(style_ppr_ref, "hangingIndent")
+                inherited_hanging
             }
             .cloned()
             .unwrap_or(Value::Bool(false)),
@@ -4003,7 +5092,7 @@ fn paragraph_attrs(
         attrs.insert(
             "indentLeft".to_owned(),
             field(formatting, "indentLeft")
-                .or_else(|| field(list, "indentLeft"))
+                .or_else(|| field(list_indent, "indentLeft"))
                 .cloned()
                 .unwrap_or(Value::Null),
         );
@@ -4492,11 +5581,61 @@ fn unmodelled_nodes(content: &Value, output: &mut Vec<String>) {
 /// A paragraph's units and pilcrow properties, with the content seeding leaves out of them.
 struct ParagraphUnits {
     units: Vec<InlineUnit>,
+    unit_counts: Vec<usize>,
     comment_marks: Vec<CommentMark>,
+    raw_marks: Vec<RawMark>,
     ppr: JsonObject,
     omitted: Vec<Omitted>,
     breaks: Vec<FlowBreak>,
     opaque_sequences: Vec<String>,
+}
+
+/// A kept inline element written without content, before the unit at `unit`.
+struct RawMark {
+    unit: usize,
+    assoc: yrs::Assoc,
+    xml: String,
+}
+
+pub(crate) fn kept_word_inline(xml: &str) -> bool {
+    let xml = xml.trim_start();
+    xml.starts_with("<w:")
+        || xml.split([' ', '\n', '\r', '\t', '/', '>']).next() == Some("<mc:AlternateContent")
+}
+
+/// The side a kept inline element's anchor sticks to when it is written without content: the
+/// unit before it for an element whose name ends in `End`, the unit after it otherwise. `None`
+/// for an element holding content, which seeds as one embed.
+fn raw_mark_assoc(xml: &str) -> Option<yrs::Assoc> {
+    let tag = xml.trim().strip_prefix('<')?;
+    let mut quote = None;
+    let mut close = None;
+    for (index, ch) in tag.char_indices() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => {
+                close = Some(index);
+                break;
+            }
+            None => {}
+        }
+    }
+    let close = close?;
+    let head = tag[..close].strip_suffix('/')?;
+    if close + 1 != tag.len() {
+        return None;
+    }
+    let name = head
+        .split(|ch: char| ch.is_whitespace() || ch == '/')
+        .next()
+        .filter(|name| !name.is_empty())?;
+    Some(if name.ends_with("End") {
+        yrs::Assoc::Before
+    } else {
+        yrs::Assoc::After
+    })
 }
 
 fn paragraph_units(
@@ -4510,11 +5649,14 @@ fn paragraph_units(
     let mut breaks = Vec::new();
     let mut opaque_sequences = Vec::new();
     let mut comment_marks = Vec::new();
+    let mut raw_marks = Vec::new();
+    let mut move_range_starts = HashMap::new();
     let mut boundaries = Some(Vec::new());
     let mut unit_counts = Vec::new();
     let style_formatting = paragraph_style_formatting(paragraph, styles, extra_run_formatting);
     for content in array(field(Some(paragraph), "content")) {
         let start = units.len();
+        let mut seeded_raw = false;
         match string(field(Some(content), "type")).unwrap_or_default() {
             "commentRangeStart" | "commentRangeEnd" => {
                 if let Some(id) = field(Some(content), "id") {
@@ -4522,6 +5664,43 @@ fn paragraph_units(
                         unit: start,
                         start: string(field(Some(content), "type")) == Some("commentRangeStart"),
                         id: js_string(id),
+                    });
+                }
+            }
+            kind @ ("moveFromRangeStart" | "moveToRangeStart" | "moveFromRangeEnd"
+            | "moveToRangeEnd") => {
+                let element = match kind {
+                    "moveFromRangeStart" => "w:moveFromRangeStart",
+                    "moveToRangeStart" => "w:moveToRangeStart",
+                    "moveFromRangeEnd" => "w:moveFromRangeEnd",
+                    _ => "w:moveToRangeEnd",
+                };
+                if let Some(id) = field(Some(content), "id").and_then(Value::as_f64) {
+                    let range = (kind.starts_with("moveFrom"), js_number(id));
+                    let mut writer = XmlWriter::with_capacity(80);
+                    writer.start_element(element).attribute("w:id", &range.1);
+                    let assoc = if kind.ends_with("Start") {
+                        move_range_starts.insert(range, start);
+                        for (key, attribute) in [
+                            ("author", "w:author"),
+                            ("date", "w:date"),
+                            ("name", "w:name"),
+                        ] {
+                            if let Some(value) = string(field(Some(content), key)) {
+                                writer.attribute(attribute, value);
+                            }
+                        }
+                        Assoc::After
+                    } else if move_range_starts.get(&range) == Some(&start) {
+                        Assoc::After
+                    } else {
+                        Assoc::Before
+                    };
+                    writer.end_element();
+                    raw_marks.push(RawMark {
+                        unit: start,
+                        assoc,
+                        xml: writer.finish(),
                     });
                 }
             }
@@ -4590,12 +5769,33 @@ fn paragraph_units(
                 boundaries = None;
                 units.push(embed_unit("math", math_payload(content), &[], 1));
             }
-            "bookmarkStart" | "bookmarkEnd" | "rawXml" => {}
+            "rawXml"
+                if !kept_word_inline(string(field(Some(content), "xml")).unwrap_or_default()) => {}
+            "rawXml" => {
+                let xml = string(field(Some(content), "xml")).unwrap_or_default();
+                if let Some(assoc) = raw_mark_assoc(xml) {
+                    raw_marks.push(RawMark {
+                        unit: start,
+                        assoc,
+                        xml: xml.to_owned(),
+                    });
+                } else {
+                    seeded_raw = true;
+                    let payload = JsonObject::from([("xml".to_owned(), json!(xml))]);
+                    units.push(embed_unit(RAW_INLINE_KIND, payload, &[], 1));
+                    if let Some(run_boundaries) = &mut boundaries {
+                        run_boundaries.push(json!({ "text": "\u{fffc}", "formatsRun": false }));
+                    }
+                }
+            }
+            "bookmarkStart" | "bookmarkEnd" => {}
             _ => boundaries = None,
         }
         content_breaks(content, start, styles, source, &mut breaks, true, false);
         let mut elements = Vec::new();
-        unmodelled_nodes(content, &mut elements);
+        if !seeded_raw {
+            unmodelled_nodes(content, &mut elements);
+        }
         if !elements.is_empty() {
             let kind = string(field(Some(content), "type")).unwrap_or_default();
             let (unit, in_control) = match kind {
@@ -4616,7 +5816,9 @@ fn paragraph_units(
     ParagraphUnits {
         ppr: para_attrs_to_ppr(attrs),
         units,
+        unit_counts,
         comment_marks,
+        raw_marks,
         omitted,
         breaks,
         opaque_sequences,
@@ -4635,12 +5837,13 @@ fn floating_run_content(content: &Value) -> bool {
     match string(field(Some(content), "type")) {
         Some("drawing") => {
             let wrap = field(field(Some(content), "image"), "wrap");
-            string(field(wrap, "type")).is_some_and(|kind| kind != "inline")
+            string(field(wrap, "type")).is_some_and(|kind| !crate::bridge::inline_wrap(Some(kind)))
         }
         Some("shape") => {
             let shape = field(Some(content), "shape");
-            field(shape, "wrap").is_some_and(|wrap| !wrap.is_null())
-                || field(shape, "position").is_some_and(|position| !position.is_null())
+            field(shape, "wrap").is_some_and(|wrap| {
+                !wrap.is_null() && !crate::bridge::inline_wrap(string(field(Some(wrap), "type")))
+            }) || field(shape, "position").is_some_and(|position| !position.is_null())
         }
         _ => false,
     }
@@ -4929,6 +6132,7 @@ pub(crate) fn border_side_sources(
 fn cell_borders(
     formatting: Option<&Value>,
     table_borders: Option<&Value>,
+    style_borders: Option<&Value>,
     first_row: bool,
     last_row: bool,
     first_column: bool,
@@ -4942,12 +6146,8 @@ fn cell_borders(
                 .collect(),
         )
     });
-    let direct = field(formatting, "borders");
-    if inherited.is_none() && direct.is_none() {
-        None
-    } else {
-        merge_plain(inherited.as_ref(), direct)
-    }
+    let inherited = merge_plain(inherited.as_ref(), style_borders);
+    merge_plain(inherited.as_ref(), field(formatting, "borders"))
 }
 
 pub(crate) fn synthesized_cell_width(
@@ -4976,6 +6176,7 @@ struct CellOptions<'a> {
     first_column: bool,
     last_column: bool,
     table_borders: Option<&'a Value>,
+    style_cell: Option<&'a Value>,
     default_margins: Option<&'a Value>,
     theme: Option<&'a Value>,
     table_bidi: bool,
@@ -4989,8 +6190,17 @@ fn structural_attrs(mut attrs: JsonObject, skipped: &[&str]) -> JsonObject {
 
 fn project_cell<'a>(cell: &'a Value, options: CellOptions<'_>) -> ProjectedCell<'a> {
     let formatting = field(Some(cell), "formatting");
-    let background =
-        resolve_color_to_hex(field(field(formatting, "shading"), "fill"), options.theme);
+    let shading = field(formatting, "shading")
+        .filter(|value| !value.is_null())
+        .or_else(|| field(options.style_cell, "shading"));
+    let background = if string(field(shading, "pattern")) == Some("solid") {
+        Some(
+            resolve_color_to_hex(field(shading, "color"), options.theme)
+                .unwrap_or_else(|| "000000".to_string()),
+        )
+    } else {
+        resolve_color_to_hex(field(shading, "fill"), options.theme)
+    };
     let width = field(field(formatting, "width"), "value")
         .cloned()
         .or_else(|| options.grid_width.map(|value| json!(value)));
@@ -5031,6 +6241,7 @@ fn project_cell<'a>(cell: &'a Value, options: CellOptions<'_>) -> ProjectedCell<
         "borders": cell_borders(
             formatting,
             options.table_borders,
+            field(options.style_cell, "borders"),
             options.first_row,
             options.last_row,
             options.first_column,
@@ -5146,25 +6357,155 @@ fn table_cell_style_formatting(
     };
     let mut result = field(style, property).cloned();
     let parts = array(field(style, "tblStylePr"));
-    if property == "rPr" {
-        let whole = parts
-            .iter()
-            .find(|part| string(field(Some(part), "type")) == Some("wholeTable"));
-        result = merge(result.as_ref(), field(whole, property));
-    }
     if !parts
         .iter()
         .any(|part| field(Some(part), property).is_some())
     {
         return result;
     }
+    for (region, _) in table_style_regions(
+        table,
+        style,
+        row_index,
+        start_column,
+        end_column,
+        columns,
+        1,
+    ) {
+        if region == "wholeTable" && property != "rPr" {
+            continue;
+        }
+        let conditional = parts
+            .iter()
+            .find(|part| string(field(Some(part), "type")) == Some(region));
+        result = merge(result.as_ref(), field(conditional, property));
+    }
+    result
+}
+
+/// Whether a cell takes its top, bottom, left and right border from the table's outer sides.
+fn cell_outer_edges(
+    rows: usize,
+    row_index: usize,
+    start_column: usize,
+    end_column: usize,
+    total_columns: usize,
+) -> [bool; 4] {
+    [
+        row_index == 0,
+        row_index + 1 == rows,
+        start_column == 0,
+        end_column == total_columns,
+    ]
+}
+
+/// The shading and edge borders a cell takes from its table style's `tcPr` and active
+/// conditional parts.
+fn table_cell_style_properties(
+    table: &Value,
+    style: Option<&Value>,
+    row_index: usize,
+    start_column: usize,
+    end_column: usize,
+    columns: usize,
+    rowspan: usize,
+    outer: [bool; 4],
+) -> Option<Value> {
+    let parts = array(field(style, "tblStylePr"));
+    if field(style, "tcPr").is_none()
+        && !parts.iter().any(|part| field(Some(part), "tcPr").is_some())
+    {
+        return None;
+    }
+    let regions = table_style_regions(
+        table,
+        style,
+        row_index,
+        start_column,
+        end_column,
+        columns,
+        rowspan,
+    );
+    let ltr = !truthy(field(field(Some(table), "formatting"), "bidi"));
+    let outer = [outer[0], outer[1], outer[2] && ltr, outer[3] && ltr];
+    let mut shading = field(field(style, "tcPr"), "shading");
+    let layers = regions
+        .into_iter()
+        .filter(|(region, _)| *region != "wholeTable")
+        .map(|(region, edges)| {
+            let conditional = parts
+                .iter()
+                .find(|part| string(field(Some(part), "type")) == Some(region));
+            (
+                field(conditional, "tcPr"),
+                edges,
+                region.starts_with("band"),
+            )
+        });
+    let mut borders = Map::new();
+    for (properties, [top, bottom, left, right], band) in layers {
+        if let Some(value) = field(properties, "shading") {
+            shading = Some(value);
+        }
+        if let Some(sides) = object(field(properties, "borders")) {
+            for ((edge, side), on_outer) in border_side_sources(top, bottom, left, right)
+                .into_iter()
+                .zip(outer)
+            {
+                let Some(border) = sides.get(side) else {
+                    continue;
+                };
+                let cleared = matches!(string(field(Some(border), "style")), Some("nil" | "none"));
+                if band && on_outer && cleared {
+                    borders.remove(edge);
+                } else {
+                    borders.insert(edge.to_owned(), border.clone());
+                }
+            }
+        }
+    }
+    (shading.is_some() || !borders.is_empty()).then(|| {
+        json!({
+            "shading": nullish(shading),
+            "borders": (!borders.is_empty()).then_some(Value::Object(borders))
+        })
+    })
+}
+
+/// The table style regions active for a cell in precedence order, each with whether the cell
+/// sits on the region's top, bottom, left and right edge.
+fn table_style_regions(
+    table: &Value,
+    style: Option<&Value>,
+    row_index: usize,
+    start_column: usize,
+    end_column: usize,
+    columns: usize,
+    rowspan: usize,
+) -> Vec<(&'static str, [bool; 4])> {
     let formatting = field(Some(table), "formatting");
     let style_formatting = field(style, "tblPr");
     let look = field(formatting, "look").or_else(|| field(style_formatting, "look"));
     let mask = string(field(look, "value"))
         .and_then(|value| u32::from_str_radix(value, 16).ok())
         .unwrap_or(if look.is_none() { 0x04a0 } else { 0 });
-    let flag = |key, bit| boolean(field(look, key)).unwrap_or(mask & bit != 0);
+    let named = [
+        "firstRow",
+        "lastRow",
+        "firstColumn",
+        "lastColumn",
+        "noHBand",
+        "noVBand",
+    ]
+    .into_iter()
+    .any(|key| boolean(field(look, key)).is_some());
+    let flag = |key, bit| {
+        if named {
+            boolean(field(look, key)) == Some(true)
+        } else {
+            mask & bit != 0
+        }
+    };
     let first_row = flag("firstRow", 0x20);
     let last_row = flag("lastRow", 0x40);
     let first_column = flag("firstColumn", 0x80);
@@ -5182,51 +6523,93 @@ fn table_cell_style_formatting(
     let at_first_column = first_column && start_column == 0;
     let at_last_column = last_column && end_column == columns;
     let band_size = |key| {
-        number(field(formatting, key).or_else(|| field(style_formatting, key))).unwrap_or(1.0)
+        number(field(formatting, key).or_else(|| field(style_formatting, key))).unwrap_or(0.0)
     };
     let row_band_size = band_size("styleRowBandSize");
     let column_band_size = band_size("styleColBandSize");
-    let mut regions = Vec::new();
+    let top = row_index == 0;
+    let last_spanned_row = row_index + rowspan.max(1) - 1;
+    let bottom = last_spanned_row + 1 >= rows.len();
+    let left = start_column == 0;
+    let right = end_column == columns;
+    let band_of = |position: usize, size: f64| (position as f64 / size).floor();
+    let mut regions = vec![("wholeTable", [top, bottom, left, right])];
     if !flag("noHBand", 0x200) && !at_first_row && !at_last_row && row_band_size > 0.0 {
-        let band =
-            (row_index.saturating_sub(usize::from(first_row)) as f64 / row_band_size).floor();
-        regions.push(if band % 2.0 == 0.0 {
-            "band1Horz"
-        } else {
-            "band2Horz"
-        });
+        let position = row_index.saturating_sub(usize::from(first_row));
+        let band = band_of(position, row_band_size);
+        let body_end = rows.len().saturating_sub(usize::from(last_row));
+        regions.push((
+            if band % 2.0 == 0.0 {
+                "band1Horz"
+            } else {
+                "band2Horz"
+            },
+            [
+                position == 0 || band_of(position - 1, row_band_size) != band,
+                last_spanned_row + 1 >= body_end
+                    || band_of(position + last_spanned_row - row_index + 1, row_band_size)
+                        != band_of(position + last_spanned_row - row_index, row_band_size),
+                left,
+                right,
+            ],
+        ));
     }
     if !flag("noVBand", 0x400) && !at_first_column && !at_last_column && column_band_size > 0.0 {
-        let band = (start_column.saturating_sub(usize::from(first_column)) as f64
-            / column_band_size)
-            .floor();
-        regions.push(if band % 2.0 == 0.0 {
-            "band1Vert"
-        } else {
-            "band2Vert"
-        });
+        let position = start_column.saturating_sub(usize::from(first_column));
+        let band = band_of(position, column_band_size);
+        let last = end_column.saturating_sub(usize::from(first_column) + 1);
+        let body_end = columns.saturating_sub(usize::from(last_column));
+        regions.push((
+            if band % 2.0 == 0.0 {
+                "band1Vert"
+            } else {
+                "band2Vert"
+            },
+            [
+                top,
+                bottom,
+                position == 0 || band_of(position - 1, column_band_size) != band,
+                end_column >= body_end
+                    || band_of(last + 1, column_band_size) != band_of(last, column_band_size),
+            ],
+        ));
     }
-    for (region, active) in [
-        ("firstCol", at_first_column),
-        ("lastCol", at_last_column),
-        ("firstRow", at_first_row),
-        ("lastRow", at_last_row),
-        ("nwCell", at_first_row && at_first_column),
-        ("neCell", at_first_row && at_last_column),
-        ("swCell", at_last_row && at_first_column),
-        ("seCell", at_last_row && at_last_column),
+    for (region, active, edges) in [
+        ("firstCol", at_first_column, [top, bottom, true, true]),
+        ("lastCol", at_last_column, [top, bottom, true, true]),
+        ("firstRow", at_first_row, [true, true, left, right]),
+        ("lastRow", at_last_row, [true, true, left, right]),
+        ("nwCell", at_first_row && at_first_column, [true; 4]),
+        ("neCell", at_first_row && at_last_column, [true; 4]),
+        ("swCell", at_last_row && at_first_column, [true; 4]),
+        ("seCell", at_last_row && at_last_column, [true; 4]),
     ] {
         if active {
-            regions.push(region);
+            regions.push((region, edges));
         }
     }
-    for region in regions {
-        let conditional = parts
-            .iter()
-            .find(|part| string(field(Some(part), "type")) == Some(region));
-        result = merge(result.as_ref(), field(conditional, property));
+    regions
+}
+
+/// The grid columns a row's cells measure their outer edges against.
+fn row_total_columns(table: &Value) -> usize {
+    let widths = array(field(Some(table), "columnWidths")).len();
+    if widths > 0 {
+        return widths;
     }
-    result
+    array(field(Some(table), "rows"))
+        .iter()
+        .map(|row| {
+            array(field(Some(row), "cells"))
+                .iter()
+                .map(|cell| {
+                    number(field(field(Some(cell), "formatting"), "gridSpan")).unwrap_or(1.0)
+                        as usize
+                })
+                .sum()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn project_row<'a>(
@@ -5270,22 +6653,7 @@ fn project_row<'a>(
         .collect();
     let total_width: f64 = widths.iter().flatten().sum();
     let rows = array(field(Some(table), "rows"));
-    let total_columns = if !widths.is_empty() {
-        widths.len()
-    } else {
-        rows.iter()
-            .map(|row| {
-                array(field(Some(row), "cells"))
-                    .iter()
-                    .map(|cell| {
-                        number(field(field(Some(cell), "formatting"), "gridSpan")).unwrap_or(1.0)
-                            as usize
-                    })
-                    .sum()
-            })
-            .max()
-            .unwrap_or(0)
-    };
+    let total_columns = row_total_columns(table);
     let grid_before = row_grid_before(row);
     let cells_source = array(field(Some(row), "cells"));
     let mut column = 0usize;
@@ -5300,6 +6668,17 @@ fn project_row<'a>(
         if span.is_some_and(|(_, skip)| *skip) {
             continue;
         }
+        let outer = cell_outer_edges(rows.len(), row_index, start_column, column, total_columns);
+        let style_cell = table_cell_style_properties(
+            table,
+            style_context.style,
+            row_index,
+            start_column,
+            column,
+            style_context.column_count,
+            span.map(|(rowspan, _)| *rowspan).unwrap_or(1),
+            outer,
+        );
         let mut projected = project_cell(
             cell,
             CellOptions {
@@ -5310,11 +6689,12 @@ fn project_row<'a>(
                     )),
                 rowspan: span.map(|(rowspan, _)| *rowspan).unwrap_or(1),
                 grid_width,
-                first_row: row_index == 0,
-                last_row: row_index + 1 == rows.len(),
-                first_column: start_column == 0,
-                last_column: column == total_columns,
+                first_row: outer[0],
+                last_row: outer[1],
+                first_column: outer[2],
+                last_column: outer[3],
                 table_borders: style_context.borders,
+                style_cell: style_cell.as_ref(),
                 default_margins: style_context.margins,
                 theme: style_context.theme,
                 table_bidi: truthy(field(field(Some(table), "formatting"), "bidi")),
@@ -5353,6 +6733,17 @@ fn project_row<'a>(
                 "content": [{ "type": "paragraph", "content": [] }]
             })
         };
+        let outer = cell_outer_edges(rows.len(), row_index, 0, total_columns, total_columns);
+        let style_cell = table_cell_style_properties(
+            table,
+            style_context.style,
+            row_index,
+            0,
+            total_columns,
+            style_context.column_count,
+            1,
+            outer,
+        );
         let projected = project_cell(
             &synthetic,
             CellOptions {
@@ -5363,11 +6754,12 @@ fn project_row<'a>(
                     )),
                 rowspan: 1,
                 grid_width: (total_width > 0.0).then_some(100.0),
-                first_row: row_index == 0,
-                last_row: row_index + 1 == rows.len(),
-                first_column: true,
-                last_column: true,
+                first_row: outer[0],
+                last_row: outer[1],
+                first_column: outer[2],
+                last_column: outer[3],
                 table_borders: style_context.borders,
+                style_cell: style_cell.as_ref(),
                 default_margins: style_context.margins,
                 theme: style_context.theme,
                 table_bidi: truthy(field(field(Some(table), "formatting"), "bidi")),
@@ -5402,6 +6794,22 @@ fn project_row<'a>(
     }
 }
 
+/// A table's effective style, its own else the default table style, and its borders: its own,
+/// else its style's, else the default table style's.
+fn table_style_borders<'a>(
+    formatting: Option<&'a Value>,
+    styles: &'a StyleResolver,
+) -> (Option<&'a Value>, Option<&'a Value>) {
+    let default_style = styles.default_style("table");
+    let table_style = string(field(formatting, "styleId"))
+        .or_else(|| default_style.and_then(|style| string(field(Some(style), "styleId"))))
+        .and_then(|id| styles.style(id));
+    let borders = field(formatting, "borders")
+        .or_else(|| field(field(table_style, "tblPr"), "borders"))
+        .or_else(|| field(field(default_style, "tblPr"), "borders"));
+    (table_style.or(default_style), borders)
+}
+
 fn project_table<'a>(
     table: &'a Value,
     styles: &StyleResolver,
@@ -5414,9 +6822,7 @@ fn project_table<'a>(
     let effective_style_id =
         style_id.or_else(|| default_style.and_then(|style| string(field(Some(style), "styleId"))));
     let table_style = effective_style_id.and_then(|id| styles.style(id));
-    let borders = field(formatting, "borders")
-        .or_else(|| field(field(table_style, "tblPr"), "borders"))
-        .or_else(|| field(field(default_style, "tblPr"), "borders"));
+    let (style, borders) = table_style_borders(formatting, styles);
     let margin_layers: Vec<&Value> = [
         field(formatting, "cellMargins"),
         field(field(table_style, "tblPr"), "cellMargins")
@@ -5505,7 +6911,7 @@ fn project_table<'a>(
                 &row_spans,
                 &TableStyleContext {
                     column_count,
-                    style: table_style.or(default_style),
+                    style,
                     borders,
                     margins: default_margins.as_ref(),
                     theme,
@@ -5555,19 +6961,85 @@ impl BlockCursor {
     }
 }
 
-/// How many story blocks a suppressed field's cached result duplicates.
-fn cached_result_block_count(data: &Value) -> Option<usize> {
-    let blocks = array(field(field(Some(data), "structuredResult"), "blocks"));
-    blocks
-        .last()
-        .is_some_and(|block| {
-            string(field(Some(block), "type")) == Some("paragraph")
-                && array(field(Some(block), "content")).is_empty()
-        })
-        .then(|| blocks.len())
+/// A field embed's data when it may span paragraphs.
+fn spanning_field_data(payload: &JsonObject, depth: usize) -> Option<Value> {
+    payload
+        .get("fieldData")
+        .and_then(Value::as_str)
+        .filter(|data| data.contains("\"block"))
+        .and_then(|data| docx_parse::json::reparse_scanned_model(data, depth).ok())
 }
 
-/// Binds each suppressed field to the story blocks its cached result duplicates.
+/// How many story blocks a field's structured code or result spans after the field's paragraph:
+/// its count, or the number of copies of those blocks a model holding them carries. `Some(None)`
+/// when it does not span paragraphs, `None` when its count is not a block count.
+fn part_block_count(data: &Value, key: &str) -> Option<Option<usize>> {
+    let part = field(Some(data), key);
+    let copies = field(part, "blocks").and_then(Value::as_array);
+    match field(part, "blockCount").filter(|count| !count.is_null()) {
+        Some(count) => count
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .map(Some),
+        None => Some(copies.map(Vec::len)),
+    }
+}
+
+/// The story blocks a field's structured code and result span after the field's paragraph at
+/// `owner`, checked against `blocks`: `None` when neither spans paragraphs, a count is not a
+/// block count, or the span runs past the story.
+fn field_spans(data: &Value, blocks: &[Value], owner: usize) -> Option<(usize, usize)> {
+    let code = part_block_count(data, "structuredCode")?;
+    let result = part_block_count(data, "structuredResult")?;
+    if code.is_none() && result.is_none() {
+        return None;
+    }
+    let (code, result) = (code.unwrap_or(0), result.unwrap_or(0));
+    let end = owner
+        .checked_add(1)?
+        .checked_add(code)?
+        .checked_add(result)?;
+    (end <= blocks.len()).then_some((code, result))
+}
+
+/// The sequences of SEQ fields in the story blocks the fields of a paragraph span.
+fn spanned_sequence_names(
+    units: &[InlineUnit],
+    blocks: &[Value],
+    owner: usize,
+    depth: usize,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for unit in units {
+        let UnitContent::Embed { kind, payload } = &unit.content else {
+            continue;
+        };
+        if kind.as_str() != "field" {
+            continue;
+        }
+        let Some((code, result)) =
+            spanning_field_data(payload, depth).and_then(|data| field_spans(&data, blocks, owner))
+        else {
+            continue;
+        };
+        for block in &blocks[owner + 1..owner + 1 + code + result] {
+            names.extend(nested_sequence_names(block));
+        }
+    }
+    names
+}
+
+/// Where the story blocks a suppressed field's cached result spans start, and how many it spans.
+fn cached_result_blocks(data: &Value, blocks: &[Value], owner: usize) -> Option<(usize, usize)> {
+    let (code, count) = field_spans(data, blocks, owner)?;
+    let start = owner + 1 + code;
+    let last = blocks.get(start + count.checked_sub(1)?)?;
+    let empty_paragraph = string(field(Some(last), "type")) == Some("paragraph")
+        && array(field(Some(last), "content")).is_empty();
+    empty_paragraph.then_some((start, count))
+}
+
+/// Binds each suppressed field to the story blocks its cached result spans.
 fn bind_field_result_blocks(
     units: &mut [InlineUnit],
     story_id: &str,
@@ -5575,6 +7047,7 @@ fn bind_field_result_blocks(
     owner: usize,
     after_owner: BlockCursor,
     table_ids: &mut BTreeMap<usize, String>,
+    depth: usize,
 ) {
     for unit in units {
         let UnitContent::Embed { kind, payload } = &mut unit.content else {
@@ -5591,27 +7064,21 @@ fn bind_field_result_blocks(
         {
             continue;
         }
-        let Some(count) = payload
-            .get("fieldData")
-            .and_then(Value::as_str)
-            .and_then(|data| serde_json::from_str::<Value>(data).ok())
-            .as_ref()
-            .and_then(cached_result_block_count)
+        let Some((start, count)) = spanning_field_data(payload, depth)
+            .and_then(|data| cached_result_blocks(&data, blocks, owner))
         else {
             continue;
         };
-        let Some(duplicated) = blocks.get(owner + 1..owner + 1 + count) else {
-            continue;
-        };
         let mut cursor = after_owner;
-        let mut ids = Vec::with_capacity(duplicated.len());
-        for (offset, block) in duplicated.iter().enumerate() {
+        let mut ids = Vec::with_capacity(count);
+        for (offset, block) in blocks[owner + 1..start + count].iter().enumerate() {
+            let index = owner + 1 + offset;
             let is_table = string(field(Some(block), "type")) == Some("table");
-            let Some(id) = cursor.take(story_id, block) else {
+            let Some(id) = cursor.take(story_id, block).filter(|_| index >= start) else {
                 continue;
             };
             if is_table {
-                table_ids.insert(owner + 1 + offset, id.clone());
+                table_ids.insert(index, id.clone());
             }
             ids.push(Value::String(id));
         }
@@ -5624,15 +7091,17 @@ fn bind_field_result_blocks(
 
 /// Binds each field whose code runs past its paragraph's mark to the paragraph that paragraph
 /// joins (`fieldCodeTarget`) and the paragraphs in between whose marks the code hides
-/// (`fieldCodeMarks`). Word shows the field's paragraph and the target, the paragraph holding the
-/// field's separator or, when the field ends within its code, its code's last paragraph, as one
-/// paragraph. Tables among those blocks leave the field unbound.
+/// (`fieldCodeMarks`), with the fields each of those holds (`fieldCodeFields`). Word shows the
+/// field's paragraph and the target, the paragraph holding the field's separator or, when the
+/// field ends within its code, its code's last paragraph, as one paragraph. Tables among those
+/// blocks leave the field unbound.
 fn bind_field_code_blocks(
     units: &mut [InlineUnit],
     story_id: &str,
     blocks: &[Value],
     owner: usize,
     after_owner: BlockCursor,
+    depth: usize,
 ) {
     for unit in units {
         let UnitContent::Embed { kind, payload } = &mut unit.content else {
@@ -5641,17 +7110,12 @@ fn bind_field_code_blocks(
         if kind.as_str() != "field" {
             continue;
         }
-        let Some(data) = payload
-            .get("fieldData")
-            .and_then(Value::as_str)
-            .filter(|data| data.contains("\"blocks\""))
-            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+        let Some((code, result)) =
+            spanning_field_data(payload, depth).and_then(|data| field_spans(&data, blocks, owner))
         else {
             continue;
         };
-        let code = array(field(field(Some(&data), "structuredCode"), "blocks")).len();
-        let has_result = !array(field(field(Some(&data), "structuredResult"), "blocks")).is_empty();
-        let hidden = match (code, has_result) {
+        let hidden = match (code, result > 0) {
             (0, true)
                 if blocks
                     .get(owner + 1)
@@ -5681,8 +7145,56 @@ fn bind_field_code_blocks(
         let Some(target) = ids.pop() else {
             continue;
         };
+        let fields = joined[..ids.len()]
+            .iter()
+            .map(|block| {
+                let mut found = Vec::new();
+                if let Some(content) = field(Some(block), "content") {
+                    crate::bridge::nested_code_fields(content, &mut found);
+                }
+                let found = found
+                    .into_iter()
+                    .map(|(kind, instruction)| Value::from(vec![kind, instruction]));
+                Value::Array(found.collect())
+            })
+            .collect();
         payload.insert("fieldCodeMarks".to_owned(), Value::Array(ids));
         payload.insert("fieldCodeTarget".to_owned(), target);
+        payload.insert("fieldCodeFields".to_owned(), Value::Array(fields));
+    }
+}
+
+/// Records, for each spanning field, the ids of the story blocks its span covers, raw blocks
+/// aside (`fieldSpanBlocks`).
+fn record_field_span_blocks(
+    units: &mut [InlineUnit],
+    story_id: &str,
+    blocks: &[Value],
+    owner: usize,
+    after_owner: BlockCursor,
+    depth: usize,
+) {
+    for unit in units {
+        let UnitContent::Embed { kind, payload } = &mut unit.content else {
+            continue;
+        };
+        if kind.as_str() != "field" {
+            continue;
+        }
+        let Some((code, result)) =
+            spanning_field_data(payload, depth).and_then(|data| field_spans(&data, blocks, owner))
+        else {
+            continue;
+        };
+        let mut cursor = after_owner;
+        let ids: Vec<Value> = blocks[owner + 1..owner + 1 + code + result]
+            .iter()
+            .filter_map(|block| cursor.take(story_id, block))
+            .map(Value::String)
+            .collect();
+        if !ids.is_empty() {
+            payload.insert("fieldSpanBlocks".to_owned(), Value::Array(ids));
+        }
     }
 }
 
@@ -5754,7 +7266,7 @@ fn add_comment_coverage(plan: &mut StoryPlan) {
 }
 
 /// For each row of `table`, the source index of every cell seeding keeps as a cell story.
-fn source_cells(table: &Value) -> Vec<Vec<usize>> {
+pub(crate) fn source_cells(table: &Value) -> Vec<Vec<usize>> {
     let spans = calculate_row_spans(table);
     array(field(Some(table), "rows"))
         .iter()
@@ -5980,6 +7492,7 @@ fn visit_story(
         story_id: story_id.clone(),
         units: Vec::new(),
         comment_marks: Vec::new(),
+        raw_marks: Vec::new(),
         comment_coverage: Vec::new(),
         measured: (0, 0),
     });
@@ -6072,7 +7585,9 @@ fn visit_story(
                 }
                 let ParagraphUnits {
                     mut units,
+                    unit_counts,
                     comment_marks,
+                    raw_marks,
                     mut ppr,
                     omitted,
                     breaks,
@@ -6135,6 +7650,12 @@ fn visit_story(
                         .map(|ordinal| ordinal as u32),
                     source,
                 });
+                context.opaque_sequences.extend(spanned_sequence_names(
+                    &units,
+                    blocks,
+                    block_index,
+                    context.package_depth,
+                ));
                 bind_field_result_blocks(
                     &mut units,
                     &story_id,
@@ -6142,12 +7663,58 @@ fn visit_story(
                     block_index,
                     cursor,
                     &mut result_table_ids,
+                    context.package_depth,
                 );
-                bind_field_code_blocks(&mut units, &story_id, blocks, block_index, cursor);
+                bind_field_code_blocks(
+                    &mut units,
+                    &story_id,
+                    blocks,
+                    block_index,
+                    cursor,
+                    context.package_depth,
+                );
+                record_field_span_blocks(
+                    &mut units,
+                    &story_id,
+                    blocks,
+                    block_index,
+                    cursor,
+                    context.package_depth,
+                );
+                if story_id == "body" && source {
+                    let retained = RETAINED_PARAGRAPH_PROPERTIES
+                        .into_iter()
+                        .filter_map(|key| {
+                            let value = ppr.get(key).filter(|value| !value.is_null())?;
+                            Some((key.to_owned(), any_from_value(value.clone()).ok()?))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    if !retained.is_empty() {
+                        context
+                            .source
+                            .body_paragraph_properties
+                            .insert(block_id.clone(), retained);
+                    }
+                    record_body_inline_slots(
+                        &mut context.source,
+                        &block_id,
+                        block,
+                        base,
+                        &offsets,
+                        &unit_counts,
+                        &units,
+                    );
+                }
                 let unit_base = context.plans[plan_index].units.len();
                 context.plans[plan_index]
                     .comment_marks
                     .extend(comment_marks.into_iter().map(|mark| CommentMark {
+                        unit: unit_base + mark.unit,
+                        ..mark
+                    }));
+                context.plans[plan_index]
+                    .raw_marks
+                    .extend(raw_marks.into_iter().map(|mark| RawMark {
                         unit: unit_base + mark.unit,
                         ..mark
                     }));
@@ -6379,6 +7946,80 @@ fn visit_story(
     }
 }
 
+fn record_body_inline_slots(
+    source: &mut SourceStructure,
+    paragraph: &str,
+    block: &Value,
+    base: u32,
+    offsets: &[u32],
+    counts: &[usize],
+    units: &[InlineUnit],
+) {
+    let mut slots = BTreeMap::new();
+    let mut start = 0;
+    for (node, (content, &count)) in array(field(Some(block), "content"))
+        .iter()
+        .zip(counts)
+        .enumerate()
+    {
+        match string(field(Some(content), "type")) {
+            Some("run") => {
+                let mut offset = base + offsets[start];
+                let mut unit = start;
+                for (child, item) in array(field(Some(content), "content")).iter().enumerate() {
+                    let width = run_content_width(item);
+                    if width == 1
+                        && matches!(
+                            string(field(Some(item), "type")),
+                            Some("tab" | "break" | "footnoteRef" | "endnoteRef")
+                        )
+                        && let Some(unit) = units.get(unit)
+                        && let Ok(attributes) = payload(unit.attrs.clone())
+                    {
+                        slots.insert(
+                            offset,
+                            BodyInlineSlot {
+                                node,
+                                run_item: Some(child),
+                                field_payload: None,
+                                attributes: attributes.into_iter().collect(),
+                            },
+                        );
+                    }
+                    offset += width;
+                    unit += run_content_unit_count(item);
+                }
+            }
+            Some("simpleField" | "complexField") if count > 0 => {
+                let owner = start + count - 1;
+                if let UnitContent::Embed {
+                    kind,
+                    payload: values,
+                } = &units[owner].content
+                    && kind == "field"
+                    && let Ok(values) = payload(values.clone())
+                    && let Ok(attributes) = payload(units[owner].attrs.clone())
+                {
+                    slots.insert(
+                        base + offsets[owner],
+                        BodyInlineSlot {
+                            node,
+                            run_item: None,
+                            field_payload: Some(values.into_iter().collect()),
+                            attributes: attributes.into_iter().collect(),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+        start += count;
+    }
+    if !slots.is_empty() {
+        source.body_inline_slots.insert(paragraph.to_owned(), slots);
+    }
+}
+
 fn collect_font_entry(key: &str, value: &Value, fonts: &mut BTreeSet<String>) {
     if matches!(
         key,
@@ -6440,6 +8081,7 @@ fn units_to_raw_ops(
     units: Vec<InlineUnit>,
     referenced_fonts: &mut BTreeSet<String>,
     mut script_fonts: Option<&mut ScriptFontUse>,
+    shared: &mut SeedAttrs,
 ) -> Result<Vec<RawOp>, String> {
     let mut ops = vec![RawOp::Delete { index: 0, len: 1 }];
     let mut index = 0u32;
@@ -6448,7 +8090,8 @@ fn units_to_raw_ops(
     let flush = |ops: &mut Vec<RawOp>,
                  index: &mut u32,
                  text: &mut String,
-                 attrs: &mut JsonObject|
+                 attrs: &mut JsonObject,
+                 shared: &mut SeedAttrs|
      -> Result<(), String> {
         if text.is_empty() {
             return Ok(());
@@ -6458,7 +8101,7 @@ fn units_to_raw_ops(
         ops.push(RawOp::Insert {
             index: *index,
             text: inserted,
-            attrs: yrs_attrs(std::mem::take(attrs))?,
+            attrs: shared.attrs(std::mem::take(attrs))?,
         });
         *index += len;
         Ok(())
@@ -6486,7 +8129,7 @@ fn units_to_raw_ops(
                 if text.is_empty() {
                     attrs = unit.attrs;
                 } else if unit.attrs != attrs {
-                    flush(&mut ops, &mut index, &mut text, &mut attrs)?;
+                    flush(&mut ops, &mut index, &mut text, &mut attrs, shared)?;
                     attrs = unit.attrs;
                 }
                 text.push_str(&value);
@@ -6495,33 +8138,58 @@ fn units_to_raw_ops(
                 kind,
                 payload: values,
             } => {
-                flush(&mut ops, &mut index, &mut text, &mut attrs)?;
+                flush(&mut ops, &mut index, &mut text, &mut attrs, shared)?;
                 ops.push(RawOp::InsertEmbed {
                     index,
                     kind,
-                    payload: payload(values)?,
-                    attrs: yrs_attrs(unit.attrs)?,
+                    payload: shared.payload(values)?,
+                    attrs: shared.attrs(unit.attrs)?,
                 });
                 index += 1;
             }
         }
     }
-    flush(&mut ops, &mut index, &mut text, &mut attrs)?;
+    flush(&mut ops, &mut index, &mut text, &mut attrs, shared)?;
     Ok(ops)
 }
 
+#[cfg(test)]
 fn seed_plan(
     plan: StoryPlan,
     script_fonts: Option<&mut ScriptFontUse>,
 ) -> Result<(String, Vec<RawOp>, BTreeSet<String>), String> {
+    seed_plan_sharing(plan, script_fonts, &mut SeedAttrs::default())
+}
+
+fn seed_plan_sharing(
+    plan: StoryPlan,
+    script_fonts: Option<&mut ScriptFontUse>,
+    shared: &mut SeedAttrs,
+) -> Result<(String, Vec<RawOp>, BTreeSet<String>), String> {
     let StoryPlan {
         story_id,
         units,
+        raw_marks,
         comment_coverage,
         ..
     } = plan;
+    let mut marks = Vec::with_capacity(raw_marks.len());
+    let (mut offset, mut measured) = (0u32, 0usize);
+    for (ordinal, mark) in raw_marks.into_iter().enumerate() {
+        while measured < mark.unit.min(units.len()) {
+            offset += unit_width(&units[measured]);
+            measured += 1;
+        }
+        marks.push(RawOp::SetRawMark {
+            id: format!("{story_id}#{ordinal}"),
+            at: offset,
+            assoc: mark.assoc,
+            ordinal: ordinal as u32,
+            xml: mark.xml,
+        });
+    }
     let mut referenced_fonts = BTreeSet::new();
-    let mut ops = units_to_raw_ops(units, &mut referenced_fonts, script_fonts)?;
+    let mut ops = units_to_raw_ops(units, &mut referenced_fonts, script_fonts, shared)?;
     if !comment_coverage.is_empty() {
         ops.extend(
             comment_coverage
@@ -6535,6 +8203,7 @@ fn seed_plan(
                 }),
         );
     }
+    ops.extend(marks);
     Ok((story_id, ops, referenced_fonts))
 }
 
@@ -6576,6 +8245,15 @@ pub(crate) fn parse_docx_package_with_digest(
     bytes: &[u8],
     digest: String,
 ) -> Result<(docx_parse::S9WireEnvelope, Vec<(String, Vec<u8>)>), String> {
+    parse_docx_package_with_digest_and_limits(bytes, digest, &docx_parse::ParseLimits::default())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn parse_docx_package_with_digest_and_limits(
+    bytes: &[u8],
+    digest: String,
+    limits: &docx_parse::ParseLimits,
+) -> Result<(docx_parse::S9WireEnvelope, Vec<(String, Vec<u8>)>), docx_parse::ParseError> {
     docx_parse::parse_docx_s9_wire_parts_with_limits(
         bytes,
         docx_parse::S9ParseOptions {
@@ -6583,13 +8261,13 @@ pub(crate) fn parse_docx_package_with_digest(
             determinism_seed: Some(digest),
             ..docx_parse::S9ParseOptions::default()
         },
-        &docx_parse::xml::ParseLimits::default(),
+        limits,
     )
-    .map_err(|error| error.to_string())
 }
 
 /// [`parse_docx_package_with_digest`] leaving the media in the package: an
 /// image names its part by a `media:{n}` token of the returned table.
+#[cfg(test)]
 pub(crate) fn parse_docx_package_with_media(
     bytes: PackageBytes,
     digest: String,
@@ -6598,32 +8276,58 @@ pub(crate) fn parse_docx_package_with_media(
         docx_parse::S9WireEnvelope,
         Vec<(String, Vec<u8>)>,
         docx_parse::media::MediaTable,
+        usize,
     ),
     String,
 > {
-    docx_parse::parse_docx_s9_wire_with_media_table_bytes(
+    parse_docx_package_with_depth(bytes, digest, &docx_parse::ParseLimits::default())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn parse_docx_package_with_depth(
+    bytes: PackageBytes,
+    digest: String,
+    limits: &docx_parse::ParseLimits,
+) -> Result<
+    (
+        docx_parse::S9WireEnvelope,
+        Vec<(String, Vec<u8>)>,
+        docx_parse::media::MediaTable,
+        usize,
+    ),
+    docx_parse::ParseError,
+> {
+    docx_parse::s9::parse_docx_s9_wire_with_media_and_depth(
         bytes,
         docx_parse::S9ParseOptions {
             source_ordinals: true,
             determinism_seed: Some(digest),
             ..docx_parse::S9ParseOptions::default()
         },
-        &docx_parse::xml::ParseLimits::default(),
+        limits,
     )
-    .map_err(|error| error.to_string())
 }
 
 /// [`parse_docx_for_edit`] plus the parts provenance resolves against.
 pub(crate) fn parse_docx_with_parts(
     bytes: &[u8],
 ) -> Result<(docx_parse::S9WireEnvelope, SourceParts), String> {
-    let (envelope, parts) = docx_parse::parse_docx_s9_wire_parts_with_limits(
+    parse_docx_with_parts_scanned(bytes)
+        .map(|(envelope, parts, _)| (envelope, parts))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn parse_docx_with_parts_scanned(
+    bytes: &[u8],
+) -> Result<(docx_parse::S9WireEnvelope, SourceParts, usize), docx_parse::ParseError> {
+    let (envelope, parts, depth) = docx_parse::s9::parse_docx_s9_wire_parts_with_depth(
         bytes,
         docx_parse::S9ParseOptions::default(),
         &docx_parse::ParseLimits::default(),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok((envelope, SourceParts::new(parts)))
+    )?;
+    let mut parts = SourceParts::new(parts);
+    parts.scanned_depth = Some(depth);
+    Ok((envelope, parts, depth))
 }
 
 type SourceRoot = (String, SourceStoryKind, Option<String>);
@@ -6632,6 +8336,7 @@ type SourceRoot = (String, SourceStoryKind, Option<String>);
 /// need.
 struct LoweredDocx {
     context: LoweringContext,
+    has_document_path: bool,
     shape_styles: Option<StyleResolver>,
     referenced_fonts: BTreeSet<String>,
     /// `None` for a seed whose caller does not report unused script fonts.
@@ -6639,6 +8344,7 @@ struct LoweredDocx {
     roots: Vec<SourceRoot>,
     relationships: Vec<(String, docx_parse::Relationship)>,
     read: ReadSource,
+    preview_shape_sources: Option<crate::bridge::GroupPictureSources>,
 }
 
 /// Lowers `envelope`, resolving source provenance against `parts` when the package's parts are
@@ -6646,13 +8352,15 @@ struct LoweredDocx {
 fn lower_docx(
     envelope: docx_parse::S9WireEnvelope,
     parts: Option<&SourceParts>,
+    depth: usize,
 ) -> Result<LoweredDocx, String> {
-    lower_docx_with(envelope, parts, true)
+    lower_docx_with(envelope, parts, None, true, depth)
 }
 
 /// [`lower_docx`], without the retained source JSON that only seeded payloads carry when
 /// `payloads` is `false`.
 fn resolve_seed_font_names(value: &mut Value, theme: &docx_parse::Theme) {
+    let untouched = untouched_field_run(value);
     match value {
         Value::Array(values) => {
             for value in values {
@@ -6684,9 +8392,47 @@ fn resolve_seed_font_names(value: &mut Value, theme: &docx_parse::Theme) {
         }
         _ => {}
     }
+    if untouched && let Some(digest) = kept_run_digest(value) {
+        value["sourceRunDigest"] = Value::String(digest);
+    }
+}
+
+/// The digest the writer compares a complex field's `sourceRunDigest` with, or `None` when
+/// `field_json` is not a complex field.
+pub fn field_run_digest(field_json: &str) -> Option<String> {
+    let complex: docx_parse::ComplexField = serde_json::from_str(field_json).ok()?;
+    Some(docx_parse::field_run_digest(&complex))
+}
+
+/// The digest of `value` when it is a complex field that carries the run it was read from.
+fn kept_run_digest(value: &Value) -> Option<String> {
+    if string(field(Some(value), "type")) != Some("complexField")
+        || field(Some(value), "sourceRunXml").is_none()
+    {
+        return None;
+    }
+    let complex: docx_parse::ComplexField = serde_json::from_value(value.clone()).ok()?;
+    Some(docx_parse::field_run_digest(&complex))
+}
+
+/// Whether `value` is a complex field that still digests to the digest it was read with.
+fn untouched_field_run(value: &Value) -> bool {
+    let stored = string(field(Some(value), "sourceRunDigest"));
+    stored.is_some() && kept_run_digest(value).as_deref() == stored
+}
+
+/// Whether `value` is a complex field object that carries a source run digest.
+fn ordered_field_run(value: &OrderedValue) -> bool {
+    let OrderedValue::Object(entries) = value else {
+        return false;
+    };
+    let kind = entries.iter().find(|(key, _)| key == "type");
+    matches!(kind, Some((_, OrderedValue::String(name))) if name == "complexField")
+        && entries.iter().any(|(key, _)| key == "sourceRunDigest")
 }
 
 fn resolve_seed_ordered_fonts(value: &mut OrderedValue, theme: &docx_parse::Theme) {
+    let untouched = ordered_field_run(value) && untouched_field_run(&value.value());
     match value {
         OrderedValue::Array(values) => {
             for value in values {
@@ -6726,18 +8472,27 @@ fn resolve_seed_ordered_fonts(value: &mut OrderedValue, theme: &docx_parse::Them
         }
         _ => {}
     }
+    if untouched
+        && let Some(digest) = kept_run_digest(&value.value())
+        && let OrderedValue::Object(entries) = value
+        && let Some((_, stored)) = entries.iter_mut().find(|(key, _)| key == "sourceRunDigest")
+    {
+        *stored = OrderedValue::String(digest);
+    }
 }
 
 fn lower_docx_with(
     mut envelope: docx_parse::S9WireEnvelope,
     parts: Option<&SourceParts>,
+    preview_path: Option<&str>,
     payloads: bool,
+    depth: usize,
 ) -> Result<LoweredDocx, String> {
     envelope.document.package.media_entries.clear();
     let relationships = envelope.document.package.relationship_entries.clone();
     let mut referenced_fonts = BTreeSet::new();
     collect_font_table_fonts(&envelope, &mut referenced_fonts);
-    let mut script_fonts = ScriptFontUse::default();
+    let mut script_fonts = ScriptFontUse::new(depth);
     script_fonts.font_table(&envelope.document.package.font_table.fonts);
     let mut parsed = serde_json::to_value(&envelope.document).map_err(|error| error.to_string())?;
     resolve_seed_font_names(&mut parsed, &envelope.document.package.theme);
@@ -6749,8 +8504,8 @@ fn lower_docx_with(
     let source_json = if payloads && needs_source_json(&parsed) {
         let serialized =
             serde_json::to_string(&envelope.document).map_err(|error| error.to_string())?;
-        let mut ordered: OrderedValue =
-            serde_json::from_str(&serialized).map_err(|error| error.to_string())?;
+        let mut ordered: OrderedValue = docx_parse::json::reparse_scanned_model(&serialized, depth)
+            .map_err(|error| error.to_string())?;
         resolve_seed_ordered_fonts(&mut ordered, &envelope.document.package.theme);
         let mut values = BTreeMap::new();
         ordered.collect_source_json(&mut values);
@@ -6761,25 +8516,32 @@ fn lower_docx_with(
     drop(envelope);
     let package =
         field(Some(&parsed), "package").ok_or_else(|| "parsed DOCX has no package".to_owned())?;
-    let mut read = read_source(package, &parsed, parts);
-    let (mut context, roots) = lower_package(package, source_json);
+    let document_path = parts.map(|parts| parts.document.as_str()).or(preview_path);
+    let mut read = ReadSource::from_package(
+        package,
+        document_path.unwrap_or(DOCUMENT_PART),
+        warnings(&parsed),
+    );
+    let (mut context, roots) = lower_package(package, source_json, depth);
     let shape_styles = crate::shape_styles::for_package(package, &context.styles);
     drop(parsed);
     read.provenance = std::mem::take(&mut context.provenance);
     read.seeded_comments = seeded_comments(&context.plans);
     if let Some(parts) = parts {
-        let comment_raw = comment_raw_sources(&context.styles, &read);
+        let comment_raw = comment_raw_sources(&context.styles, &read, depth);
         let represented = represented_controls(&context.plans, &read);
         read.resolve_sources(parts, comment_raw, &represented);
     }
     Ok(LoweredDocx {
         context,
+        has_document_path: document_path.is_some(),
         shape_styles,
         referenced_fonts,
         script_fonts: Some(script_fonts),
         roots,
         relationships,
         read,
+        preview_shape_sources: None,
     })
 }
 
@@ -6790,9 +8552,13 @@ pub(crate) fn seed_parsed_docx_with(
     envelope: docx_parse::S9WireEnvelope,
     parts: Option<&SourceParts>,
 ) -> Result<Vec<String>, String> {
-    let mut lowered = lower_docx(envelope, parts)?;
-    lowered.script_fonts = None;
-    seed_lowered(document, lowered, None, SeedMedia::AsParsed, false).map(|fonts| fonts.referenced)
+    let depth = parts.map(SourceParts::package_depth).unwrap_or_default();
+    docx_parse::nesting::with_nesting_stack(depth, || {
+        let mut lowered = lower_docx(envelope, parts, depth)?;
+        lowered.script_fonts = None;
+        seed_lowered(document, lowered, None, SeedMedia::AsParsed, false)
+            .map(|fonts| fonts.referenced)
+    })
 }
 
 /// The fonts a seeded document references, and those of them it names only
@@ -6831,6 +8597,7 @@ fn seed_lowered(
         mut referenced_fonts,
         mut script_fonts,
         mut read,
+        preview_shape_sources,
         ..
     } = lowered;
     let scan_sequences = context.opaque_sequences.is_empty() && {
@@ -6856,8 +8623,10 @@ fn seed_lowered(
         .map_err(|error| error.to_string())?;
     let mut batches = Vec::with_capacity(context.plans.len());
     let mut deletes = Vec::with_capacity(context.plans.len());
+    let mut shared = SeedAttrs::for_seed();
     for plan in context.plans {
-        let (story_id, mut ops, fonts) = seed_plan(plan, script_fonts.as_mut())?;
+        let (story_id, mut ops, fonts) =
+            seed_plan_sharing(plan, script_fonts.as_mut(), &mut shared)?;
         deletes.push((story_id.clone(), vec![ops.remove(0)]));
         batches.push((story_id, ops));
         referenced_fonts.extend(fonts);
@@ -6874,7 +8643,12 @@ fn seed_lowered(
         )?,
     };
     let seeded = scan_sequences
-        .then(|| seeded_sequence_fields(batches.iter().flat_map(|(_, ops)| ops)))
+        .then(|| {
+            seeded_sequence_fields(
+                batches.iter().flat_map(|(_, ops)| ops),
+                context.package_depth,
+            )
+        })
         .flatten();
     let ctx = EditCtx::local(String::new(), String::new());
     document
@@ -6886,7 +8660,13 @@ fn seed_lowered(
     let ranges = document
         .apply_raw_seed_batches(batches, &ctx)
         .map_err(|error| error.to_string())?;
+    document.package_depth.set(context.package_depth);
     seed_opaque_sequences(document, &context.opaque_sequences, seeded);
+    let spacing = lowered
+        .has_document_path
+        .then(|| cell_edge_contextual_spacing(&read, &context.styles))
+        .flatten();
+    seed_cell_edge_spacing(document, spacing);
     document.set_media_sources(sources);
     read.pin(document, &ranges);
     let mut structure = context.source;
@@ -6904,6 +8684,15 @@ fn seed_lowered(
                 }
             })
             .collect();
+        if let Some(marks) = txn.get_map(crate::RAW_INLINES) {
+            structure.raw_marks = marks
+                .iter(&txn)
+                .filter_map(|(id, value)| match value {
+                    Out::Any(value) => Some((id.to_owned(), value)),
+                    _ => None,
+                })
+                .collect();
+        }
     }
     read.comment_writes = CommentWrites::watch(document);
     if let Some(index) = index {
@@ -6916,6 +8705,7 @@ fn seed_lowered(
             read,
             peer_patch_table_styles: OnceLock::new(),
             patch_paragraph_styles: OnceLock::new(),
+            preview_shape_sources,
         },
         0,
     );
@@ -6940,8 +8730,8 @@ fn seed_lowered(
 
 /// Where the raw XML blocks of every source comment body sit in the comments part, as lowering
 /// the body into a story of its own records them.
-fn comment_raw_sources(styles: &StyleResolver, read: &ReadSource) -> Vec<RawSource> {
-    let mut context = scratch_context(styles.clone());
+fn comment_raw_sources(styles: &StyleResolver, read: &ReadSource, depth: usize) -> Vec<RawSource> {
+    let mut context = scratch_context(styles.clone(), depth);
     for comment in &read.comments {
         let story = format!("comment:{}", comment.id);
         context
@@ -6952,8 +8742,9 @@ fn comment_raw_sources(styles: &StyleResolver, read: &ReadSource) -> Vec<RawSour
     context.provenance.raw_sources
 }
 
-fn scratch_context(styles: StyleResolver) -> LoweringContext {
+fn scratch_context(styles: StyleResolver, depth: usize) -> LoweringContext {
     LoweringContext {
+        package_depth: depth,
         styles,
         theme: None,
         source_json: Arc::new(BTreeMap::new()),
@@ -7019,13 +8810,6 @@ fn represented_controls(plans: &[StoryPlan], read: &ReadSource) -> Represented {
     represented
 }
 
-fn read_source(package: &Value, parsed: &Value, parts: Option<&SourceParts>) -> ReadSource {
-    let document = parts.map_or(crate::structured::source::DOCUMENT_PART, |parts| {
-        parts.document.as_str()
-    });
-    ReadSource::from_package(package, document, warnings(parsed))
-}
-
 fn seeded_comments(plans: &[StoryPlan]) -> HashSet<String> {
     plans
         .iter()
@@ -7052,6 +8836,7 @@ pub(crate) fn seed_blocks(
         source
             .map(|source| source.styles.clone())
             .unwrap_or_default(),
+        doc.package_depth.get(),
     );
     for (story, blocks) in stories {
         visit_story(&mut context, story.clone(), blocks, scratch_options());
@@ -7066,8 +8851,9 @@ pub(crate) fn seed_blocks(
     .map_err(|error| error.to_string())?;
     let mut provenance = std::mem::take(&mut context.provenance);
     let mut batches = Vec::with_capacity(context.plans.len());
+    let mut shared = SeedAttrs::for_seed();
     for plan in context.plans {
-        let (story_id, ops, _) = seed_plan(plan, None)?;
+        let (story_id, ops, _) = seed_plan_sharing(plan, None, &mut shared)?;
         batches.push((story_id, ops));
     }
     let ranges = doc
@@ -7084,6 +8870,7 @@ pub(crate) fn replica_source(
     parts: Vec<(String, Vec<u8>)>,
     bytes: PackageBytes,
     digest: String,
+    depth: usize,
 ) -> Result<(SourceMetadata, SourceIndex, Vec<String>), String> {
     let ids = PackageIds::scan(&parts);
     let parts = SourceParts::new(parts);
@@ -7094,7 +8881,7 @@ pub(crate) fn replica_source(
         relationships,
         read,
         ..
-    } = lower_docx_with(envelope, Some(&parts), false)?;
+    } = lower_docx_with(envelope, Some(&parts), None, false, depth)?;
     let index = build_source_index(
         bytes,
         digest,
@@ -7111,18 +8898,61 @@ pub(crate) fn replica_source(
             read,
             peer_patch_table_styles: OnceLock::new(),
             patch_paragraph_styles: OnceLock::new(),
+            preview_shape_sources: None,
         },
         index,
         referenced_fonts.into_iter().collect(),
     ))
 }
 
+fn cell_edge_contextual_spacing<'a>(
+    read: &ReadSource,
+    styles: &'a StyleResolver,
+) -> Option<(&'a str, bool)> {
+    let flags = read.settings.as_ref()?.get("compatibilityFlags")?;
+    if flags.get("compatibilityMode")?.as_f64()? == 12.0
+        || !read.document_part.eq_ignore_ascii_case(DOCUMENT_PART)
+        || flags.get("allowSpaceOfSameStyleInTable")?.as_bool()?
+    {
+        return None;
+    }
+    let relationships = read.relationships.get(&read.document_part)?;
+    let names = |part: &str| {
+        relationships.values().any(|target| {
+            matches!(target, RelationshipTarget::Part(path) if path.eq_ignore_ascii_case(part))
+        })
+    };
+    if !names("word/settings.xml") || !names("word/styles.xml") {
+        return None;
+    }
+    let mut defaults = styles.styles.iter().filter(|(_, style)| {
+        style.get("type").and_then(Value::as_str) == Some("paragraph")
+            && style.get("default").and_then(Value::as_bool) == Some(true)
+    });
+    let (id, style) = defaults.next()?;
+    if id.is_empty() || defaults.next().is_some() || style.get("name")?.as_str()? != "Normal" {
+        return None;
+    }
+    let normal = styles.resolve_paragraph_style(Some(id));
+    let supplies_spacing =
+        |style: &Value| boolean(field(style.get("pPr"), "contextualSpacing")) == Some(true);
+    let inherited = boolean(field(normal.paragraph.as_ref(), "contextualSpacing")) == Some(true)
+        || styles.styles.values().any(|style| {
+            string(style.get("type")) == Some("table")
+                && (supplies_spacing(style)
+                    || array(style.get("tblStylePr")).iter().any(supplies_spacing))
+        });
+    Some((id, inherited))
+}
+
 fn lower_package(
     package: &Value,
     source_json: BTreeMap<String, String>,
+    depth: usize,
 ) -> (LoweringContext, Vec<SourceRoot>) {
     let compatibility_mode = compatibility_mode_from_package(Some(package));
     let mut context = LoweringContext {
+        package_depth: depth,
         styles: StyleResolver::new(field(Some(package), "styles")),
         theme: field(Some(package), "theme").cloned(),
         source_json: Arc::new(source_json),
@@ -7267,27 +9097,12 @@ fn build_source_index(
             roots: root.into_iter().collect(),
         });
     };
-    for (story_id, kind, item) in roots {
-        let path = match kind {
-            SourceStoryKind::Body => Some(document_path.clone()),
-            SourceStoryKind::Footnote => Some(FOOTNOTES_PART.to_owned()),
-            SourceStoryKind::Endnote => Some(ENDNOTES_PART.to_owned()),
-            SourceStoryKind::Comment => Some(COMMENTS_PART.to_owned()),
-            SourceStoryKind::Header | SourceStoryKind::Footer => relationships
-                .iter()
-                .find(|(id, _)| Some(id) == item.as_ref())
-                .and_then(|(_, relationship)| {
-                    match docx_parse::resolve_relationship_target(document_path, relationship) {
-                        Ok(docx_parse::RelationshipTarget::Internal(path)) => Some(path),
-                        _ => None,
-                    }
-                }),
-        };
-        let item =
-            item.filter(|_| matches!(kind, SourceStoryKind::Footnote | SourceStoryKind::Endnote));
-        if let Some(path) = path {
-            add(&path, kind, Some((story_id, item)));
-        }
+    for (story_id, source) in source_story_roots(roots, document_path, relationships) {
+        add(
+            &source.part_uri,
+            source.kind,
+            Some((story_id, source.item_id)),
+        );
     }
     add(FOOTNOTES_PART, SourceStoryKind::Footnote, None);
     add(ENDNOTES_PART, SourceStoryKind::Endnote, None);
@@ -7302,30 +9117,74 @@ fn build_source_index(
     )
 }
 
+fn source_story_roots<'a>(
+    roots: Vec<SourceRoot>,
+    document_path: &'a str,
+    relationships: &'a [(String, docx_parse::Relationship)],
+) -> impl Iterator<Item = (String, SourceStory)> + 'a {
+    use crate::structured::source::{COMMENTS_PART, ENDNOTES_PART, FOOTNOTES_PART};
+
+    roots.into_iter().filter_map(move |(story_id, kind, item)| {
+        let part_uri = match kind {
+            SourceStoryKind::Body => Some(document_path.to_owned()),
+            SourceStoryKind::Footnote => Some(FOOTNOTES_PART.to_owned()),
+            SourceStoryKind::Endnote => Some(ENDNOTES_PART.to_owned()),
+            SourceStoryKind::Comment => Some(COMMENTS_PART.to_owned()),
+            SourceStoryKind::Header | SourceStoryKind::Footer => relationships
+                .iter()
+                .find(|(id, _)| Some(id) == item.as_ref())
+                .and_then(|(_, relationship)| {
+                    match docx_parse::resolve_relationship_target(document_path, relationship) {
+                        Ok(docx_parse::RelationshipTarget::Internal(path)) => Some(path),
+                        _ => None,
+                    }
+                }),
+        }?;
+        let item_id =
+            item.filter(|_| matches!(kind, SourceStoryKind::Footnote | SourceStoryKind::Endnote));
+        Some((
+            story_id,
+            SourceStory {
+                part_uri,
+                kind,
+                item_id,
+            },
+        ))
+    })
+}
+
 /// The identity index of a package, lowered without seeding.
 pub(crate) fn source_index(
     bytes: PackageBytes,
     digest: Option<String>,
 ) -> Result<SourceIndex, String> {
     let digest = digest.unwrap_or_else(|| package_digest(&bytes));
-    let (envelope, parts, _) = parse_docx_package_with_media(bytes.clone(), digest.clone())?;
-    let ids = PackageIds::scan(&parts);
-    let parts = SourceParts::new(parts);
-    let lowered = lower_docx(envelope, None)?;
-    Ok(build_source_index(
-        bytes,
-        digest,
-        &parts,
-        ids,
-        lowered.roots,
-        &lowered.relationships,
-        lowered.context.paragraphs,
-    ))
+    let (envelope, parts, _, depth) = parse_docx_package_with_depth(
+        bytes.clone(),
+        digest.clone(),
+        &docx_parse::ParseLimits::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    docx_parse::nesting::with_nesting_stack(depth, || {
+        let ids = PackageIds::scan(&parts);
+        let parts = SourceParts::new(parts);
+        let lowered = lower_docx(envelope, None, depth)?;
+        Ok(build_source_index(
+            bytes,
+            digest,
+            &parts,
+            ids,
+            lowered.roots,
+            &lowered.relationships,
+            lowered.context.paragraphs,
+        ))
+    })
 }
 
 /// Seeds every story of the parsed package, resolving source provenance against `parts`, and
 /// retains its identity index.
 /// `digest` is the package's [`package_digest`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seed_parsed_docx(
     document: &EditingDoc,
     envelope: docx_parse::S9WireEnvelope,
@@ -7333,11 +9192,13 @@ pub(crate) fn seed_parsed_docx(
     bytes: PackageBytes,
     digest: String,
     media: SeedMedia<'_>,
+    depth: usize,
+    limits: &docx_parse::ParseLimits,
 ) -> Result<SeededFonts, String> {
     let ids = PackageIds::scan(&parts);
     let parts = SourceParts::new(parts);
-    let mut lowered = lower_docx(envelope, Some(&parts))?;
-    let index = build_source_index(
+    let mut lowered = lower_docx(envelope, Some(&parts), depth)?;
+    let mut index = build_source_index(
         bytes,
         digest,
         &parts,
@@ -7346,6 +9207,7 @@ pub(crate) fn seed_parsed_docx(
         &lowered.relationships,
         std::mem::take(&mut lowered.context.paragraphs),
     );
+    index.parse_limits = limits.clone();
     seed_lowered(document, lowered, Some(index), media, true)
 }
 
@@ -7353,8 +9215,9 @@ pub(crate) fn seed_parsed_docx(
 /// generation, so its session anchors are its own; see
 /// [`EditingDoc::begin_opening`].
 pub fn seed_from_docx(document: &EditingDoc, bytes: &[u8]) -> Result<(), String> {
+    let fresh_seed = document.holds_nothing();
     seed_stories(document, bytes)?;
-    document.begin_opening(None);
+    begin_seeded_opening(document, None, fresh_seed);
     Ok(())
 }
 
@@ -7365,8 +9228,76 @@ pub fn seed_from_docx_with_generation(
     bytes: &[u8],
     generation: &str,
 ) -> Result<(), String> {
+    let fresh_seed = document.holds_nothing();
     seed_stories(document, bytes)?;
-    document.begin_opening(Some(generation));
+    begin_seeded_opening(document, Some(generation), fresh_seed);
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn seed_from_docx_with_generation_and_limits(
+    document: &EditingDoc,
+    bytes: &[u8],
+    generation: &str,
+    limits: &docx_parse::ParseLimits,
+) -> Result<(), String> {
+    let fresh_seed = document.holds_nothing();
+    if fresh_seed && document.client_id() != 1 {
+        let base = EditingDoc::new(1);
+        seed_stories_with_limits(&base, bytes, limits)?;
+        begin_seeded_opening(&base, Some(generation), true);
+        let source = base.source.lock().unwrap().take().expect("DOCX source");
+        let metadata = base.metadata.lock().unwrap().take().expect("DOCX metadata");
+        let mut metadata = Arc::try_unwrap(metadata)
+            .map_err(|_| "seeded DOCX metadata is still shared".to_owned())?;
+        document
+            .apply_verbatim_v1(&base.encode_state_as_update_v1())
+            .map_err(|error| error.to_string())?;
+        document.ids.adopt(&base.ids);
+        metadata.watch_comments(document);
+        document.retain_source(source);
+        *document.media.lock().unwrap() = base.media.lock().unwrap().take();
+        document.set_media_sources(base.media_sources());
+        document.package_depth.set(base.package_depth.get());
+        document.install_source(metadata, 0);
+        document.mark_seeded();
+        return Ok(());
+    }
+    seed_stories_with_limits(document, bytes, limits)?;
+    begin_seeded_opening(document, Some(generation), fresh_seed);
+    Ok(())
+}
+
+/// Starts the opening and, when the stories were seeded into an empty replica,
+/// records them as a fresh seed of the retained package.
+fn begin_seeded_opening(document: &EditingDoc, generation: Option<&str>, fresh_seed: bool) {
+    document.begin_opening(generation);
+    if fresh_seed {
+        document.mark_seeded();
+    }
+}
+
+/// [`seed_from_docx`] from a parsed package of `bytes` with its images inline, and the parts `bytes` inflate to.
+// Used by betteroffice-docx; not part of the stable API.
+#[doc(hidden)]
+pub fn seed_from_parsed_docx(
+    document: &EditingDoc,
+    envelope: docx_parse::S9WireEnvelope,
+    parts: Vec<(String, Vec<u8>)>,
+    bytes: &[u8],
+    depth: usize,
+) -> Result<(), String> {
+    seed_parsed_docx(
+        document,
+        envelope,
+        parts,
+        PackageBytes::from(bytes),
+        package_digest(bytes),
+        SeedMedia::AsParsed,
+        depth,
+        &docx_parse::ParseLimits::default(),
+    )?;
+    document.begin_opening(None);
     Ok(())
 }
 
@@ -7385,10 +9316,15 @@ pub fn seed_docx_preview(
     bytes: &[u8],
     blocks: usize,
 ) -> Result<bool, String> {
-    let Some((envelope, media, _)) = parse_docx_preview(bytes.into(), blocks, None)? else {
+    let Some((envelope, media, _, document_path, connectors, depth)) =
+        parse_docx_preview(bytes.into(), blocks, None).map_err(|error| error.to_string())?
+    else {
         return Ok(false);
     };
-    seed_preview_envelope(document, envelope, media).map(|_| true)
+    docx_parse::nesting::with_nesting_stack(depth, || {
+        seed_preview_envelope(document, envelope, media, &document_path, connectors, depth)
+            .map(|_| true)
+    })
 }
 
 /// The parse [`seed_docx_preview`] seeds from and the media its images name,
@@ -7402,12 +9338,15 @@ pub(crate) fn parse_docx_preview(
         docx_parse::S9WireEnvelope,
         docx_parse::media::MediaTable,
         bool,
+        String,
+        docx_parse::s9::PreviewConnectorSources,
+        usize,
     )>,
-    String,
+    docx_parse::ParseError,
 > {
-    let (parts, media) =
-        docx_parse::media_table_parts_bytes(&bytes).map_err(|error| error.to_string())?;
-    let envelope = docx_parse::parse_docx_s9_preview_with_media_table_with_budget(
+    let (parts, media) = docx_parse::media_table_parts_bytes(&bytes)?;
+    let limits = docx_parse::ParseLimits::default();
+    let (envelope, depth) = docx_parse::s9::parse_docx_preview_with_connectors_and_depth(
         &parts,
         &media,
         blocks,
@@ -7416,11 +9355,24 @@ pub(crate) fn parse_docx_preview(
             determinism_seed: Some(PREVIEW_SEED.to_owned()),
             ..docx_parse::S9ParseOptions::default()
         },
-        &docx_parse::xml::ParseLimits::default(),
+        &limits,
         paragraph_budget,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(envelope.map(|(envelope, budget_stopped)| (envelope, media, budget_stopped)))
+    )?;
+    let Some((envelope, budget_stopped, connectors)) = envelope else {
+        return Ok(None);
+    };
+    let document_path = docx_parse::relationships::office_document_path(
+        &parts,
+        &mut docx_parse::xml::ParseBudget::new(&limits),
+    )?;
+    Ok(Some((
+        envelope,
+        media,
+        budget_stopped,
+        document_path,
+        connectors,
+        depth,
+    )))
 }
 
 /// Seeds a preview parse and keeps the media its images name; returns the
@@ -7430,9 +9382,22 @@ pub(crate) fn seed_preview_envelope(
     document: &EditingDoc,
     envelope: docx_parse::S9WireEnvelope,
     media: docx_parse::media::MediaTable,
+    document_path: &str,
+    connectors: docx_parse::s9::PreviewConnectorSources,
+    depth: usize,
 ) -> Result<SeededFonts, String> {
-    let mut lowered = lower_docx(envelope, None)?;
+    let mut lowered = lower_docx_with(envelope, None, Some(document_path), true, depth)?;
     retain_referenced_body_stories(&mut lowered.context.plans);
+    if !connectors.is_empty() {
+        let roots = source_story_roots(
+            std::mem::take(&mut lowered.roots),
+            document_path,
+            &lowered.relationships,
+        );
+        lowered.preview_shape_sources = Some(
+            crate::bridge::group_pictures::preview_connector_sources(connectors, roots),
+        );
+    }
     let fonts = seed_lowered(document, lowered, None, SeedMedia::AsParsed, true)?;
     document.install_media(media);
     Ok(fonts)
@@ -7492,9 +9457,11 @@ fn retain_referenced_body_stories(plans: &mut Vec<StoryPlan>) {
 /// stories, tokens in layout.
 #[cfg(test)]
 pub(crate) fn seed_with_layout_tokens(document: &EditingDoc, bytes: &[u8]) -> Result<(), String> {
+    let fresh_seed = document.holds_nothing();
     let source = PackageBytes::from(bytes);
     let digest = package_digest(&source);
-    let (envelope, parts, media) = parse_docx_package_with_media(source.clone(), digest.clone())?;
+    let (envelope, parts, media, depth) =
+        parse_docx_package_with_media(source.clone(), digest.clone())?;
     seed_parsed_docx(
         document,
         envelope,
@@ -7505,29 +9472,45 @@ pub(crate) fn seed_with_layout_tokens(document: &EditingDoc, bytes: &[u8]) -> Re
             table: &media,
             layout_tokens: true,
         },
+        depth,
+        &docx_parse::ParseLimits::default(),
     )?;
     document.install_media(media);
-    document.begin_opening(None);
+    begin_seeded_opening(document, None, fresh_seed);
     Ok(())
 }
 
 pub(crate) fn seed_stories(document: &EditingDoc, bytes: &[u8]) -> Result<(), String> {
+    seed_stories_with_limits(document, bytes, &docx_parse::ParseLimits::default())
+}
+
+pub(crate) fn seed_stories_with_limits(
+    document: &EditingDoc,
+    bytes: &[u8],
+    limits: &docx_parse::ParseLimits,
+) -> Result<(), String> {
     let digest = package_digest(bytes);
     let bytes = PackageBytes::from(bytes);
-    let (envelope, parts, media) = parse_docx_package_with_media(bytes.clone(), digest.clone())?;
-    seed_parsed_docx(
-        document,
-        envelope,
-        parts,
-        bytes,
-        digest,
-        SeedMedia::DataUrls {
-            table: &media,
-            layout_tokens: false,
-        },
-    )?;
-    document.install_media(media);
-    Ok(())
+    let (envelope, parts, media, depth) =
+        parse_docx_package_with_depth(bytes.clone(), digest.clone(), limits)
+            .map_err(|error| error.to_string())?;
+    docx_parse::nesting::with_nesting_stack(depth, || {
+        seed_parsed_docx(
+            document,
+            envelope,
+            parts,
+            bytes,
+            digest,
+            SeedMedia::DataUrls {
+                table: &media,
+                layout_tokens: false,
+            },
+            depth,
+            limits,
+        )?;
+        document.install_media(media);
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -7545,7 +9528,7 @@ mod header_footer_alias_tests {
 
     fn main_seed(doc: &EditingDoc, bytes: &[u8]) -> Vec<String> {
         let envelope = parse_docx_for_edit(bytes).unwrap();
-        let mut lowered = lower_docx(envelope, None).unwrap();
+        let mut lowered = lower_docx(envelope, None, 0).unwrap();
         let stories = lowered
             .context
             .plans
@@ -7643,6 +9626,55 @@ mod header_footer_alias_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview_checks_the_main_part_before_seeding_cell_spacing() {
+        let styles = format!(
+            r#"<w:styles {}><w:style w:type="paragraph" w:default="1" w:styleId="N"><w:name w:val="Normal"/></w:style></w:styles>"#,
+            fixture::NS
+        );
+        let settings = format!(
+            r#"<w:settings {}><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#,
+            fixture::NS
+        );
+        let mut parts = fixture::Package::new(&"<w:p/>".repeat(5))
+            .part("styles.xml", "", "", "styles", &styles)
+            .part("settings.xml", "", "", "settings", &settings)
+            .rel("rIdStyles", "styles", "/word/styles.xml")
+            .rel("rIdSettings", "settings", "/word/settings.xml")
+            .parts();
+        let preview_style = |parts: &[(String, Vec<u8>)]| {
+            let bytes = ooxml_opc::rezip_parts(parts).unwrap();
+            let doc = EditingDoc::new(7);
+            assert!(seed_docx_preview(&doc, &bytes, 2).unwrap());
+            let txn = doc.yrs_doc().transact();
+            txn.get_map(crate::identity::SESSION)
+                .unwrap()
+                .get(&txn, CELL_EDGE_CONTEXTUAL_SPACING)
+        };
+        assert_eq!(
+            preview_style(&parts),
+            Some(Out::Any(
+                Any::from_json(r#"{"styleId":"N","inherited":false}"#).unwrap()
+            ))
+        );
+        for (name, bytes) in &mut parts {
+            match name.as_str() {
+                "word/document.xml" => *name = "word2/document.xml".to_owned(),
+                "word/_rels/document.xml.rels" => {
+                    *name = "word2/_rels/document.xml.rels".to_owned()
+                }
+                "[Content_Types].xml" | "_rels/.rels" => {
+                    *bytes = std::str::from_utf8(bytes)
+                        .unwrap()
+                        .replace("word/document.xml", "word2/document.xml")
+                        .into_bytes();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(preview_style(&parts), None);
+    }
+
     fn assert_pins_match_story(doc: &EditingDoc, provenance: &Provenance) {
         let txn = doc.yrs_doc().transact();
         let pins = provenance
@@ -7705,7 +9737,7 @@ mod tests {
         let bytes = ooxml_opc::rezip_parts(&parts).unwrap();
         let LoweredDocx {
             context, mut read, ..
-        } = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None).unwrap();
+        } = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None, 0).unwrap();
         let doc = EditingDoc::new(74102);
         let stories: Vec<String> = context
             .plans
@@ -7843,7 +9875,7 @@ mod tests {
     #[test]
     fn placeholder_delete_commit_preserves_single_transaction_seed_bytes() {
         let bytes = include_bytes!("../../../apps/demo/public/betteroffice-demo.docx");
-        let mut lowered = lower_docx(parse_docx_for_edit(bytes).unwrap(), None).unwrap();
+        let mut lowered = lower_docx(parse_docx_for_edit(bytes).unwrap(), None, 0).unwrap();
         let original = EditingDoc::new(1);
         original
             .create_empty_stories(
@@ -7870,11 +9902,135 @@ mod tests {
         seed_opaque_sequences(&original, &lowered.context.opaque_sequences, None);
 
         let split = EditingDoc::new(1);
-        let lowered = lower_docx(parse_docx_for_edit(bytes).unwrap(), None).unwrap();
+        let lowered = lower_docx(parse_docx_for_edit(bytes).unwrap(), None, 0).unwrap();
         seed_lowered(&split, lowered, None, SeedMedia::AsParsed, false).unwrap();
         assert_eq!(
             split.encode_state_as_update_v1(),
             original.encode_state_as_update_v1()
+        );
+    }
+
+    fn cell_spacing_entry(doc: &yrs::Doc) -> Option<Out> {
+        let txn = doc.transact();
+        txn.get_map(crate::identity::SESSION)
+            .unwrap()
+            .get(&txn, CELL_EDGE_CONTEXTUAL_SPACING)
+    }
+
+    #[test]
+    fn different_cell_spacing_markers_converge() {
+        for spacing in [("N", true), ("Other", false)] {
+            let left = EditingDoc::new(2);
+            let right = EditingDoc::new(3);
+            seed_cell_edge_spacing(&left, Some(("N", false)));
+            seed_cell_edge_spacing(&right, Some(spacing));
+            let a = cell_spacing_entry(left.yrs_doc());
+            let b = cell_spacing_entry(right.yrs_doc());
+            assert_ne!(a, b);
+            let state = left.encode_state_as_update_v1();
+            left.apply_update_v1(&right.encode_state_as_update_v1())
+                .unwrap();
+            right.apply_update_v1(&state).unwrap();
+            let merged = cell_spacing_entry(left.yrs_doc());
+            assert!(merged == a || merged == b);
+            assert_eq!(merged, cell_spacing_entry(right.yrs_doc()));
+        }
+    }
+
+    #[test]
+    fn cell_spacing_is_one_independent_marker_across_seed_and_sync() {
+        use yrs::updates::decoder::Decode;
+        use yrs::{StateVector, Update};
+
+        let package = |flag: &str| {
+            let styles = format!(
+                r#"<w:styles {}><w:style w:type="paragraph" w:default="1" w:styleId="N"><w:name w:val="Normal"/></w:style></w:styles>"#,
+                fixture::NS
+            );
+            let settings = format!(
+                r#"<w:settings {}><w:compat>{flag}<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#,
+                fixture::NS
+            );
+            fixture::Package::new(&fixture::para("00000001", &fixture::run("X")))
+                .styles(&styles)
+                .part("settings.xml", "rIdSet", "settings", "settings", &settings)
+                .bytes()
+        };
+        let seed = |client, bytes: &[u8]| {
+            let doc = EditingDoc::new(client);
+            seed_from_docx_with_generation_and_limits(
+                &doc,
+                bytes,
+                "fixed",
+                &docx_parse::ParseLimits::default(),
+            )
+            .unwrap();
+            doc
+        };
+        let bytes = package("");
+        let left = seed(2, &bytes);
+        let right = seed(3, &bytes);
+        let state = left.encode_state_as_update_v1();
+        assert_eq!(right.encode_state_as_update_v1(), state);
+        left.apply_update_v1(&right.encode_state_as_update_v1())
+            .unwrap();
+        right.apply_update_v1(&state).unwrap();
+        assert_eq!(left.encode_state_as_update_v1(), state);
+        assert_eq!(right.encode_state_as_update_v1(), state);
+
+        let marker = EditingDoc::new(4);
+        seed_cell_edge_spacing(&marker, Some(("N", false)));
+        let clocks = marker.yrs_doc().transact().state_vector();
+        let client = cell_spacing_client("N", false);
+        assert!(client > 1 << 32 && client < crate::SEED_CLIENT_START);
+        assert_ne!(client, SEQUENCE_METADATA_CLIENT);
+        assert_eq!(clocks.get(&yrs::ClientID::new(client)), 1);
+        for i in 0..64 {
+            let style_id = format!("Style{i}Normal");
+            for inherited in [false, true] {
+                let client = cell_spacing_client(&style_id, inherited);
+                assert!((1 << 51..1 << 52).contains(&client));
+                assert!(client < crate::SEED_CLIENT_START);
+                let doc = EditingDoc::new(4);
+                seed_cell_edge_spacing(&doc, Some((&style_id, inherited)));
+                let state = doc.encode_state_as_update_v1();
+                crate::update_chunks::validate_peer_update(&state, &BTreeSet::new(), 5, 0).unwrap();
+            }
+        }
+
+        let without = seed(5, &package("<w:allowSpaceOfSameStyleInTable/>"));
+        assert_eq!(
+            crate::deterministic::encode_state_as_update_v1(&left.yrs_doc().transact(), &clocks),
+            without.encode_state_as_update_v1()
+        );
+
+        let plain = yrs::Doc::with_client_id(6);
+        plain.get_or_insert_map(crate::STORIES);
+        plain.get_or_insert_map(crate::identity::SESSION);
+        let original = cell_spacing_entry(left.yrs_doc());
+        assert!(original.is_some());
+        assert_eq!(cell_spacing_entry(without.yrs_doc()), None);
+        plain
+            .transact_mut()
+            .apply_update(Update::decode_v1(&state).unwrap())
+            .unwrap();
+        let update = {
+            let mut txn = plain.transact_mut();
+            let body = crate::story_ref(&txn, "body").unwrap();
+            yrs::Text::insert(&body, &mut txn, 0, "new ");
+            txn.encode_update_v1()
+        };
+        left.apply_update_v1(&update).unwrap();
+        let synced = left.encode_state_as_update_v1();
+        assert_ne!(synced, state);
+        assert_eq!(cell_spacing_entry(&plain), original);
+        assert_eq!(cell_spacing_entry(left.yrs_doc()), original);
+        assert_eq!(
+            crate::deterministic::encode_state_as_update_v1(
+                &plain.transact(),
+                &StateVector::default()
+            ),
+            synced
         );
     }
 
@@ -8093,7 +10249,13 @@ mod tests {
     }
 
     fn seed_body(blocks: &[Value]) -> EditingDoc {
+        lowered_body(blocks).0
+    }
+
+    /// The body seeded from `blocks`, with the sequences the seed keeps cached.
+    fn lowered_body(blocks: &[Value]) -> (EditingDoc, Vec<String>) {
         let mut context = LoweringContext {
+            package_depth: 0,
             styles: StyleResolver::new(None),
             theme: None,
             source_json: Arc::new(BTreeMap::new()),
@@ -8137,7 +10299,7 @@ mod tests {
         document
             .apply_raw_story_batches(batches, &EditCtx::local(String::new(), String::new()))
             .unwrap();
-        document
+        (document, context.opaque_sequences)
     }
 
     fn measured_table_column_widths(table: &docx_layout::types::TableBlock) -> Vec<f64> {
@@ -8263,6 +10425,77 @@ mod tests {
         assert_eq!(rows[0]["cells"][0]["tcPr"]["colspan"], 2);
         assert_eq!(rows[1]["cells"].as_array().unwrap().len(), 1);
         assert_eq!(doc.paragraphs("body:t0:r1c0").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn seeding_skips_the_merge_continuations_the_serializer_exempts() {
+        type Rows<'a> = &'a [&'a [(u32, Option<&'a str>)]];
+        let skipped = |rows: Rows<'_>| {
+            let table = json!({
+                "type": "table",
+                "rows": rows.iter().map(|cells| json!({
+                    "type": "tableRow",
+                    "cells": cells.iter().map(|(span, merge)| json!({
+                        "type": "tableCell",
+                        "formatting": {"gridSpan": span, "vMerge": merge},
+                        "content": []
+                    })).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()
+            });
+            super::source_cells(&table)
+                .iter()
+                .zip(rows)
+                .map(|(kept, cells)| {
+                    (0..cells.len())
+                        .map(|index| !kept.contains(&index))
+                        .collect()
+                })
+                .collect::<Vec<Vec<bool>>>()
+        };
+        let cases: [(Rows<'_>, &[&[bool]]); 6] = [
+            (
+                &[
+                    &[(1, Some("restart")), (1, None)],
+                    &[(1, Some("continue")), (1, None)],
+                ],
+                &[&[false, false], &[true, false]],
+            ),
+            (
+                &[&[(1, Some("continue")), (1, None)], &[(1, None), (1, None)]],
+                &[&[false, false], &[false, false]],
+            ),
+            (
+                &[&[(1, None), (1, None)], &[(1, Some("continue")), (1, None)]],
+                &[&[false, false], &[false, false]],
+            ),
+            (
+                &[
+                    &[(1, Some("restart")), (1, None)],
+                    &[(1, Some("continue")), (1, None)],
+                    &[(1, Some("continue")), (1, None)],
+                ],
+                &[&[false, false], &[true, false], &[true, false]],
+            ),
+            (
+                &[
+                    &[(1, None), (1, Some("restart")), (1, None)],
+                    &[(2, None), (1, Some("continue"))],
+                    &[(1, None), (1, Some("continue")), (1, None)],
+                ],
+                &[
+                    &[false, false, false],
+                    &[false, false],
+                    &[false, true, false],
+                ],
+            ),
+            (
+                &[&[(2, Some("restart"))], &[(2, Some("continue"))]],
+                &[&[false], &[false]],
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(skipped(rows), expected, "{rows:?}");
+        }
     }
 
     #[test]
@@ -8422,7 +10655,7 @@ mod tests {
         ))
         .rel("rIdImage", "image", "media/image1.png")
         .bytes();
-        let lowered = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None).unwrap();
+        let lowered = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None, 0).unwrap();
         let breaks: Vec<_> = lowered
             .read
             .provenance
@@ -8454,13 +10687,37 @@ mod tests {
         assert_eq!(inlines[2]["text"], json!("Version Control Table"));
     }
 
-    fn block_field(instruction: &str, blocks: &[Value]) -> Value {
+    #[test]
+    fn a_field_counting_its_code_and_result_paragraphs_binds_its_code_marks() {
+        let data = json!({
+            "type":"complexField", "fieldType":"QUOTE", "instruction":"QUOTE x",
+            "fieldCode":[], "fieldResult":[],
+            "structuredCode":{"inline":[], "blockCount":1},
+            "structuredResult":{"inline":[], "blockCount":1}
+        });
+        let data = Value::String(data.to_string());
+        let payload = JsonObject::from([("fieldData".to_owned(), data)]);
+        let mut units = [embed_unit("field", payload, &[], 1)];
+        let blocks = [
+            json!({"type":"paragraph","paraId":"owner","content":[]}),
+            json!({"type":"paragraph","paraId":"code","content":[run("Code")]}),
+            json!({"type":"paragraph","paraId":"result","content":[run("Result")]}),
+        ];
+        bind_field_code_blocks(&mut units, "body", &blocks, 0, BlockCursor::default(), 0);
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("the field is an embed");
+        };
+        assert_eq!(payload.get("fieldCodeMarks"), Some(&json!(["code"])));
+        assert_eq!(payload.get("fieldCodeTarget"), Some(&json!("result")));
+    }
+
+    fn block_field(instruction: &str, count: usize) -> Value {
         json!({
             "type":"complexField", "fieldType":"UNKNOWN", "instruction":instruction,
             "fieldCode":[], "fieldResult":[run("Cached first")],
             "structuredResult":{
                 "inline":[{"type":"hyperlink","anchor":"bookmark","children":[run("Cached first")]}],
-                "blocks":blocks
+                "blockCount":count
             }
         })
     }
@@ -8474,7 +10731,7 @@ mod tests {
             let cached =
                 json!({"type":"paragraph","paraId":id("cached"),"content":[run("Cached second") ]});
             let end = json!({"type":"paragraph","paraId":id("end"),"content":[]});
-            let field = block_field(instruction, &[cached.clone(), end.clone()]);
+            let field = block_field(instruction, 2);
             let document = seed_body(&[
                 json!({"type":"paragraph","paraId":id("owner"),"content":[field]}),
                 cached,
@@ -8499,7 +10756,7 @@ mod tests {
     fn a_numeric_field_the_preview_leaves_out_releases_its_cached_blocks() {
         let cached = json!({"type":"paragraph","paraId":"cached","content":[run("Cached second")]});
         let end = json!({"type":"paragraph","paraId":"end","content":[]});
-        let field = block_field("0", &[cached.clone(), end.clone()]);
+        let field = block_field("0", 2);
         let document = seed_body(&[
             json!({"type":"paragraph","paraId":"owner","content":[field]}),
             cached,
@@ -8546,7 +10803,7 @@ mod tests {
                 json!({"type":"paragraph","content":[run("Cached sdt")]})
             ]});
             let end = json!({"type":"paragraph","content":[]});
-            let field = block_field(instruction, &[table.clone(), sdt.clone(), end.clone()]);
+            let field = block_field(instruction, 3);
             let document = seed_body(&[
                 json!({"type":"paragraph","content":[field]}),
                 table,
@@ -8580,7 +10837,7 @@ mod tests {
         let cached = json!({"type":"paragraph","content":[run("Cached second")]});
         let end = json!({"type":"paragraph","content":[]});
         let document = seed_body(&[
-            json!({"type":"paragraph","content":[block_field("0", &[cached.clone(), end.clone()])]}),
+            json!({"type":"paragraph","content":[block_field("0", 2)]}),
             cached,
             end,
             json!({"type":"paragraph","content":[run("After")]}),
@@ -8608,12 +10865,650 @@ mod tests {
         assert!(!output.contains("Cached"));
     }
 
+    /// The cached result blocks each field of the body binds.
+    fn bound_result_blocks(document: &EditingDoc) -> Vec<Option<Any>> {
+        field_values(document, "fieldResultBlocks")
+    }
+
+    /// The value each field of the body holds under `key`.
+    fn field_values(document: &EditingDoc, key: &str) -> Vec<Option<Any>> {
+        document
+            .story_segments("body")
+            .unwrap()
+            .into_iter()
+            .filter_map(|segment| match segment.content {
+                crate::SegmentContent::OtherEmbed { kind, mut payload } if kind == "field" => {
+                    Some(payload.remove(key))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spanning_field_records_the_blocks_it_spans_raw_blocks_aside() {
+        let document = seed_body(&[
+            json!({"type":"paragraph","paraId":"owner","content":[block_field("TOC", 3)]}),
+            json!({"type":"paragraph","paraId":"first","content":[run("Entry 2")]}),
+            json!({"type":"rawXml","xml":"<x:block/>"}),
+            json!({"type":"paragraph","paraId":"second","content":[run("Entry 3")]}),
+            json!({"type":"paragraph","paraId":"after","content":[run("After")]}),
+        ]);
+        let recorded = Any::Array(vec![Any::from("first"), Any::from("second")].into());
+        assert_eq!(
+            field_values(&document, "fieldSpanBlocks"),
+            vec![Some(recorded)]
+        );
+        assert_eq!(bound_result_blocks(&document), vec![None]);
+    }
+
+    #[test]
+    fn counts_of_zero_or_past_the_story_bind_nothing() {
+        for count in [json!(0), json!(u64::MAX), json!(-1), json!(1e30)] {
+            for key in ["structuredCode", "structuredResult"] {
+                let mut field = block_field("0", 1);
+                field["structuredCode"] = json!({"inline": []});
+                field[key]["blockCount"] = count.clone();
+                let blocks = [
+                    json!({"type":"paragraph","content":[]}),
+                    json!({"type":"paragraph","content":[field]}),
+                    json!({"type":"paragraph","content":[run("Cached second")]}),
+                    json!({"type":"paragraph","content":[]}),
+                    json!({"type":"paragraph","content":[run("After")]}),
+                ];
+                let label = format!("{key} {count}");
+                let seeded = std::panic::catch_unwind(|| seed_body(&blocks));
+                assert!(seeded.is_ok(), "{label}");
+                let document = seeded.unwrap();
+                assert_eq!(bound_result_blocks(&document), [None], "{label}");
+                assert_eq!(rendered(&document).0, 5, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_numeric_field_holding_copies_of_its_cached_blocks_binds_them_as_a_count_does() {
+        let cached = json!({"type":"paragraph","paraId":"cached","content":[run("Cached second")]});
+        let end = json!({"type":"paragraph","paraId":"end","content":[]});
+        let mut older = block_field("0", 2);
+        let result = older["structuredResult"].as_object_mut().unwrap();
+        result.remove("blockCount");
+        result.insert("blocks".to_owned(), json!([cached.clone(), end.clone()]));
+        let seeded = |field: Value| {
+            seed_body(&[
+                json!({"type":"paragraph","paraId":"owner","content":[field]}),
+                cached.clone(),
+                end.clone(),
+                json!({"type":"paragraph","paraId":"after","content":[run("After")]}),
+            ])
+        };
+        let current = seeded(block_field("0", 2));
+        let older = seeded(older);
+        assert_eq!(bound_result_blocks(&older), bound_result_blocks(&current));
+        assert_eq!(rendered(&older).0, 2);
+    }
+
+    #[test]
+    fn a_field_holding_copies_of_its_code_and_result_blocks_binds_its_code_marks() {
+        let blocks = [
+            json!({"type":"paragraph","paraId":"owner","content":[]}),
+            json!({"type":"paragraph","paraId":"code","content":[run("Code")]}),
+            json!({"type":"paragraph","paraId":"result","content":[run("Result")]}),
+        ];
+        let data = json!({
+            "type":"complexField", "fieldType":"IF", "instruction":"IF 1 = 1",
+            "fieldCode":[], "fieldResult":[],
+            "structuredCode":{"inline":[], "blocks":[blocks[1].clone()]},
+            "structuredResult":{"inline":[], "blocks":[blocks[2].clone()]}
+        });
+        let data = Value::String(data.to_string());
+        let payload = JsonObject::from([("fieldData".to_owned(), data)]);
+        let mut units = [embed_unit("field", payload, &[], 1)];
+        bind_field_code_blocks(&mut units, "body", &blocks, 0, BlockCursor::default(), 0);
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("the field is an embed");
+        };
+        assert_eq!(payload.get("fieldCodeMarks"), Some(&json!(["code"])));
+        assert_eq!(payload.get("fieldCodeTarget"), Some(&json!("result")));
+    }
+
+    #[test]
+    fn a_sequence_in_a_hidden_cached_paragraph_keeps_the_caption_after_it_cached() {
+        let sequence = |cached: &str| {
+            let mut field = json!({"type":"simpleField","fieldType":"SEQ"});
+            field["instruction"] = json!("SEQ Figure");
+            field["content"] = json!([run(cached)]);
+            field
+        };
+        let (document, names) = lowered_body(&[
+            json!({"type":"paragraph","content":[block_field("0", 2)]}),
+            json!({"type":"paragraph","content":[sequence("1")]}),
+            json!({"type":"paragraph","content":[]}),
+            json!({"type":"paragraph","content":[sequence("2")]}),
+        ]);
+        seed_opaque_sequences(&document, &names, None);
+        let (_, output) = rendered(&document);
+        let blocks: Value = serde_json::from_str(&output).unwrap();
+        let captions: Vec<_> = blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|block| block["runs"].as_array().cloned().unwrap_or_default())
+            .filter(|run| run["instruction"] == "SEQ Figure")
+            .map(|run| run["fallback"].clone())
+            .collect();
+        assert_eq!(captions, [json!("2")]);
+    }
+
+    #[test]
+    fn cached_nested_field_results_are_visible_without_field_codes() {
+        let run = |text: &str| json!({"type":"run", "content":[{"type":"text","text":text}]});
+        for instruction in ["AUTOTEXTLIST", "QUOTE"] {
+            let inner = json!({"type":"complexField", "instruction":instruction,
+                "fieldCode":[run("HIDDEN CODE")], "fieldResult":[run("Sincerely,")]});
+            let outer = json!({"type":"complexField", "instruction":instruction,
+                "fieldCode":[run("OUTER CODE")], "fieldResult":[run("Before "),run(" After")],
+                "structuredResult":{"inline":[run("Before "),inner,run(" After")]}});
+            let styles = StyleResolver::new(None);
+            let (payload, _) = field_payload(&outer, None, &styles, &BTreeMap::new());
+            assert_eq!(payload["displayText"], json!("Before Sincerely, After"));
+            assert_eq!(payload["hasCachedResult"], json!(true));
+
+            let mut mixed = outer.clone();
+            mixed["structuredResult"]["inline"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    json!({"type":"hyperlink", "anchor":"top", "children":[run("Link")]}),
+                    json!({"type":"simpleField", "instruction":"QUOTE", "content":[run("Simple")]}),
+                ]);
+            let units =
+                paragraph_units(&json!({"content":[mixed]}), &styles, None, &BTreeMap::new()).units;
+            assert!(matches!(&units[0].content, UnitContent::Text(text) if text == "Link"));
+            let UnitContent::Embed {
+                payload: simple, ..
+            } = &units[1].content
+            else {
+                panic!("expected projected simple field");
+            };
+            assert_eq!(simple["displayText"], json!("Simple"));
+            let UnitContent::Embed { payload: owner, .. } = &units[2].content else {
+                panic!("expected complex field owner");
+            };
+            assert_eq!(owner["displayText"], json!("Before Sincerely, After"));
+        }
+    }
+
+    fn quote_field(result: Value) -> Value {
+        json!({
+            "type":"complexField", "fieldType":"QUOTE", "instruction":"QUOTE",
+            "fieldCode":[], "fieldResult":[], "structuredResult":{"inline":result}
+        })
+    }
+
+    #[test]
+    fn a_simple_sequence_in_a_complex_result_keeps_later_captions_cached() {
+        let sequence = |cached: &str| {
+            json!({
+                "type":"simpleField", "fieldType":"SEQ", "instruction":"SEQ Figure",
+                "content":[run(cached)]
+            })
+        };
+        let owner = quote_field(json!([sequence("4")]));
+        let (document, names) = lowered_body(&[
+            json!({"type":"paragraph","content":[owner]}),
+            json!({"type":"paragraph","content":[sequence("9")]}),
+        ]);
+        seed_opaque_sequences(&document, &names, None);
+        let (_, output) = rendered(&document);
+        let blocks: Value = serde_json::from_str(&output).unwrap();
+        let captions: Vec<_> = blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|block| block["runs"].as_array().cloned().unwrap_or_default())
+            .filter(|run| run["instruction"] == "SEQ Figure")
+            .map(|run| run["fallback"].clone())
+            .collect();
+        assert_eq!(captions, [json!("4"), json!("9")]);
+    }
+
+    #[test]
+    fn a_hidden_nested_result_run_does_not_enter_the_owner_label() {
+        let mut hidden = run("Hidden");
+        hidden["formatting"] = json!({"hidden":true});
+        let mut inner = quote_field(json!([hidden]));
+        inner["fieldResult"] = json!([hidden]);
+        let outer = quote_field(json!([inner]));
+        let styles = StyleResolver::new(None);
+        let (payload, _) = field_payload(&outer, None, &styles, &BTreeMap::new());
+        assert_eq!(payload["displayText"], json!(""));
+        assert_eq!(payload["hasCachedResult"], json!(false));
+    }
+
+    #[test]
+    fn three_field_levels_keep_visible_result_text_in_order() {
+        let deepest = quote_field(json!([run("C ")]));
+        let middle = quote_field(json!([run("B "), deepest, run("D ")]));
+        let mut hidden = run("Hidden ");
+        hidden["formatting"] = json!({"hidden":true});
+        let hidden = quote_field(json!([quote_field(json!([hidden]))]));
+        let mut outer = quote_field(json!([run("A "), middle, hidden, run("E")]));
+        outer["fieldResult"] = json!([run("A "), run("E")]);
+        let styles = StyleResolver::new(None);
+        let (payload, _) = field_payload(&outer, None, &styles, &BTreeMap::new());
+        assert_eq!(payload["displayText"], json!("A B C D E"));
+    }
+
+    #[test]
+    fn hidden_nested_field_results_stay_hidden() {
+        let hidden = json!({"type":"run", "formatting":{"hidden":true},
+            "content":[{"type":"text","text":"Hidden"}]});
+        let styles = StyleResolver::new(None);
+        for instruction in ["AUTOTEXTLIST", "QUOTE"] {
+            let inner = json!({"type":"complexField", "instruction":instruction,
+                "fieldResult":[hidden.clone()]});
+            for (result, seeded, has_cached_result, visible, shown) in [
+                (
+                    vec![run("Before "), inner.clone(), run(" After")],
+                    "Before  After",
+                    true,
+                    "Before  After",
+                    "Before Hidden After",
+                ),
+                (vec![inner], "", false, "", "Hidden"),
+                (
+                    vec![
+                        run("Visible"),
+                        json!({"type":"complexField", "instruction":instruction,
+                    "formatting":{"hidden":true}, "fieldResult":[run("Hidden")]}),
+                    ],
+                    "VisibleHidden",
+                    true,
+                    "VisibleHidden",
+                    "VisibleHidden",
+                ),
+                (
+                    vec![hidden.clone(), run("Visible")],
+                    "HiddenVisible",
+                    true,
+                    "",
+                    "HiddenVisible",
+                ),
+                (vec![hidden.clone()], "Hidden", true, "", "Hidden"),
+            ] {
+                let outer = json!({"type":"complexField", "instruction":instruction,
+                    "fieldResult":result, "structuredResult":{"inline":result}});
+                let (payload, _) = field_payload(&outer, None, &styles, &BTreeMap::new());
+                assert_eq!(payload["displayText"], json!(seeded));
+                assert_eq!(payload["hasCachedResult"], json!(has_cached_result));
+                assert_eq!(field_display_text(&outer, false, false), seeded);
+                assert_eq!(field_display_text(&outer, true, false), shown);
+                let document = seed_body(&[json!({"type":"paragraph","content":[outer]})]);
+                for show_hidden_text in [false, true] {
+                    let blocks = crate::bridge::yrs_doc_to_layout_blocks(
+                        &document,
+                        "body",
+                        &crate::bridge::RenderEnv {
+                            show_hidden_text,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let actual: String = blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            docx_layout::types::LayoutBlock::Paragraph(paragraph) => {
+                                Some(&paragraph.runs)
+                            }
+                            _ => None,
+                        })
+                        .flatten()
+                        .filter_map(|run| match run {
+                            docx_layout::types::Run::Field(field) => field.fallback.as_deref(),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(actual, if show_hidden_text { shown } else { visible });
+                }
+            }
+        }
+    }
+
     #[test]
     fn numeric_field_detection_preserves_formulas_and_named_fields() {
         assert!(numeric_field_instruction(" 123 "));
         for instruction in ["", "= 0", "QUOTE 0", "PAGE", "CustomField", "123abc"] {
             assert!(!numeric_field_instruction(instruction));
         }
+    }
+
+    #[test]
+    fn a_top_level_field_retains_its_hidden_cached_text_and_mark() {
+        let mut hidden = run("Hidden");
+        hidden["formatting"] = json!({"hidden":true});
+        let mut owner = quote_field(json!([hidden]));
+        owner["fieldResult"] = json!([hidden]);
+        let styles = StyleResolver::new(None);
+        let units =
+            paragraph_units(&json!({"content":[owner]}), &styles, None, &BTreeMap::new()).units;
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("expected field embed");
+        };
+        assert_eq!(units[0].attrs["hidden"], json!(true));
+        assert_eq!(payload["displayText"], json!("Hidden"));
+        assert_eq!(payload["hasCachedResult"], json!(true));
+    }
+
+    #[test]
+    fn a_field_without_nested_fields_keeps_its_first_run_formatting_when_hidden() {
+        let mut hidden = run("Hidden");
+        hidden["formatting"] = json!({"hidden":true});
+        let mut visible = run("Visible");
+        visible["formatting"] = json!({"bold":true});
+        let result = json!([hidden, visible]);
+        let owner = json!({
+            "type":"complexField", "fieldType":"QUOTE", "instruction":"QUOTE",
+            "fieldCode":[], "fieldResult":result, "structuredResult":{"inline":result}
+        });
+        let styles = StyleResolver::new(None);
+        let units =
+            paragraph_units(&json!({"content":[owner]}), &styles, None, &BTreeMap::new()).units;
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("expected field embed");
+        };
+        assert_eq!(units[0].attrs.get("hidden"), Some(&json!(true)));
+        assert!(!units[0].attrs.contains_key("bold"));
+        assert_eq!(payload["displayText"], json!("HiddenVisible"));
+    }
+
+    #[test]
+    fn a_hidden_first_nested_run_does_not_hide_the_next_run() {
+        let mut hidden = run("x");
+        hidden["formatting"] = json!({"hidden":true});
+        let result = json!([hidden, run("Shown")]);
+        let mut inner = quote_field(result.clone());
+        inner["fieldResult"] = result;
+        inner["formatting"] = hidden["formatting"].clone();
+        let styles = StyleResolver::new(None);
+        let owner = quote_field(json!([inner]));
+        let units =
+            paragraph_units(&json!({"content":[owner]}), &styles, None, &BTreeMap::new()).units;
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("expected field embed");
+        };
+        assert_eq!(payload["displayText"], json!("Shown"));
+    }
+
+    #[test]
+    fn a_nested_run_respects_character_style_vanish_and_direct_overrides() {
+        let mut hidden = run("Hidden");
+        hidden["formatting"] = json!({"styleId":"Concealed"});
+        let mut shown = run("Shown");
+        shown["formatting"] = json!({"styleId":"Concealed", "hidden":false});
+        let result = json!([hidden, shown]);
+        let mut inner = quote_field(result.clone());
+        inner["fieldResult"] = result;
+        inner["formatting"] = hidden["formatting"].clone();
+        let owner = quote_field(json!([inner]));
+        let styles = StyleResolver::new(Some(
+            &json!({"styles":[{"type":"character", "styleId":"Concealed", "rPr":{"hidden":true}}]}),
+        ));
+        let units =
+            paragraph_units(&json!({"content":[owner]}), &styles, None, &BTreeMap::new()).units;
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("expected field embed");
+        };
+        assert_eq!(payload["displayText"], json!("Shown"));
+    }
+
+    fn quote_field_xml(
+        result: &str,
+        begin_properties: &str,
+        instruction_properties: &str,
+    ) -> String {
+        format!(
+            concat!(
+                r#"<w:r>{}<w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r>{}<w:instrText> QUOTE </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>{}"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            ),
+            begin_properties, instruction_properties, result,
+        )
+    }
+
+    const VANISH: &str = "<w:rPr><w:vanish/></w:rPr>";
+    const DEFAULT_CHARACTER_VANISH: &str = concat!(
+        r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont">"#,
+        "<w:rPr><w:vanish/></w:rPr></w:style>",
+    );
+
+    fn seeded_field_payload(content: &str, character_style: &str) -> BTreeMap<String, Any> {
+        let bytes = fixture::Package::new(&fixture::para("00000001", content))
+            .styles(&format!(
+                r#"<w:styles {}>{character_style}</w:styles>"#,
+                fixture::NS
+            ))
+            .bytes();
+        let doc = EditingDoc::new(71);
+        seed_from_docx(&doc, &bytes).unwrap();
+        doc.story_segments("body")
+            .unwrap()
+            .into_iter()
+            .find_map(|segment| match segment.content {
+                crate::SegmentContent::OtherEmbed { kind, payload } if kind == "field" => {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn nested_field_instruction_formatting_does_not_hide_a_plain_result_run() {
+        let inner = quote_field_xml(&fixture::run("Shown"), "", VANISH);
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, "");
+        assert_eq!(payload["displayText"], Any::from("Shown"));
+    }
+
+    #[test]
+    fn nested_field_begin_formatting_does_not_hide_a_plain_result_run() {
+        let inner = quote_field_xml(&fixture::run("Shown"), VANISH, "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, "");
+        assert_eq!(payload["displayText"], Any::from("Shown"));
+    }
+
+    #[test]
+    fn a_matching_hidden_begin_and_first_result_respect_the_later_run_style() {
+        let result = format!(
+            "<w:r>{VANISH}<w:t>First</w:t></w:r>{}",
+            fixture::run("Plain")
+        );
+        let inner = quote_field_xml(&result, VANISH, "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, "");
+        assert_eq!(payload["displayText"], Any::from("Plain"));
+        let payload = seeded_field_payload(&owner, DEFAULT_CHARACTER_VANISH);
+        assert_eq!(payload["displayText"], Any::from(""));
+    }
+
+    #[test]
+    fn a_simple_owner_omits_its_hyperlink_result_runs() {
+        let inner = quote_field_xml(&fixture::run("Nested"), "", "");
+        let owner = format!(
+            r#"<w:fldSimple w:instr="QUOTE">{}<w:hyperlink w:anchor="top"><w:r>{VANISH}<w:t>Link</w:t></w:r></w:hyperlink>{inner}{}</w:fldSimple>"#,
+            fixture::run("Before "),
+            fixture::run(" After"),
+        );
+        let payload = seeded_field_payload(&owner, "");
+        assert_eq!(payload["displayText"], Any::from("Before Nested After"));
+    }
+
+    #[test]
+    fn nested_results_inherit_default_character_vanish_with_direct_overrides() {
+        let result = format!(
+            r#"{}<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Shown</w:t></w:r>"#,
+            fixture::run("Hidden"),
+        );
+        let inner = quote_field_xml(&result, "", "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, DEFAULT_CHARACTER_VANISH);
+        assert_eq!(payload["displayText"], Any::from("Shown"));
+    }
+
+    #[test]
+    fn explicitly_named_default_character_vanish_applies_once() {
+        let result = concat!(
+            r#"<w:r><w:rPr><w:rStyle w:val="DefaultParagraphFont"/></w:rPr><w:t>Hidden</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rStyle w:val="DefaultParagraphFont"/><w:vanish w:val="0"/></w:rPr><w:t>Shown</w:t></w:r>"#,
+        );
+        let inner = quote_field_xml(result, "", "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, DEFAULT_CHARACTER_VANISH);
+        assert_eq!(payload["displayText"], Any::from("Shown"));
+    }
+
+    #[test]
+    fn nested_results_apply_derived_default_character_vanish_once() {
+        let styles = format!(
+            concat!(
+                "{}",
+                r#"<w:style w:type="character" w:styleId="Derived"><w:basedOn w:val="DefaultParagraphFont"/></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="Leaf"><w:basedOn w:val="Derived"/></w:style>"#,
+                r#"<w:style w:type="character" w:styleId="Unrelated"/>"#,
+            ),
+            DEFAULT_CHARACTER_VANISH,
+        );
+        for (style_id, direct, expected) in [
+            ("Derived", "", ""),
+            ("Leaf", "", ""),
+            ("Derived", r#"<w:vanish w:val="0"/>"#, "Cached"),
+            ("Unrelated", "", ""),
+        ] {
+            let result = format!(
+                r#"<w:r><w:rPr><w:rStyle w:val="{style_id}"/>{direct}</w:rPr><w:t>Cached</w:t></w:r>"#,
+            );
+            let inner = quote_field_xml(&result, "", "");
+            let owner = quote_field_xml(&inner, "", "");
+            let payload = seeded_field_payload(&owner, &styles);
+            assert_eq!(
+                payload["displayText"],
+                Any::from(expected),
+                "{style_id} {direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_results_keep_default_character_vanish_when_derived_style_sets_false() {
+        let styles = format!(
+            concat!(
+                "{}",
+                r#"<w:style w:type="character" w:styleId="Derived"><w:basedOn w:val="DefaultParagraphFont"/><w:rPr><w:vanish w:val="0"/></w:rPr></w:style>"#,
+            ),
+            DEFAULT_CHARACTER_VANISH,
+        );
+        let result = r#"<w:r><w:rPr><w:rStyle w:val="Derived"/></w:rPr><w:t>Cached</w:t></w:r>"#;
+        let inner = quote_field_xml(result, "", "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, &styles);
+        assert_eq!(payload["displayText"], Any::from(""));
+    }
+
+    #[test]
+    fn an_unprojected_owner_keeps_its_flattened_simple_field_runs() {
+        let mut simple_run = run("Simple ");
+        simple_run["formatting"] = json!({"hidden":true});
+        let mut hidden_nested_run = run("Hidden ");
+        hidden_nested_run["formatting"] = json!({"hidden":true});
+        let nested = quote_field(json!([hidden_nested_run, run("Nested")]));
+        let simple = json!({
+            "type":"simpleField", "instruction":"QUOTE", "content":[simple_run],
+            "structuredResult":{"inline":[simple_run,nested]}
+        });
+        let mut owner = quote_field(json!([run("Before "), simple, run(" After")]));
+        owner["fieldResult"] = json!([run("Before "), simple_run, run(" After")]);
+        let paragraph = json!({"type":"paragraph", "content":[{
+            "type":"inlineSdt", "properties":{}, "content":[owner]
+        }]});
+        let styles = StyleResolver::new(None);
+        let units = paragraph_units(&paragraph, &styles, None, &BTreeMap::new()).units;
+        let UnitContent::Embed { payload, .. } = &units[0].content else {
+            panic!("expected content control embed");
+        };
+        let field = &payload["content"][0]["payload"];
+        assert_eq!(field["displayText"], json!("Before Simple Nested After"));
+        assert_eq!(field["hasCachedResult"], json!(true));
+    }
+
+    #[test]
+    fn projected_hyperlinks_keep_nested_field_results_from_skipped_controls() {
+        let cached = format!(
+            "<w:r>{VANISH}<w:t>Hidden</w:t></w:r>{}",
+            fixture::run("Nested")
+        );
+        let nested = quote_field_xml(&cached, "", "");
+        let result = format!(
+            r#"{}<w:hyperlink w:anchor="top">{}<w:sdt><w:sdtPr/><w:sdtContent>{nested}</w:sdtContent></w:sdt></w:hyperlink>{}"#,
+            fixture::run("Before "),
+            fixture::run("Link"),
+            fixture::run(" After"),
+        );
+        let owner = quote_field_xml(&result, "", "");
+        let document = EditingDoc::new(71);
+        let bytes = fixture::Package::new(&fixture::para("00000001", &owner)).bytes();
+        seed_from_docx(&document, &bytes).unwrap();
+        let payload = document
+            .story_segments("body")
+            .unwrap()
+            .into_iter()
+            .find_map(|segment| match segment.content {
+                crate::SegmentContent::OtherEmbed { kind, payload } if kind == "field" => {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(payload["displayText"], Any::from("Before Nested After"));
+
+        for (show_hidden_text, expected) in [
+            (false, "Before Nested After"),
+            (true, "Before HiddenNested After"),
+        ] {
+            let blocks = crate::bridge::yrs_doc_to_layout_blocks(
+                &document,
+                "body",
+                &crate::bridge::RenderEnv {
+                    show_hidden_text,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let docx_layout::types::LayoutBlock::Paragraph(paragraph) = &blocks[0] else {
+                panic!("expected paragraph");
+            };
+            let [
+                docx_layout::types::Run::Text(link),
+                docx_layout::types::Run::Field(field),
+            ] = paragraph.runs.as_slice()
+            else {
+                panic!("expected projected link and owner field");
+            };
+            assert_eq!(link.text, "Link");
+            assert_eq!(field.fallback.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn nested_complex_results_do_not_set_the_owner_cache_flag() {
+        let inner = quote_field_xml(&fixture::run("Nested"), "", "");
+        let owner = quote_field_xml(&inner, "", "");
+        let payload = seeded_field_payload(&owner, "");
+        assert_eq!(payload["displayText"], Any::from("Nested"));
+        assert_eq!(payload["hasCachedResult"], Any::Bool(false));
     }
 
     #[test]
@@ -8772,6 +11667,755 @@ mod tests {
         );
     }
 
+    fn conditional_cells(look: Value) -> Vec<Vec<Value>> {
+        let line = |color: &str| json!({ "style": "single", "size": 8, "color": { "rgb": color } });
+        let fill = |color: &str| json!({ "fill": { "rgb": color } });
+        let definitions = json!({
+            "styles": [{
+                "type": "table", "styleId": "Shaded",
+                "tblPr": { "styleRowBandSize": 1, "borders": { "insideH": line("000000") } },
+                "tblStylePr": [
+                    { "type": "firstRow", "tcPr": {
+                        "shading": fill("FF0000"),
+                        "borders": { "bottom": line("FF0000"), "insideV": { "style": "nil" } }
+                    } },
+                    { "type": "firstCol", "tcPr": {
+                        "shading": fill("00FF00"), "borders": { "insideH": line("00FF00") }
+                    } },
+                    { "type": "band1Horz", "tcPr": { "shading": fill("0000FF") } },
+                    { "type": "band2Horz", "tcPr": { "borders": { "top": line("888888") } } }
+                ]
+            }]
+        });
+        let rows: Vec<Value> = (0..4)
+            .map(|row| {
+                let cells: Vec<Value> = (0..3)
+                    .map(|column| {
+                        let mut cell = json!({ "type": "tableCell", "content": [] });
+                        if (row, column) == (2, 1) {
+                            cell["formatting"] = json!({ "shading": fill("ABCDEF") });
+                        }
+                        cell
+                    })
+                    .collect();
+                json!({ "cells": cells })
+            })
+            .collect();
+        let mut table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Shaded" },
+            "rows": rows
+        });
+        if !look.is_null() {
+            table["formatting"]["look"] = look;
+        }
+        seeded_cells(&definitions, &table)
+    }
+
+    fn seeded_cells(definitions: &Value, table: &Value) -> Vec<Vec<Value>> {
+        let baseline = RunInheritance::new(Some(definitions)).table_attrs(table);
+        baseline["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|cell| cell["attributes"].clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn table_style_conditional_parts_shade_and_border_their_regions() {
+        let cells = conditional_cells(Value::Null);
+        let fill = |row: usize, column: usize| cells[row][column]["backgroundColor"].clone();
+        let edge = |row: usize, column: usize, side: &str| {
+            cells[row][column]["borders"][side]["color"]["rgb"].clone()
+        };
+        assert_eq!(fill(0, 0), json!("FF0000"));
+        assert_eq!(fill(0, 1), json!("FF0000"));
+        assert_eq!(fill(1, 0), json!("00FF00"));
+        assert_eq!(fill(1, 1), json!("0000FF"));
+        assert_eq!(fill(2, 1), json!("ABCDEF"));
+        assert_eq!(cells[2][1]["_originalResolvedFill"], json!("ABCDEF"));
+        assert!(fill(2, 2).is_null());
+        assert_eq!(fill(3, 1), json!("0000FF"));
+        assert_eq!(cells[1][1]["_originalResolvedFill"], json!("0000FF"));
+
+        assert_eq!(edge(0, 0, "bottom"), json!("FF0000"));
+        assert_eq!(cells[0][1]["borders"]["right"]["style"], json!("nil"));
+        assert_eq!(edge(1, 0, "bottom"), json!("00FF00"));
+        assert_eq!(edge(2, 0, "top"), json!("00FF00"));
+        assert_eq!(edge(1, 1, "top"), json!("000000"));
+        assert_eq!(edge(2, 2, "top"), json!("888888"));
+        assert_eq!(edge(3, 0, "bottom"), Value::Null);
+        assert!(cells[2][1]["_originalFormatting"]["borders"].is_null());
+    }
+
+    #[test]
+    fn table_look_turns_conditional_cell_regions_off() {
+        let cells = conditional_cells(json!({ "firstRow": true, "noHBand": true }));
+        assert_eq!(cells[0][0]["backgroundColor"], json!("FF0000"));
+        for (row, column) in [(1, 0), (1, 1), (2, 2), (3, 1)] {
+            assert!(cells[row][column]["backgroundColor"].is_null());
+        }
+        assert_eq!(
+            cells[1][0]["borders"]["bottom"]["color"]["rgb"],
+            json!("000000")
+        );
+        assert_eq!(
+            cells[2][2]["borders"]["top"]["color"]["rgb"],
+            json!("000000")
+        );
+    }
+
+    #[test]
+    fn direct_shading_element_replaces_style_shading() {
+        let definitions = json!({
+            "styles": [{
+                "type": "table", "styleId": "Shaded",
+                "tblStylePr": [
+                    { "type": "firstRow", "tcPr": { "shading": { "fill": { "rgb": "0000FF" } } } }
+                ]
+            }]
+        });
+        let cell = |shading: Value| json!({ "type": "tableCell", "formatting": { "shading": shading }, "content": [] });
+        let nil = cell(json!({ "pattern": "nil" }));
+        let solid = cell(json!({
+            "pattern": "solid", "color": { "rgb": "FF0000" }, "fill": { "auto": true }
+        }));
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Shaded", "look": { "firstRow": true } },
+            "rows": [{ "cells": [nil, solid, plain] }]
+        });
+        let cells = seeded_cells(&definitions, &table);
+        assert!(cells[0][0]["backgroundColor"].is_null());
+        assert_eq!(cells[0][1]["backgroundColor"], json!("FF0000"));
+        assert_eq!(cells[0][2]["backgroundColor"], json!("0000FF"));
+    }
+
+    #[test]
+    fn solid_shading_takes_its_pattern_colour_black_when_automatic() {
+        let definitions = json!({
+            "styles": [{
+                "type": "table", "styleId": "Solid",
+                "tblStylePr": [
+                    { "type": "firstRow", "tcPr": { "shading": {
+                        "pattern": "solid", "color": { "auto": true }, "fill": { "rgb": "0000FF" }
+                    } } },
+                    { "type": "lastRow", "tcPr": { "shading": {
+                        "pattern": "solid", "fill": { "rgb": "0000FF" }
+                    } } }
+                ]
+            }]
+        });
+        let cell = |shading: Value| json!({ "type": "tableCell", "formatting": { "shading": shading }, "content": [] });
+        let plain = || json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Solid", "look": { "firstRow": true, "lastRow": true } },
+            "rows": [
+                { "cells": [plain(), plain(), plain(), plain()] },
+                { "cells": [
+                    cell(json!({ "pattern": "solid", "color": { "auto": true }, "fill": { "rgb": "FFFF00" } })),
+                    cell(json!({ "pattern": "solid", "fill": { "rgb": "FFFF00" } })),
+                    cell(json!({ "pattern": "solid", "color": { "rgb": "FF0000" }, "fill": { "rgb": "FFFF00" } })),
+                    cell(json!({ "pattern": "clear", "color": { "auto": true }, "fill": { "rgb": "00FF00" } }))
+                ] },
+                { "cells": [plain(), plain(), plain(), plain()] }
+            ]
+        });
+        let cells = seeded_cells(&definitions, &table);
+        let fills = |row: usize| {
+            cells[row]
+                .iter()
+                .map(|cell| cell["backgroundColor"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fills(0), vec![json!("000000"); 4]);
+        assert_eq!(
+            fills(1),
+            vec![
+                json!("000000"),
+                json!("000000"),
+                json!("FF0000"),
+                json!("00FF00")
+            ]
+        );
+        assert_eq!(fills(2), vec![json!("000000"); 4]);
+    }
+
+    #[test]
+    fn vertically_merged_cell_takes_its_region_bottom_border() {
+        let definitions = json!({
+            "styles": [{
+                "type": "table", "styleId": "Edged",
+                "tblStylePr": [{ "type": "firstCol", "tcPr": { "borders": {
+                    "bottom": { "style": "single", "size": 8, "color": { "rgb": "0000FF" } },
+                    "insideH": { "style": "nil" }
+                } } }]
+            }]
+        });
+        let cell = |merge: Option<&str>| match merge {
+            Some(merge) => {
+                json!({ "type": "tableCell", "formatting": { "vMerge": merge }, "content": [] })
+            }
+            None => json!({ "type": "tableCell", "content": [] }),
+        };
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Edged", "look": { "firstColumn": true } },
+            "rows": [
+                { "cells": [cell(None), cell(None)] },
+                { "cells": [cell(Some("restart")), cell(None)] },
+                { "cells": [cell(Some("continue")), cell(None)] }
+            ]
+        });
+        let cells = seeded_cells(&definitions, &table);
+        assert_eq!(cells[1][0]["rowspan"], json!(2));
+        assert_eq!(
+            cells[1][0]["borders"]["bottom"]["color"]["rgb"],
+            json!("0000FF")
+        );
+    }
+
+    fn styled_cells(style: Value, look: Value, rows: usize, columns: usize) -> Vec<Vec<Value>> {
+        let cells = vec![json!({ "type": "tableCell", "content": [] }); columns];
+        let rows: Vec<Value> = (0..rows)
+            .map(|_| json!({ "cells": cells.clone() }))
+            .collect();
+        let style_id = style["styleId"].clone();
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": style_id, "look": look },
+            "rows": rows
+        });
+        seeded_cells(&json!({ "styles": [style] }), &table)
+    }
+
+    fn first_column_fills(cells: &[Vec<Value>]) -> Vec<Value> {
+        cells
+            .iter()
+            .map(|row| row[0]["backgroundColor"].clone())
+            .collect()
+    }
+
+    fn shading_part(region: &str, color: &str) -> Value {
+        json!({ "type": region, "tcPr": { "shading": { "fill": { "rgb": color } } } })
+    }
+
+    fn edge_style() -> Value {
+        json!({
+            "type": "table", "styleId": "Edges",
+            "tblStylePr": [shading_part("firstRow", "FF0000"), shading_part("lastRow", "0000FF")]
+        })
+    }
+
+    #[test]
+    fn table_look_named_flags_ignore_the_hex_mask() {
+        let cells = styled_cells(
+            edge_style(),
+            json!({ "value": "04A0", "lastRow": true }),
+            3,
+            1,
+        );
+        assert_eq!(
+            first_column_fills(&cells),
+            vec![Value::Null, Value::Null, json!("0000FF")]
+        );
+    }
+
+    #[test]
+    fn table_look_hex_mask_applies_without_named_flags() {
+        let cells = styled_cells(edge_style(), json!({ "value": "04A0" }), 3, 1);
+        assert_eq!(
+            first_column_fills(&cells),
+            vec![json!("FF0000"), Value::Null, Value::Null]
+        );
+    }
+
+    fn banded_style(band_size: Option<u32>) -> Value {
+        let mut style = json!({
+            "type": "table", "styleId": "Banded",
+            "tblStylePr": [shading_part("band1Horz", "D3DFEE")]
+        });
+        if let Some(size) = band_size {
+            style["tblPr"] = json!({ "styleRowBandSize": size });
+        }
+        style
+    }
+
+    #[test]
+    fn absent_row_band_size_applies_no_horizontal_banding() {
+        let cells = styled_cells(banded_style(None), json!({ "noVBand": true }), 3, 1);
+        assert_eq!(first_column_fills(&cells), vec![Value::Null; 3]);
+    }
+
+    #[test]
+    fn explicit_row_band_size_of_one_bands_alternate_rows() {
+        let cells = styled_cells(banded_style(Some(1)), json!({ "noVBand": true }), 3, 1);
+        assert_eq!(
+            first_column_fills(&cells),
+            vec![json!("D3DFEE"), Value::Null, json!("D3DFEE")]
+        );
+    }
+
+    #[test]
+    fn whole_table_part_shading_does_not_reach_cells() {
+        let style = json!({
+            "type": "table", "styleId": "Whole",
+            "tblStylePr": [shading_part("wholeTable", "00FF00")]
+        });
+        let cells = styled_cells(style, json!({ "noHBand": true, "noVBand": true }), 2, 2);
+        let fills: Vec<Value> = cells
+            .iter()
+            .flatten()
+            .map(|cell| cell["backgroundColor"].clone())
+            .collect();
+        assert_eq!(fills, vec![Value::Null; 4]);
+    }
+
+    #[test]
+    fn absent_column_band_size_applies_no_vertical_banding() {
+        let style = json!({
+            "type": "table", "styleId": "Columns",
+            "tblStylePr": [shading_part("band1Vert", "D3DFEE")]
+        });
+        let cells = styled_cells(style, json!({ "noHBand": true }), 1, 3);
+        let fills: Vec<Value> = cells[0]
+            .iter()
+            .map(|cell| cell["backgroundColor"].clone())
+            .collect();
+        assert_eq!(fills, vec![Value::Null; 3]);
+    }
+
+    #[test]
+    fn whole_table_part_paragraph_formatting_does_not_reach_cells() {
+        let definitions = json!({
+            "styles": [{
+                "type": "table", "styleId": "Spaced",
+                "tblStylePr": [{ "type": "wholeTable", "pPr": { "spaceAfter": 777 } }]
+            }]
+        });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Spaced", "look": { "noHBand": true, "noVBand": true } },
+            "rows": [{ "cells": [{ "type": "tableCell", "content": [] }] }]
+        });
+        let baseline = RunInheritance::new(Some(&definitions)).table_attrs(&table);
+        assert!(baseline["rows"][0][0]["paragraphFormatting"]["spaceAfter"].is_null());
+    }
+
+    #[test]
+    fn style_level_cell_borders_do_not_reach_cells() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "0000FF" } });
+        let style = json!({
+            "type": "table", "styleId": "Boxed",
+            "tcPr": { "borders": { "top": line, "bottom": line, "left": line, "right": line } }
+        });
+        let cells = styled_cells(style, json!({ "noHBand": true, "noVBand": true }), 2, 2);
+        let edges: Vec<Value> = cells
+            .iter()
+            .flatten()
+            .map(|cell| json!([cell["borders"]["top"], cell["borders"]["left"]]))
+            .collect();
+        assert_eq!(edges, vec![json!([null, null]); 4]);
+    }
+
+    #[test]
+    fn band_nil_borders_keep_the_table_outer_edge() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "000000" } });
+        let nil = json!({ "style": "nil" });
+        let style = json!({
+            "type": "table", "styleId": "Ruled",
+            "tblPr": {
+                "styleRowBandSize": 1,
+                "borders": { "top": line, "bottom": line, "left": line, "right": line }
+            },
+            "tblStylePr": [
+                { "type": "band1Horz", "tcPr": { "borders": { "top": nil, "bottom": nil } } },
+                { "type": "firstCol", "tcPr": { "borders": { "bottom": nil } } }
+            ]
+        });
+        let look = json!({
+            "firstRow": false, "lastRow": false, "firstColumn": true, "noVBand": true
+        });
+        let cells = styled_cells(style, look, 3, 3);
+        let size = |row: usize, column: usize, side: &str| {
+            cells[row][column]["borders"][side]["size"].clone()
+        };
+        assert_eq!(size(2, 1, "bottom"), json!(8));
+        assert_eq!(size(2, 2, "bottom"), json!(8));
+        assert!(size(2, 0, "bottom").is_null());
+        assert_eq!(size(0, 1, "top"), json!(8));
+        assert_eq!(size(0, 2, "top"), json!(8));
+    }
+
+    #[test]
+    fn a_three_line_table_draws_its_header_rule() {
+        let rule =
+            |size: u32| json!({ "style": "single", "size": size, "color": { "rgb": "000000" } });
+        let style = json!({
+            "type": "table", "styleId": "ThreeLine",
+            "tblPr": { "borders": { "top": rule(12), "bottom": rule(12) } },
+            "tblStylePr": [
+                { "type": "firstRow", "tcPr": { "borders": { "bottom": rule(4) } } }
+            ]
+        });
+        let look = json!({
+            "firstRow": true, "lastRow": false, "firstColumn": false, "noVBand": true
+        });
+        let cells = styled_cells(style, look, 2, 2);
+        let size = |row: usize, column: usize, side: &str| {
+            cells[row][column]["borders"][side]["size"].clone()
+        };
+        for column in 0..2 {
+            assert_eq!(size(0, column, "top"), json!(12));
+            assert_eq!(size(0, column, "bottom"), json!(4));
+            assert!(size(1, column, "top").is_null());
+            assert_eq!(size(1, column, "bottom"), json!(12));
+        }
+    }
+
+    fn band_style(borders: Value, regions: [&str; 2], sides: Value) -> Value {
+        let parts: Vec<Value> = regions
+            .iter()
+            .map(|region| json!({ "type": region, "tcPr": { "borders": sides } }))
+            .collect();
+        json!({ "styles": [{
+            "type": "table", "styleId": "Bands",
+            "tblPr": { "styleRowBandSize": 1, "styleColBandSize": 1, "borders": borders },
+            "tblStylePr": parts
+        }] })
+    }
+
+    fn row_band_look() -> Value {
+        json!({
+            "firstRow": false, "lastRow": false, "firstColumn": false, "lastColumn": false,
+            "noVBand": true
+        })
+    }
+
+    fn merged_cell(merge: &str) -> Value {
+        json!({ "type": "tableCell", "formatting": { "vMerge": merge }, "content": [] })
+    }
+
+    #[test]
+    fn a_band_clears_the_bottom_of_a_merged_cell_above_the_last_row() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "000000" } });
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": row_band_look() },
+            "rows": [
+                { "cells": [merged_cell("restart"), plain] },
+                { "cells": [merged_cell("continue"), plain] }
+            ]
+        });
+        for cleared in ["nil", "none"] {
+            let definitions = band_style(
+                json!({ "bottom": { "style": "nil" }, "insideH": line }),
+                ["band1Horz", "band2Horz"],
+                json!({ "bottom": { "style": cleared } }),
+            );
+            let cells = seeded_cells(&definitions, &table);
+            assert_eq!(cells[0][0]["rowspan"], json!(2));
+            assert!(
+                cells[0][0]["borders"]["bottom"]["size"].is_null(),
+                "{cleared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_band_clears_the_right_of_a_cell_short_of_the_grid() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "000000" } });
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": row_band_look() },
+            "columnWidths": [2000, 2000, 2000],
+            "rows": [{ "formatting": { "gridBefore": 1 }, "cells": [plain, plain] }]
+        });
+        for cleared in ["nil", "none"] {
+            let definitions = band_style(
+                json!({ "right": line, "insideV": line }),
+                ["band1Horz", "band2Horz"],
+                json!({ "right": { "style": cleared } }),
+            );
+            let cells = seeded_cells(&definitions, &table);
+            assert!(
+                cells[0][1]["borders"]["right"]["size"].is_null(),
+                "{cleared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_band_clears_the_sides_of_a_right_to_left_table() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "000000" } });
+        let nil = json!({ "style": "nil" });
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": row_band_look(), "bidi": true },
+            "rows": [{ "cells": [plain, plain] }]
+        });
+        let definitions = band_style(
+            json!({ "left": line, "right": line, "insideV": nil }),
+            ["band1Horz", "band2Horz"],
+            json!({ "left": nil, "right": nil }),
+        );
+        let cells = seeded_cells(&definitions, &table);
+        assert!(cells[0][1]["borders"]["right"]["size"].is_null());
+        assert!(cells[0][0]["borders"]["left"]["size"].is_null());
+    }
+
+    #[test]
+    fn vertical_band_nil_borders_keep_the_table_sides() {
+        let line = json!({ "style": "single", "size": 8, "color": { "rgb": "000000" } });
+        let nil = json!({ "style": "nil" });
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": {
+                "styleId": "Bands",
+                "look": {
+                    "firstRow": false, "lastRow": false, "firstColumn": false,
+                    "lastColumn": false, "noHBand": true, "noVBand": false
+                }
+            },
+            "rows": [{ "cells": [plain, plain, plain] }]
+        });
+        let definitions = band_style(
+            json!({ "left": line, "right": line, "insideV": line }),
+            ["band1Vert", "band2Vert"],
+            json!({ "left": nil, "right": nil }),
+        );
+        let cells = seeded_cells(&definitions, &table);
+        let unbanded = seeded_cells(&definitions, &without_bands(&table));
+        assert_eq!(cells[0][0]["borders"]["left"]["size"], json!(8));
+        assert_eq!(cells[0][2]["borders"]["right"]["size"], json!(8));
+        assert!(cells[0][1]["borders"]["left"]["size"].is_null());
+        assert_eq!(unbanded[0][1]["borders"]["left"]["size"], json!(8));
+        assert_ne!(
+            cells[0][1]["borders"]["left"],
+            unbanded[0][1]["borders"]["left"]
+        );
+    }
+
+    fn both_bands_look() -> Value {
+        json!({
+            "firstRow": false, "lastRow": false, "firstColumn": false, "lastColumn": false,
+            "noHBand": false, "noVBand": false
+        })
+    }
+
+    fn layered_band_style(table_borders: Value, parts: [(&str, Value); 2]) -> Value {
+        let parts: Vec<Value> = parts
+            .iter()
+            .map(|(region, sides)| json!({ "type": region, "tcPr": { "borders": sides } }))
+            .collect();
+        json!({ "styles": [{
+            "type": "table", "styleId": "Bands",
+            "tblPr": { "styleRowBandSize": 1, "styleColBandSize": 1, "borders": table_borders },
+            "tblStylePr": parts
+        }] })
+    }
+
+    fn offset_band_table() -> Value {
+        let plain = json!({ "type": "tableCell", "content": [] });
+        json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": both_bands_look() },
+            "columnWidths": [2000, 2000, 2000],
+            "rows": [
+                { "cells": [plain, plain, plain] },
+                { "formatting": { "gridBefore": 1 }, "cells": [plain, plain] }
+            ]
+        })
+    }
+
+    fn sized_line(size: u32) -> Value {
+        json!({ "style": "single", "size": size, "color": { "rgb": "000000" } })
+    }
+
+    #[test]
+    fn a_skipped_band_edge_leaves_no_earlier_band_layer_behind() {
+        for cleared in ["nil", "none"] {
+            let definitions = layered_band_style(
+                json!({ "left": sized_line(4) }),
+                [
+                    ("band2Horz", json!({ "insideV": sized_line(8) })),
+                    ("band2Vert", json!({ "left": { "style": cleared } })),
+                ],
+            );
+            let cells = seeded_cells(&definitions, &offset_band_table());
+            assert_eq!(
+                cells[1][0]["borders"]["left"]["size"],
+                json!(4),
+                "{cleared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cleared_vertical_band_edge_shows_the_table_side_over_a_horizontal_band() {
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": both_bands_look() },
+            "rows": [{ "cells": [plain, plain] }]
+        });
+        let definitions = layered_band_style(
+            json!({ "left": sized_line(4) }),
+            [
+                ("band1Horz", json!({ "left": sized_line(12) })),
+                ("band1Vert", json!({ "left": { "style": "nil" } })),
+            ],
+        );
+        let cells = seeded_cells(&definitions, &table);
+        assert_eq!(cells[0][0]["borders"]["left"]["size"], json!(4));
+    }
+
+    #[test]
+    fn an_empty_grid_takes_its_band_edges_from_the_widest_row() {
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let missing = json!({
+            "type": "table",
+            "formatting": {
+                "styleId": "Bands",
+                "look": {
+                    "firstRow": false, "lastRow": false, "firstColumn": false,
+                    "lastColumn": false, "noHBand": true, "noVBand": false
+                }
+            },
+            "rows": [{ "cells": [plain, plain] }]
+        });
+        let mut empty = missing.clone();
+        empty["columnWidths"] = json!([]);
+        let definitions = band_style(
+            json!({ "right": sized_line(12), "insideV": sized_line(4) }),
+            ["band1Vert", "band2Vert"],
+            json!({ "right": { "style": "nil" } }),
+        );
+        for (grid, table) in [("empty", empty), ("missing", missing)] {
+            let cells = seeded_cells(&definitions, &table);
+            assert!(cells[0][0]["borders"]["right"]["size"].is_null(), "{grid}");
+            assert_ne!(cells[0][0]["borders"]["right"]["size"], json!(12), "{grid}");
+            assert_eq!(cells[0][1]["borders"]["right"]["size"], json!(12), "{grid}");
+        }
+    }
+
+    fn without_bands(table: &Value) -> Value {
+        let mut table = table.clone();
+        table["formatting"]["look"]["noHBand"] = json!(true);
+        table["formatting"]["look"]["noVBand"] = json!(true);
+        table
+    }
+
+    #[test]
+    fn a_skipped_band_edge_matches_the_same_table_without_bands() {
+        let line = sized_line(8);
+        let nil = json!({ "style": "nil" });
+        let plain = json!({ "type": "tableCell", "content": [] });
+        let ruled = json!({ "styles": [{
+            "type": "table", "styleId": "Ruled",
+            "tblPr": {
+                "styleRowBandSize": 1,
+                "borders": { "top": line, "bottom": line, "left": line, "right": line }
+            },
+            "tblStylePr": [
+                { "type": "band1Horz", "tcPr": { "borders": { "top": nil, "bottom": nil } } },
+                { "type": "firstCol", "tcPr": { "borders": { "bottom": nil } } }
+            ]
+        }] });
+        let ruled_table = json!({
+            "type": "table",
+            "formatting": {
+                "styleId": "Ruled",
+                "look": {
+                    "firstRow": false, "lastRow": false, "firstColumn": true, "noVBand": true
+                }
+            },
+            "rows": [
+                { "cells": [plain, plain, plain] },
+                { "cells": [plain, plain, plain] },
+                { "cells": [plain, plain, plain] }
+            ]
+        });
+        let merged_table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": row_band_look() },
+            "rows": [
+                { "cells": [merged_cell("restart"), plain] },
+                { "cells": [merged_cell("continue"), plain] }
+            ]
+        });
+        let offset_table = json!({
+            "type": "table",
+            "formatting": { "styleId": "Bands", "look": row_band_look() },
+            "columnWidths": [2000, 2000, 2000],
+            "rows": [{ "formatting": { "gridBefore": 1 }, "cells": [plain, plain] }]
+        });
+        let constructions = [
+            (
+                ruled,
+                ruled_table,
+                vec![
+                    (0, 1, "top"),
+                    (0, 2, "top"),
+                    (2, 1, "bottom"),
+                    (2, 2, "bottom"),
+                ],
+            ),
+            (
+                band_style(
+                    json!({ "bottom": nil, "insideH": line }),
+                    ["band1Horz", "band2Horz"],
+                    json!({ "bottom": nil }),
+                ),
+                merged_table,
+                vec![(1, 0, "bottom")],
+            ),
+            (
+                band_style(
+                    json!({ "left": line, "insideV": line }),
+                    ["band1Horz", "band2Horz"],
+                    json!({ "insideV": nil }),
+                ),
+                offset_table,
+                vec![(0, 0, "left")],
+            ),
+            (
+                layered_band_style(
+                    json!({ "left": sized_line(4) }),
+                    [
+                        ("band2Horz", json!({ "insideV": sized_line(8) })),
+                        ("band2Vert", json!({ "left": nil })),
+                    ],
+                ),
+                offset_band_table(),
+                vec![(1, 0, "left")],
+            ),
+        ];
+        for (definitions, table, edges) in constructions {
+            let banded = seeded_cells(&definitions, &table);
+            let unbanded = seeded_cells(&definitions, &without_bands(&table));
+            for (row, column, side) in edges {
+                assert_eq!(
+                    banded[row][column]["borders"][side], unbanded[row][column]["borders"][side],
+                    "{row} {column} {side}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn replayed_drawings_capture_source_properties_and_seed_attributes() {
         let formatting = json!({"hidden": true, "position": 20});
@@ -8795,6 +12439,37 @@ mod tests {
                 assert!(!payload.contains_key("sourceRun"));
             }
         }
+    }
+
+    #[test]
+    fn tracked_comment_references_keep_revision_marks() {
+        let info = json!({"id": 11, "author": "Ada", "date": "2024-01-01T00:00:00Z"});
+        let reference = |id: u32| json!({"type": "run", "formatting": {"bold": true}, "content": [{"type": "commentReference", "id": id}]});
+        let tracked = |node_type: &str, id: u32| json!({"type": node_type, "info": info, "content": [reference(id)]});
+        let paragraph = json!({"content": [
+            tracked("insertion", 3),
+            tracked("deletion", 4),
+            reference(5),
+        ]});
+        let styles = StyleResolver::new(None);
+        let ParagraphUnits { units, .. } =
+            paragraph_units(&paragraph, &styles, None, &BTreeMap::new());
+        assert_eq!(units.len(), 3);
+        for (unit, id) in units.iter().zip([3, 4, 5]) {
+            let UnitContent::Embed { kind, payload } = &unit.content else {
+                panic!("expected comment reference embed");
+            };
+            assert_eq!(kind, "field");
+            assert_eq!(payload["modelKind"], json!("commentReference"));
+            assert_eq!(payload["commentId"], json!(id));
+        }
+        let keys = |unit: &InlineUnit| unit.attrs.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&units[0]), ["ins"]);
+        assert_eq!(units[0].attrs["ins"]["author"], json!("Ada"));
+        assert_eq!(units[0].attrs["ins"]["id"], json!(11));
+        assert_eq!(keys(&units[1]), ["del"]);
+        assert_eq!(units[1].attrs["del"]["author"], json!("Ada"));
+        assert!(keys(&units[2]).is_empty());
     }
 
     #[test]
@@ -8929,6 +12604,7 @@ mod tests {
     #[test]
     fn raw_blocks_seed_no_content_control_or_child_story() {
         let mut context = LoweringContext {
+            package_depth: 0,
             styles: StyleResolver::new(None),
             theme: None,
             source_json: Arc::new(BTreeMap::new()),
@@ -8982,6 +12658,44 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_kept_word_element_holding_content_is_one_unit_of_the_recorded_run_boundaries() {
+        let recorded = |raw: &str| {
+            let properties = paragraph_units(
+                &json!({"content":[
+                    {"type":"run","content":[{"type":"text","text":"Head "}]},
+                    {"type":"rawXml","xml":raw},
+                    {"type":"run","content":[{"type":"text","text":" Mid"}]},
+                    {"type":"run","content":[{"type":"break","breakType":"page"}]},
+                    {"type":"run","content":[{"type":"text","text":"End"}]}
+                ]}),
+                &StyleResolver::new(None),
+                None,
+                &BTreeMap::new(),
+            )
+            .ppr;
+            let boundaries = properties["_originalRunBoundaries"].as_array().unwrap();
+            let texts: Vec<_> = boundaries
+                .iter()
+                .map(|boundary| boundary["text"].as_str().unwrap().to_owned())
+                .collect();
+            let breaks: Vec<_> = boundaries
+                .iter()
+                .map(|boundary| boundary.get("breaks").cloned())
+                .collect();
+            (texts, breaks)
+        };
+        let page = Some(json!([{"offset": 0, "type": "page"}]));
+        let (texts, breaks) = recorded("<w:zzz><w:r><w:t>inner</w:t></w:r></w:zzz>");
+        assert_eq!(texts, ["Head ", "\u{fffc}", " Mid", "", "End"]);
+        assert_eq!(breaks, [None, None, None, page.clone(), None]);
+        for zero_units in [r#"<w:subDoc r:id="rId9"/>"#, r#"<x:foo xmlns:x="urn:x"/>"#] {
+            let (texts, breaks) = recorded(zero_units);
+            assert_eq!(texts, ["Head ", " Mid", "", "End"], "{zero_units}");
+            assert_eq!(breaks, [None, None, page.clone(), None], "{zero_units}");
+        }
     }
 
     #[test]
@@ -9206,6 +12920,200 @@ mod tests {
         assert_eq!(properties["indentLeft"], json!(2160.0));
         assert_eq!(properties["indentFirstLine"], json!(720.0));
         assert_eq!(properties["hangingIndent"], json!(false));
+    }
+
+    #[test]
+    fn direct_num_id_zero_cancels_paragraph_style_indents() {
+        let num_zero = r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#;
+        let num_one = r#"<w:numPr><w:numId w:val="1"/></w:numPr>"#;
+        let hanging = r#"<w:ind w:left="720" w:hanging="360"/>"#;
+        let styles = format!(
+            r#"<w:styles {}>
+                <w:style w:type="paragraph" w:styleId="Plain"><w:pPr><w:ind w:left="720"/></w:pPr></w:style>
+                <w:style w:type="paragraph" w:styleId="List"><w:pPr>{num_one}<w:ind w:left="720" w:firstLine="360"/></w:pPr></w:style>
+                <w:style w:type="paragraph" w:styleId="Hanging"><w:pPr>{hanging}</w:pPr></w:style>
+                <w:style w:type="paragraph" w:styleId="Right"><w:pPr><w:ind w:left="720" w:right="360"/></w:pPr></w:style>
+                <w:style w:type="paragraph" w:styleId="Start"><w:pPr><w:ind w:start="720"/></w:pPr></w:style>
+                <w:style w:type="paragraph" w:styleId="Derived"><w:basedOn w:val="Start"/></w:style>
+                <w:style w:type="paragraph" w:styleId="StyleZero"><w:pPr>{num_zero}{hanging}</w:pPr></w:style>
+                <w:style w:type="table" w:styleId="Cells"><w:pPr><w:ind w:left="540" w:hanging="180"/></w:pPr></w:style>
+            </w:styles>"#,
+            fixture::namespaces()
+        );
+        let numbering = format!(
+            r#"<w:numbering {}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="900" w:hanging="180"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+            fixture::namespaces()
+        );
+        let revision = format!(
+            r#"<w:pPrChange w:id="1" w:author="Author"><w:pPr>{num_zero}</w:pPr></w:pPrChange>"#
+        );
+        let cases = [
+            ("Plain", num_zero, "", [0.0, 0.0, 0.0, 0.0]),
+            ("List", num_zero, "", [0.0, 0.0, 0.0, 0.0]),
+            ("Hanging", num_zero, "", [0.0, 0.0, 0.0, 0.0]),
+            ("Right", num_zero, "", [0.0, 24.0, 0.0, 0.0]),
+            (
+                "Plain",
+                num_zero,
+                r#"<w:ind w:firstLine="180"/>"#,
+                [0.0, 0.0, 12.0, 0.0],
+            ),
+            (
+                "Derived",
+                num_zero,
+                "<w:mirrorIndents/>",
+                [0.0, 0.0, 0.0, 0.0],
+            ),
+            ("StyleZero", "", "", [48.0, 0.0, 0.0, 24.0]),
+            ("StyleZero", num_zero, "", [0.0, 0.0, 0.0, 0.0]),
+            ("Plain", "", "", [48.0, 0.0, 0.0, 0.0]),
+            (
+                "Plain",
+                num_zero,
+                r#"<w:ind w:left="360"/>"#,
+                [24.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "Hanging",
+                num_zero,
+                r#"<w:ind w:hanging="180"/>"#,
+                [0.0, 0.0, 0.0, 12.0],
+            ),
+            (
+                "Plain",
+                num_zero,
+                r#"<w:ind w:start="360"/>"#,
+                [24.0, 0.0, 0.0, 0.0],
+            ),
+            ("Plain", num_one, "", [60.0, 0.0, 0.0, 12.0]),
+            ("Hanging", "", revision.as_str(), [48.0, 0.0, 0.0, 24.0]),
+        ];
+        let body: String = cases
+            .iter()
+            .enumerate()
+            .map(|(index, (style, numbering, direct, _))| {
+                fixture::para(
+                    &format!("{:08X}", index + 1),
+                    &format!(
+                        r#"<w:pPr><w:pStyle w:val="{style}"/>{numbering}{direct}</w:pPr>{}"#,
+                        fixture::run("Text")
+                    ),
+                )
+            })
+            .collect();
+        let cell = fixture::para(
+            "10000001",
+            &format!(
+                r#"<w:pPr><w:pStyle w:val="Plain"/>{num_zero}</w:pPr>{}"#,
+                fixture::run("Cell")
+            ),
+        );
+        let table_only = fixture::para(
+            "10000002",
+            &format!("<w:pPr>{num_zero}</w:pPr>{}", fixture::run("Table only")),
+        );
+        let body = format!(
+            r#"{body}<w:tbl><w:tblPr><w:tblStyle w:val="Cells"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{cell}{table_only}</w:tc></w:tr></w:tbl>"#
+        );
+        let bytes = fixture::Package::new(&body)
+            .styles(&styles)
+            .numbering(&numbering)
+            .bytes();
+        let doc = EditingDoc::new(1);
+        seed_from_docx(&doc, &bytes).unwrap();
+        let indents = |block: &docx_layout::types::LayoutBlock| {
+            let docx_layout::types::LayoutBlock::Paragraph(paragraph) = block else {
+                panic!("expected paragraph");
+            };
+            paragraph
+                .attrs
+                .as_ref()
+                .and_then(|attrs| attrs.indent.as_ref())
+                .map_or([0.0; 4], |indent| {
+                    [indent.left, indent.right, indent.first_line, indent.hanging]
+                        .map(|value| value.unwrap_or_default())
+                })
+        };
+        let blocks =
+            crate::bridge::yrs_doc_to_layout_blocks(&doc, "body", &Default::default()).unwrap();
+        for (index, (style, numbering, direct, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                indents(&blocks[index]),
+                expected,
+                "{style} {numbering} {direct}"
+            );
+        }
+        let blocks =
+            crate::bridge::yrs_doc_to_layout_blocks(&doc, "body:t0:r0c0", &Default::default())
+                .unwrap();
+        assert_eq!(indents(&blocks[0]), [0.0, 0.0, 0.0, 12.0]);
+        assert_eq!(indents(&blocks[1]), [36.0, 0.0, 0.0, 12.0]);
+    }
+
+    #[test]
+    fn direct_num_id_zero_ignores_a_table_style_named_as_paragraph_style() {
+        let styles = StyleResolver::new(Some(&json!({
+            "styles": [
+                {"styleId": "Normal", "type": "paragraph", "default": true},
+                {"styleId": "Cells", "type": "table", "pPr": {"indentLeft": 540}}
+            ]
+        })));
+        let named = |style: &str, num_zero: bool| {
+            let formatting = if num_zero {
+                json!({"styleId": style, "numPr": {"numId": 0}})
+            } else {
+                json!({"styleId": style})
+            };
+            paragraph_attrs(
+                &json!({"formatting": formatting, "content": []}),
+                &styles,
+                &[],
+                &[],
+                None,
+            )
+        };
+        assert_eq!(
+            named("Cells", true)["indentLeft"],
+            named("Cells", false)["indentLeft"]
+        );
+    }
+
+    #[test]
+    fn direct_num_id_zero_preserves_explicit_style_zero_over_doc_defaults() {
+        let styles = StyleResolver::new(Some(&json!({
+            "docDefaults": {"pPr": {"indentLeft": 720, "indentFirstLine": -180, "hangingIndent": true}},
+            "styles": [{"styleId": "Normal", "type": "paragraph", "default": true, "pPr": {"indentLeft": 0}}]
+        })));
+        let attrs = paragraph_attrs(
+            &json!({"formatting": {"styleId": "Normal", "numPr": {"numId": 0}}, "content": []}),
+            &styles,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(attrs["indentLeft"], json!(0));
+        assert_eq!(attrs["indentFirstLine"], json!(-180));
+        assert_eq!(attrs["hangingIndent"], json!(true));
+    }
+
+    #[test]
+    fn direct_num_id_zero_clears_style_first_line_pair_over_table_and_defaults() {
+        let mut styles = StyleResolver::new(Some(&json!({
+            "docDefaults": {"pPr": {"indentFirstLine": -360, "hangingIndent": true}},
+            "styles": [{"styleId": "Normal", "type": "paragraph", "default": true,
+                "pPr": {"indentLeft": 720, "indentFirstLine": 360, "hangingIndent": false}}]
+        })));
+        styles.set_table_paragraph_formatting(Some(json!({"indentFirstLine": 240})));
+        let attrs = paragraph_attrs(
+            &json!({"formatting": {"styleId": "Normal", "numPr": {"numId": 0}}, "content": []}),
+            &styles,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(attrs["indentLeft"], json!(0));
+        assert_eq!(attrs["indentFirstLine"], json!(0));
+        assert_eq!(attrs["hangingIndent"], json!(false));
     }
 
     #[test]
@@ -9642,7 +13550,7 @@ mod tests {
             let package = json!({ "document": { "content": [
                 table, continuation, { "type": "table", "rows": [] }
             ] } });
-            let (context, _) = lower_package(&package, BTreeMap::new());
+            let (context, _) = lower_package(&package, BTreeMap::new(), 0);
             assert_eq!(
                 context
                     .plans
@@ -9744,7 +13652,7 @@ mod tests {
             let expected = batches(context);
             for _ in 0..2 {
                 assert_eq!(
-                    batches(lower_package(&package, BTreeMap::new()).0),
+                    batches(lower_package(&package, BTreeMap::new(), 0).0),
                     expected
                 );
             }
@@ -9787,7 +13695,7 @@ mod tests {
         );
         let body = format!("{}{table}{}", paragraph("10000001"), paragraph("10000008"));
         let bytes = fixture::Package::new(&body).styles(&styles).bytes();
-        let lowered = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None).unwrap();
+        let lowered = lower_docx(parse_docx_for_edit(&bytes).unwrap(), None, 0).unwrap();
         assert_eq!(
             lowered
                 .context
@@ -10016,6 +13924,229 @@ mod tests {
     }
 
     use super::*;
+
+    fn seeded_sharing(bytes: &[u8], sharing: bool, generation: Option<&str>) -> EditingDoc {
+        let doc = EditingDoc::new(1);
+        UNSHARED_SEED_ATTRS.with(|unshared| unshared.set(!sharing));
+        let seeded = match generation {
+            Some(generation) => seed_from_docx_with_generation(&doc, bytes, generation),
+            None => seed_from_docx(&doc, bytes),
+        };
+        UNSHARED_SEED_ATTRS.with(|unshared| unshared.set(false));
+        seeded.unwrap();
+        doc
+    }
+
+    const GENERATION: &str = "shared-attributes";
+
+    fn seed_bytes(bytes: &[u8], sharing: bool, generation: Option<&str>) -> Vec<u8> {
+        seeded_sharing(bytes, sharing, generation).encode_state_as_update_v1()
+    }
+
+    fn body_attributes(doc: &EditingDoc, text: &str) -> Attrs {
+        let txn = doc.yrs_doc().transact();
+        let body = crate::story_ref(&txn, "body").unwrap();
+        yrs::Text::diff(&body, &txn, yrs::types::text::YChange::identity)
+            .into_iter()
+            .find_map(|op| match op.insert {
+                Out::Any(Any::String(chunk)) if chunk.contains(text) => {
+                    Some(op.attributes.map(|attrs| *attrs).unwrap_or_default())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no body text holds {text:?}"))
+    }
+
+    fn font_family(doc: &EditingDoc, text: &str) -> Arc<HashMap<String, Any>> {
+        match body_attributes(doc, text).remove("fontFamily") {
+            Some(Any::Map(font)) => font,
+            other => panic!("{text}: fontFamily is {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seeded_bytes_match_with_and_without_shared_attributes() {
+        let formatted = concat!(
+            r#"<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:color w:val="C00000"/>"#,
+            r#"<w:sz w:val="28"/><w:highlight w:val="yellow"/><w:u w:val="single" w:color="00B050"/>"#,
+            r#"<w:rPrChange w:id="8" w:author="A" w:date="2024-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#,
+        );
+        let other = r#"<w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/><w:i/><w:color w:val="0000FF"/></w:rPr>"#;
+        let spaced =
+            r#"<w:pPr><w:spacing w:before="120" w:after="240"/><w:ind w:left="720"/></w:pPr>"#;
+        let body = [
+            fixture::para(
+                "00000001",
+                &format!(
+                    r#"{spaced}<w:r>{formatted}<w:t>First</w:t></w:r>{plain}<w:r>{formatted}<w:t>Second</w:t></w:r><w:r>{other}<w:t>Other</w:t></w:r><w:r>{formatted}<w:br/></w:r>{image}"#,
+                    plain = fixture::run(" plain "),
+                    image = fixture::image("rIdImage", "Picture"),
+                ),
+            ),
+            fixture::para(
+                "00000002",
+                &format!(
+                    r#"{spaced}<w:r>{formatted}<w:t>Third</w:t></w:r><w:r>{other}<w:t>Again</w:t></w:r>"#
+                ),
+            ),
+            fixture::para(
+                "00000003",
+                &format!(
+                    r#"<w:ins w:id="7" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r>{formatted}<w:t>Inserted</w:t></w:r></w:ins>"#
+                ),
+            ),
+        ]
+        .concat();
+        let custom = fixture::Package::new(&body)
+            .rel("rIdImage", "image", "media/image1.png")
+            .bytes();
+        for bytes in [custom.clone(), fixture::principal_docx()] {
+            assert_eq!(
+                seed_bytes(&bytes, true, Some(GENERATION)),
+                seed_bytes(&bytes, false, Some(GENERATION)),
+                "sharing attribute allocations changed the seeded bytes"
+            );
+        }
+        assert_ne!(
+            seed_bytes(&custom, false, None),
+            seed_bytes(&custom, false, None),
+            "fresh generations no longer make independent seeds differ"
+        );
+        assert_eq!(
+            seed_bytes(&custom, false, Some(GENERATION)),
+            seed_bytes(&custom, false, Some(GENERATION)),
+            "a fixed generation does not make unshared seeds identical"
+        );
+        let shared = seeded_sharing(&custom, true, Some(GENERATION));
+        let shared_first = font_family(&shared, "First");
+        let shared_third = font_family(&shared, "Third");
+        assert!(Arc::ptr_eq(&shared_first, &shared_third));
+        let unshared = seeded_sharing(&custom, false, Some(GENERATION));
+        let unshared_first = font_family(&unshared, "First");
+        let unshared_third = font_family(&unshared, "Third");
+        assert_eq!(unshared_first, unshared_third);
+        assert!(!Arc::ptr_eq(&unshared_first, &unshared_third));
+    }
+
+    /// The body paragraph marks' `key` entries: the stored key's address and its map value.
+    fn mark_maps(doc: &EditingDoc, key: &str) -> Vec<(usize, Arc<HashMap<String, Any>>)> {
+        let txn = doc.yrs_doc().transact();
+        let body = crate::story_ref(&txn, "body").unwrap();
+        yrs::Text::diff(&body, &txn, yrs::types::text::YChange::identity)
+            .into_iter()
+            .filter_map(|op| match op.insert {
+                Out::YMap(mark) if crate::is_pilcrow(&mark, &txn) => {
+                    let entry = YrsMap::iter(&mark, &txn)
+                        .find(|(name, _)| *name == key)
+                        .map(|(name, value)| (name.as_ptr() as usize, value));
+                    match entry {
+                        Some((address, Out::Any(Any::Map(value)))) => Some((address, value)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every entry of each body paragraph mark.
+    fn mark_entries(doc: &EditingDoc) -> Vec<HashMap<String, Any>> {
+        let txn = doc.yrs_doc().transact();
+        let body = crate::story_ref(&txn, "body").unwrap();
+        yrs::Text::diff(&body, &txn, yrs::types::text::YChange::identity)
+            .into_iter()
+            .filter_map(|op| match op.insert {
+                Out::YMap(mark) if crate::is_pilcrow(&mark, &txn) => Some(
+                    YrsMap::iter(&mark, &txn)
+                        .map(|(key, value)| match value {
+                            Out::Any(value) => (key.to_owned(), value),
+                            _ => panic!("{key}: the mark holds a shared type"),
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seeded_bytes_match_with_and_without_shared_embed_values() {
+        let styles = format!(
+            r#"<w:styles {}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Shared"><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/></w:rPr></w:style></w:styles>"#,
+            fixture::namespaces()
+        );
+        let body = ["00000001", "00000002", "00000003"]
+            .map(|id| {
+                fixture::para(
+                    id,
+                    r#"<w:pPr><w:pStyle w:val="Shared"/><w:spacing w:before="120" w:after="240"/></w:pPr><w:r><w:t>Styled</w:t></w:r>"#,
+                )
+            })
+            .concat();
+        let custom = fixture::Package::new(&body).styles(&styles).bytes();
+        for bytes in [custom.clone(), fixture::principal_docx()] {
+            assert_eq!(
+                seed_bytes(&bytes, true, Some(GENERATION)),
+                seed_bytes(&bytes, false, Some(GENERATION)),
+                "sharing embed payload allocations changed the seeded bytes"
+            );
+        }
+        let shared_doc = seeded_sharing(&custom, true, Some(GENERATION));
+        let shared = mark_maps(&shared_doc, "_originalFormatting");
+        assert_eq!(shared.len(), 3);
+        for (address, value) in &shared[1..] {
+            assert_eq!(*address, shared[0].0);
+            assert!(Arc::ptr_eq(value, &shared[0].1));
+        }
+        let unshared_doc = seeded_sharing(&custom, false, Some(GENERATION));
+        let unshared = mark_maps(&unshared_doc, "_originalFormatting");
+        assert_eq!(unshared.len(), 3);
+        for (address, value) in &unshared[1..] {
+            assert_ne!(*address, unshared[0].0);
+            assert_eq!(value, &unshared[0].1);
+            assert!(!Arc::ptr_eq(value, &unshared[0].1));
+        }
+        let lowered = lower_docx(parse_docx_for_edit(&custom).unwrap(), None, 0).unwrap();
+        let expected: Vec<HashMap<String, Any>> = lowered
+            .context
+            .plans
+            .iter()
+            .filter(|plan| plan.story_id == "body")
+            .flat_map(|plan| &plan.units)
+            .filter_map(|unit| match &unit.content {
+                UnitContent::Embed { kind, payload } if kind == crate::PILCROW_KIND => Some(
+                    payload
+                        .iter()
+                        .map(|(key, value)| (key.clone(), any_from_value(value.clone()).unwrap()))
+                        .chain([(crate::KIND_KEY.to_owned(), Any::from(crate::PILCROW_KIND))])
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
+        let pinned = [
+            (crate::KIND_KEY, Any::from(crate::PILCROW_KIND)),
+            ("pStyle", Any::from("Shared")),
+            ("alignment", Any::from("center")),
+            ("spaceBefore", Any::Number(120.0)),
+            ("spaceAfter", Any::Number(240.0)),
+            (
+                "defaultTextFormatting",
+                Any::Map(Arc::new(HashMap::from([(
+                    "bold".to_owned(),
+                    Any::Bool(true),
+                )]))),
+            ),
+        ];
+        assert_eq!(expected.len(), 3);
+        for mark in &expected {
+            for (key, value) in &pinned {
+                assert_eq!(mark.get(*key), Some(value), "{key}");
+            }
+        }
+        assert_eq!(mark_entries(&shared_doc), expected);
+        assert_eq!(mark_entries(&unshared_doc), expected);
+    }
 
     #[test]
     fn a_passed_package_digest_parses_like_the_parser_hashing_it() {
@@ -10693,6 +14824,7 @@ mod tests {
     #[test]
     fn comment_coverage_follows_overlapping_and_cross_paragraph_markers() {
         let mut context = LoweringContext {
+            package_depth: 0,
             styles: StyleResolver::new(None),
             theme: None,
             source_json: Arc::new(BTreeMap::new()),
@@ -10891,7 +15023,7 @@ mod shape_style_seed_tests {
         let bytes = package();
         let envelope = parse_docx_for_edit(&bytes).unwrap();
         let parsed = serde_json::to_value(&envelope).unwrap();
-        let lowered = lower_docx(envelope, None).unwrap();
+        let lowered = lower_docx(envelope, None, 0).unwrap();
         let mut expected = Vec::new();
         source_payloads(&parsed, &lowered.context.source_json, &mut expected);
         let native = EditingDoc::new(75370);
@@ -10955,7 +15087,7 @@ mod shape_style_seed_tests {
         for (doc, enabled) in [(&with, true), (&without, false)] {
             seed_lowered(
                 doc,
-                lower_docx(parse_docx_for_edit(&bytes).unwrap(), None).unwrap(),
+                lower_docx(parse_docx_for_edit(&bytes).unwrap(), None, 0).unwrap(),
                 None,
                 SeedMedia::AsParsed,
                 enabled,
