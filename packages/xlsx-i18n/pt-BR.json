@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menu do cabeçalho de coluna",
     "rowHeaderMenuLabel": "Menu do cabeçalho de linha",
     "sheetTabMenuLabel": "Menu da guia da planilha",
+    "sortMenuLabel": "Menu de classificação",
+    "sortAscending": "Classificar de A a Z",
+    "sortDescending": "Classificar de Z a A",
     "renameSheetLabel": "Renomear planilha",
     "sheetNamePrefix": "Planilha"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Redimensionar o gráfico pela borda esquerda",
     "chartResizeHintBoth": "{label} (teclas de seta; segure Shift para 10 px)",
     "chartResizeHintHorizontal": "{label} (setas para a esquerda e para a direita; segure Shift para 10 px)",
-    "chartResizeHintVertical": "{label} (setas para cima e para baixo; segure Shift para 10 px)"
+    "chartResizeHintVertical": "{label} (setas para cima e para baixo; segure Shift para 10 px)",
+    "filterButtonLabel": "Opções de classificação da coluna {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

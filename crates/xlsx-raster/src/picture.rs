@@ -264,6 +264,7 @@ mod tests {
 
     fn paint(crop: ImageCrop, clip: Option<xlsx_render::Rect>, images: &ImageMap) -> Pixmap {
         let list = DisplayList {
+            auto_filter: None,
             truncated: false,
             width: 40.0,
             height: 20.0,

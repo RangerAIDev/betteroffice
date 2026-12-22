@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { buildA11yGrid, cellRect, normalizeRange, rangeRect } from '@betteroffice/xlsx';
-import type { CellAddr, CellRange, WorkbookSheetSummary } from '@betteroffice/xlsx';
+import type { CellAddr, CellRange, FilterRegion, WorkbookSheetSummary } from '@betteroffice/xlsx';
 import type { CollaborationAwareness } from '@betteroffice/xlsx/collaboration';
 import { useTranslation } from '../i18n';
 import { coversWholeTrack, deriveLimits, expandRangeToMergedCells, scaledRect } from '../viewer/sessionGeometry';
 import { FillHandle, fillHandleAnchor } from '../components/FillHandle';
+import { FilterButtons, type FilterSortOrder } from '../components/FilterButtons';
 import { PeerlessWorkerCellInput, usePeerlessReadOnly } from './PeerlessWorkerInputs';
 import { cellEditorColors } from '../viewer/cellEditorColors';
 import { frozenGridExtent } from '../plugins/geometry';
@@ -62,7 +63,7 @@ export const PeerlessWorkerExtent = memo(function PeerlessWorkerExtent({ store, 
 
 export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store, active, zoom, selectedChart,
   chartPreview, chartSheetExtent, onResizeStart, onResizeNudge, controller, disabled, run,
-  showSheetHeaders = false, onFill, cellAt, fillHandle }: {
+  showSheetHeaders = false, onFill, cellAt, fillHandle, onSort }: {
   store: WorkerPresentationStore;
   active: number;
   zoom: number;
@@ -79,9 +80,13 @@ export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store
   onFill?(source: CellRange, destination: CellRange): void;
   cellAt?(clientX: number, clientY: number): CellAddr | null;
   fillHandle?: boolean;
+  onSort?(filter: FilterRegion, column: number, order: FilterSortOrder): void;
 }) {
   const unavailable = usePeerlessReadOnly(run, disabled);
   const { t } = useTranslation();
+  const filterLabel = useCallback((column: string) => t('a11y.filterButtonLabel', { column }), [t]);
+  const filterLabels = useMemo(() => ({ menu: t('editor.sortMenuLabel'), ascending: t('editor.sortAscending'),
+    descending: t('editor.sortDescending') }), [t]);
   const draftState = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const drafting = draftState.cell !== null || draftState.formula !== null;
   const painted = useWorkerPresentation(store, selectPainted);
@@ -167,6 +172,10 @@ export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store
         ...(chartPreview?.kind === 'move' ? { transform: `translate(${chartPreview.x}px, ${chartPreview.y}px)` } : {}) }} />}
     {showHandles && scaledChart && <ChartResizeHandles rect={scaledChart}
       onStart={onResizeStart} onNudge={onResizeNudge} />}
+    {onSort && !unavailable && painted?.request.sheet === active && (
+      <FilterButtons grid={grid} filter={painted.displayList.autoFilter} zoom={scale} onSort={onSort}
+        buttonLabel={filterLabel} labels={filterLabels} />
+    )}
     <PeerlessWorkerCellInput controller={controller} zoom={scale} disabled={unavailable} rect={rect} colors={colors} />
   </div>;
 });

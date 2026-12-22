@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Sütun başlığı menüsü",
     "rowHeaderMenuLabel": "Satır başlığı menüsü",
     "sheetTabMenuLabel": "Sayfa sekmesi menüsü",
+    "sortMenuLabel": "Sıralama menüsü",
+    "sortAscending": "A'dan Z'ye sırala",
+    "sortDescending": "Z'den A'ya sırala",
     "renameSheetLabel": "Sayfayı yeniden adlandır",
     "sheetNamePrefix": "Çalışma Sayfası"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Grafiği sol kenardan yeniden boyutlandır",
     "chartResizeHintBoth": "{label} (ok tuşları; 10 piksel için Shift tuşunu basılı tutun)",
     "chartResizeHintHorizontal": "{label} (sol ve sağ oklar; 10 piksel için Shift tuşunu basılı tutun)",
-    "chartResizeHintVertical": "{label} (yukarı ve aşağı oklar; 10 piksel için Shift tuşunu basılı tutun)"
+    "chartResizeHintVertical": "{label} (yukarı ve aşağı oklar; 10 piksel için Shift tuşunu basılı tutun)",
+    "filterButtonLabel": "{column} sütunu için sıralama seçenekleri"
   },
   "plugins": {
     "toolbarGroup": "Eklentiler",

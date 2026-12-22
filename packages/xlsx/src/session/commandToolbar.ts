@@ -28,6 +28,8 @@ export function validWorkbookToolbarArgs(id: unknown, args: unknown): boolean {
     case 'horizontalAlignment': return choice(['left', 'center', 'right']);
     case 'verticalAlignment': return choice(['top', 'middle', 'bottom']);
     case 'textWrapping': return choice(['overflow', 'wrap', 'clip']);
+    case 'sort': return Number.isInteger(bound.column) && (bound.column as number) >= 0 &&
+      (bound.order === 'asc' || bound.order === 'desc');
     default: return false;
   }
 }

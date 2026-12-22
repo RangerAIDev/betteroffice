@@ -12,7 +12,7 @@ import {
   selectionKeyReducer, toTsv,
 } from '@betteroffice/xlsx';
 import type {
-  CellAddr, CellInputEdit, CellRange, ChartResizeEdges, Proposal, Selection, WorkbookSheetView,
+  CellAddr, CellInputEdit, CellRange, ChartResizeEdges, FilterRegion, Proposal, Selection, WorkbookSheetView,
   WorkbookSheetSummary, XlsxCellAddress, XlsxEditResult, XlsxRangeTarget, XlsxValidationResult,
 } from '@betteroffice/xlsx';
 import type { WorkbookCommandSelection } from '@betteroffice/xlsx/worker';
@@ -1569,6 +1569,21 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     if (!edits) throw new WorkerInputRefusal(t('editor.clearExceedsLimit'));
     return edits;
   };
+  const sortRef = useRef((_filter: FilterRegion, _column: number, _order: 'asc' | 'desc') => {});
+  sortRef.current = (filter, column, order) => {
+    if (!editable()) return;
+    let target: WorkbookCommandSelection;
+    try {
+      target = rangeTarget(activeRef.current, { anchor: { row: filter.top, col: filter.left },
+        focus: { row: filter.bottom, col: filter.right } });
+    } catch (error) {
+      report(error);
+      return;
+    }
+    command({ kind: 'applyOps', payload: { toolbar: { id: 'sort', args: { column, order }, target } } });
+  };
+  const sortFilter = useCallback((filter: FilterRegion, column: number, order: 'asc' | 'desc') =>
+    sortRef.current(filter, column, order), []);
   const clear = () => {
     const target = selectedTarget();
     const owner = ownerRef.current;
@@ -2408,7 +2423,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
                 onResizeNudge={nudgeChartResize}
                 controller={draftController} run={run} disabled={Boolean(error) || Boolean(props.readOnly)}
                 showSheetHeaders={Boolean(props.showSheetHeaders)}
-                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} />
+                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} onSort={sortFilter} />
               <PeerlessWorkerPresence store={presentation} run={run} provider={props.collaboration?.provider}
                 active={active} sheets={sheets} />
               {pluginHost.managed && <PluginOverlays host={pluginHost.host} activations={pluginHost.activations}

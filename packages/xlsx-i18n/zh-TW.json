@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "欄標題功能表",
     "rowHeaderMenuLabel": "列標題功能表",
     "sheetTabMenuLabel": "工作表索引標籤功能表",
+    "sortMenuLabel": "排序功能表",
+    "sortAscending": "遞增排序",
+    "sortDescending": "遞減排序",
     "renameSheetLabel": "重新命名工作表",
     "sheetNamePrefix": "工作表"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "從左邊緣調整圖表大小",
     "chartResizeHintBoth": "{label}（方向鍵；按住 Shift 鍵每次 10 像素）",
     "chartResizeHintHorizontal": "{label}（左右方向鍵；按住 Shift 鍵每次 10 像素）",
-    "chartResizeHintVertical": "{label}（上下方向鍵；按住 Shift 鍵每次 10 像素）"
+    "chartResizeHintVertical": "{label}（上下方向鍵；按住 Shift 鍵每次 10 像素）",
+    "filterButtonLabel": "欄 {column} 的排序選項"
   },
   "plugins": {
     "toolbarGroup": "外掛程式",

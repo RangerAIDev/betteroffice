@@ -30,6 +30,7 @@ export type {
   DisplayList,
   GridMeta,
   HyperlinkRegion,
+  FilterRegion,
   ChartRegion,
   ChartA11yAttrs,
 } from './display-list/types';

@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menú del encabezado de columna",
     "rowHeaderMenuLabel": "Menú del encabezado de fila",
     "sheetTabMenuLabel": "Menú de la pestaña de hoja",
+    "sortMenuLabel": "Menú de ordenación",
+    "sortAscending": "Ordenar de A a Z",
+    "sortDescending": "Ordenar de Z a A",
     "renameSheetLabel": "Cambiar nombre de la hoja",
     "sheetNamePrefix": "Hoja"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Cambiar el tamaño del gráfico desde el borde izquierdo",
     "chartResizeHintBoth": "{label} (teclas de flecha; mantén Mayús para 10 px)",
     "chartResizeHintHorizontal": "{label} (flechas izquierda y derecha; mantén Mayús para 10 px)",
-    "chartResizeHintVertical": "{label} (flechas arriba y abajo; mantén Mayús para 10 px)"
+    "chartResizeHintVertical": "{label} (flechas arriba y abajo; mantén Mayús para 10 px)",
+    "filterButtonLabel": "Opciones de ordenación de la columna {column}"
   },
   "plugins": {
     "toolbarGroup": "Complementos",

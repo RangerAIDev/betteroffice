@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Меню заголовка стовпця",
     "rowHeaderMenuLabel": "Меню заголовка рядка",
     "sheetTabMenuLabel": "Меню ярлика аркуша",
+    "sortMenuLabel": "Меню сортування",
+    "sortAscending": "Сортувати від А до Я",
+    "sortDescending": "Сортувати від Я до А",
     "renameSheetLabel": "Перейменувати аркуш",
     "sheetNamePrefix": "Аркуш"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Змінити розмір діаграми з лівого краю",
     "chartResizeHintBoth": "{label} (клавіші зі стрілками; утримуйте Shift для кроку 10 пікс.)",
     "chartResizeHintHorizontal": "{label} (стрілки вліво та вправо; утримуйте Shift для кроку 10 пікс.)",
-    "chartResizeHintVertical": "{label} (стрілки вгору та вниз; утримуйте Shift для кроку 10 пікс.)"
+    "chartResizeHintVertical": "{label} (стрілки вгору та вниз; утримуйте Shift для кроку 10 пікс.)",
+    "filterButtonLabel": "Параметри сортування стовпця {column}"
   },
   "plugins": {
     "toolbarGroup": "Плагіни",

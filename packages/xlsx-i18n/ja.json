@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "列見出しメニュー",
     "rowHeaderMenuLabel": "行見出しメニュー",
     "sheetTabMenuLabel": "シート見出しメニュー",
+    "sortMenuLabel": "並べ替えメニュー",
+    "sortAscending": "昇順で並べ替え",
+    "sortDescending": "降順で並べ替え",
     "renameSheetLabel": "シート名の変更",
     "sheetNamePrefix": "シート"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "左端からグラフのサイズを変更",
     "chartResizeHintBoth": "{label} (方向キー、Shift キーを押しながらで 10 px)",
     "chartResizeHintHorizontal": "{label} (左右の方向キー、Shift キーを押しながらで 10 px)",
-    "chartResizeHintVertical": "{label} (上下の方向キー、Shift キーを押しながらで 10 px)"
+    "chartResizeHintVertical": "{label} (上下の方向キー、Shift キーを押しながらで 10 px)",
+    "filterButtonLabel": "列 {column} の並べ替えオプション"
   },
   "plugins": {
     "toolbarGroup": "プラグイン",

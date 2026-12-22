@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "열 머리글 메뉴",
     "rowHeaderMenuLabel": "행 머리글 메뉴",
     "sheetTabMenuLabel": "시트 탭 메뉴",
+    "sortMenuLabel": "정렬 메뉴",
+    "sortAscending": "오름차순 정렬",
+    "sortDescending": "내림차순 정렬",
     "renameSheetLabel": "시트 이름 바꾸기",
     "sheetNamePrefix": "시트"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "왼쪽 가장자리에서 차트 크기 조정",
     "chartResizeHintBoth": "{label} (화살표 키, Shift 키를 누른 채로 10px)",
     "chartResizeHintHorizontal": "{label} (왼쪽 및 오른쪽 화살표, Shift 키를 누른 채로 10px)",
-    "chartResizeHintVertical": "{label} (위쪽 및 아래쪽 화살표, Shift 키를 누른 채로 10px)"
+    "chartResizeHintVertical": "{label} (위쪽 및 아래쪽 화살표, Shift 키를 누른 채로 10px)",
+    "filterButtonLabel": "{column} 열 정렬 옵션"
   },
   "plugins": {
     "toolbarGroup": "추가 기능",

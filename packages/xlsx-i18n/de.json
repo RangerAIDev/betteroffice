@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menü der Spaltenüberschrift",
     "rowHeaderMenuLabel": "Menü der Zeilenüberschrift",
     "sheetTabMenuLabel": "Menü der Blattregisterkarte",
+    "sortMenuLabel": "Sortiermenü",
+    "sortAscending": "Von A bis Z sortieren",
+    "sortDescending": "Von Z bis A sortieren",
     "renameSheetLabel": "Blatt umbenennen",
     "sheetNamePrefix": "Arbeitsblatt"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Diagrammgröße am linken Rand ändern",
     "chartResizeHintBoth": "{label} (Pfeiltasten; Umschalttaste gedrückt halten für 10 px)",
     "chartResizeHintHorizontal": "{label} (Pfeiltasten links und rechts; Umschalttaste gedrückt halten für 10 px)",
-    "chartResizeHintVertical": "{label} (Pfeiltasten oben und unten; Umschalttaste gedrückt halten für 10 px)"
+    "chartResizeHintVertical": "{label} (Pfeiltasten oben und unten; Umschalttaste gedrückt halten für 10 px)",
+    "filterButtonLabel": "Sortieroptionen für Spalte {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

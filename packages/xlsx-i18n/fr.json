@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menu de l’en-tête de colonne",
     "rowHeaderMenuLabel": "Menu de l’en-tête de ligne",
     "sheetTabMenuLabel": "Menu de l’onglet de feuille",
+    "sortMenuLabel": "Menu de tri",
+    "sortAscending": "Trier de A à Z",
+    "sortDescending": "Trier de Z à A",
     "renameSheetLabel": "Renommer la feuille",
     "sheetNamePrefix": "Feuille"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Redimensionner le graphique depuis le bord gauche",
     "chartResizeHintBoth": "{label} (touches fléchées ; maintenez Maj pour 10 px)",
     "chartResizeHintHorizontal": "{label} (flèches gauche et droite ; maintenez Maj pour 10 px)",
-    "chartResizeHintVertical": "{label} (flèches haut et bas ; maintenez Maj pour 10 px)"
+    "chartResizeHintVertical": "{label} (flèches haut et bas ; maintenez Maj pour 10 px)",
+    "filterButtonLabel": "Options de tri de la colonne {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

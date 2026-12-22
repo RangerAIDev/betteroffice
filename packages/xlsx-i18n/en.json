@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Column header menu",
     "rowHeaderMenuLabel": "Row header menu",
     "sheetTabMenuLabel": "Sheet tab menu",
+    "sortMenuLabel": "Sort menu",
+    "sortAscending": "Sort A to Z",
+    "sortDescending": "Sort Z to A",
     "renameSheetLabel": "Rename sheet",
     "sheetNamePrefix": "Sheet"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Resize chart from the left edge",
     "chartResizeHintBoth": "{label} (arrow keys; hold Shift for 10px)",
     "chartResizeHintHorizontal": "{label} (left and right arrows; hold Shift for 10px)",
-    "chartResizeHintVertical": "{label} (up and down arrows; hold Shift for 10px)"
+    "chartResizeHintVertical": "{label} (up and down arrows; hold Shift for 10px)",
+    "filterButtonLabel": "Sort options for column {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugins",

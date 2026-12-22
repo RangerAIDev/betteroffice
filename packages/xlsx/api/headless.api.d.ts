@@ -428,6 +428,13 @@ export interface ChartRegion {
     /** whether the anchor can be resized. A two-cell anchor writes both corners back, so it can. */
     resizable: boolean;
 }
+/** A sheet's auto filter range in zero-based rows and columns. */
+export interface FilterRegion {
+    top: number;
+    left: number;
+    bottom: number;
+    right: number;
+}
 /** Former name of {@link ChartRegion}, when it carried the label alone. */
 export type ChartA11yAttrs = ChartRegion;
 /**
@@ -442,6 +449,8 @@ export interface DisplayList {
     grid?: GridMeta;
     hyperlinks?: HyperlinkRegion[];
     charts?: ChartRegion[];
+    /** The sheet's auto filter range; its top row holds the filter buttons. */
+    autoFilter?: FilterRegion;
     /** The cell budget omitted the bottom of this viewport. */
     truncated?: boolean;
     /** Visible cells whose conditional formats this frame left undecided; until a later frame of the same view decides them, each paints its result from before the last direct edit of one cell or recalculation, or no conditional format. */

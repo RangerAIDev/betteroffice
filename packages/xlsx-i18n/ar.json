@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "قائمة رأس العمود",
     "rowHeaderMenuLabel": "قائمة رأس الصف",
     "sheetTabMenuLabel": "قائمة علامة تبويب الورقة",
+    "sortMenuLabel": "قائمة الفرز",
+    "sortAscending": "فرز من أ إلى ي",
+    "sortDescending": "فرز من ي إلى أ",
     "renameSheetLabel": "إعادة تسمية الورقة",
     "sheetNamePrefix": "ورقة عمل"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "تغيير حجم المخطط من الحافة اليسرى",
     "chartResizeHintBoth": "{label} (مفاتيح الأسهم؛ اضغط باستمرار على Shift للتغيير بمقدار 10 بكسل)",
     "chartResizeHintHorizontal": "{label} (السهمان الأيسر والأيمن؛ اضغط باستمرار على Shift للتغيير بمقدار 10 بكسل)",
-    "chartResizeHintVertical": "{label} (السهمان لأعلى ولأسفل؛ اضغط باستمرار على Shift للتغيير بمقدار 10 بكسل)"
+    "chartResizeHintVertical": "{label} (السهمان لأعلى ولأسفل؛ اضغط باستمرار على Shift للتغيير بمقدار 10 بكسل)",
+    "filterButtonLabel": "خيارات الفرز للعمود {column}"
   },
   "plugins": {
     "toolbarGroup": "المكونات الإضافية",

@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menu kepala kolom",
     "rowHeaderMenuLabel": "Menu kepala baris",
     "sheetTabMenuLabel": "Menu tab lembar",
+    "sortMenuLabel": "Menu pengurutan",
+    "sortAscending": "Urutkan A ke Z",
+    "sortDescending": "Urutkan Z ke A",
     "renameSheetLabel": "Ganti nama lembar",
     "sheetNamePrefix": "Lembar"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Ubah ukuran bagan dari tepi kiri",
     "chartResizeHintBoth": "{label} (tombol panah; tahan Shift untuk 10 px)",
     "chartResizeHintHorizontal": "{label} (panah kiri dan kanan; tahan Shift untuk 10 px)",
-    "chartResizeHintVertical": "{label} (panah atas dan bawah; tahan Shift untuk 10 px)"
+    "chartResizeHintVertical": "{label} (panah atas dan bawah; tahan Shift untuk 10 px)",
+    "filterButtonLabel": "Opsi pengurutan untuk kolom {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugin",

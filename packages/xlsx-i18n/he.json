@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "תפריט כותרת עמודה",
     "rowHeaderMenuLabel": "תפריט כותרת שורה",
     "sheetTabMenuLabel": "תפריט לשונית הגיליון",
+    "sortMenuLabel": "תפריט מיון",
+    "sortAscending": "מיון מא׳ עד ת׳",
+    "sortDescending": "מיון מת׳ עד א׳",
     "renameSheetLabel": "שנה את שם הגיליון",
     "sheetNamePrefix": "גיליון"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "שינוי גודל התרשים מהקצה השמאלי",
     "chartResizeHintBoth": "{label} (מקשי החצים; החזק את Shift לצעד של 10 פיקסלים)",
     "chartResizeHintHorizontal": "{label} (חצים שמאלה וימינה; החזק את Shift לצעד של 10 פיקסלים)",
-    "chartResizeHintVertical": "{label} (חצים למעלה ולמטה; החזק את Shift לצעד של 10 פיקסלים)"
+    "chartResizeHintVertical": "{label} (חצים למעלה ולמטה; החזק את Shift לצעד של 10 פיקסלים)",
+    "filterButtonLabel": "אפשרויות מיון לעמודה {column}"
   },
   "plugins": {
     "toolbarGroup": "תוספים",

@@ -238,6 +238,9 @@
     "columnHeaderMenuLabel": "Menu intestazione colonna",
     "rowHeaderMenuLabel": "Menu intestazione riga",
     "sheetTabMenuLabel": "Menu della scheda del foglio",
+    "sortMenuLabel": "Menu di ordinamento",
+    "sortAscending": "Ordina dalla A alla Z",
+    "sortDescending": "Ordina dalla Z alla A",
     "renameSheetLabel": "Rinomina foglio",
     "sheetNamePrefix": "Foglio"
   },
@@ -282,7 +285,8 @@
     "chartResizeW": "Ridimensiona il grafico dal bordo sinistro",
     "chartResizeHintBoth": "{label} (tasti freccia; tieni premuto Maiusc per 10 px)",
     "chartResizeHintHorizontal": "{label} (frecce sinistra e destra; tieni premuto Maiusc per 10 px)",
-    "chartResizeHintVertical": "{label} (frecce su e giù; tieni premuto Maiusc per 10 px)"
+    "chartResizeHintVertical": "{label} (frecce su e giù; tieni premuto Maiusc per 10 px)",
+    "filterButtonLabel": "Opzioni di ordinamento per la colonna {column}"
   },
   "plugins": {
     "toolbarGroup": "Plugin",

@@ -11,6 +11,7 @@ import {
   type WorkbookCommandSelection, type WorkbookEditState, type WorkbookFormatTokenResult, type WorkbookWireAck,
 } from './commandProtocol';
 import { resolveWorkbookToolbar } from './commandToolbar';
+import { sortRangeOps, type WorkbookSortOrder } from './commandSort';
 import { applyWorkbookReplayOp, findStructureEdit, hasLayoutEdit, workbookReplayRefused, type WorkbookReplayMethod, type WorkbookReplayOp } from './replay';
 import { isEngineTrap } from '../../../../shared/office-session/trap';
 
@@ -344,6 +345,10 @@ function resolveReplayOp(handle: WorkbookHandle, state: WorkbookCommandState, co
       throw new WorkbookCommandRefusal('limit-exceeded');
     }
     if (toolbar.id !== 'clear') admitFormatting(handle, target.sheet, target.range);
+    if (toolbar.id === 'sort') {
+      const { column, order } = toolbar.args as { column: number; order: WorkbookSortOrder };
+      return { method: 'applyOps', args: [sortRangeOps(handle, target, column, order)] };
+    }
     const formatting = toolbar.id === 'clear' ? {} : handle.selectionFormatting(target.sheet, target.range);
     const merged = toolbar.id === 'merge' ? handle.mergedRanges(target.sheet, target.range) : [];
     const op = resolveWorkbookToolbar(toolbar, target, formatting, merged);
