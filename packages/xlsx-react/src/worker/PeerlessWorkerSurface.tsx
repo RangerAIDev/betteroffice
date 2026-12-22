@@ -91,7 +91,7 @@ export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store
   const filterLabels = useMemo(() => ({ menu: t('editor.sortMenuLabel'), ascending: t('editor.sortAscending'), byColor: t('editor.sortByColor'),
     descending: t('editor.sortDescending'), filterByColor: t('editor.filterByColor'), filterByCondition: t('editor.filterByCondition'),
     clear: t('editor.filterClear'), noFill: t('editor.filterNoFill'),
-    selectAll: t('editor.filterSelectAll'), search: t('editor.filterSearch'), blanks: t('editor.filterBlanks'),
+    selectAll: t('commands.selectAll'), search: t('editor.filterSearch'), blanks: t('editor.filterBlanks'),
     value: t('editor.filterValue'), ok: t('editor.filterOk'), cancel: t('commands.cancel'),
     operators: { equals: t('editor.filterEquals'), notEquals: t('editor.filterNotEquals'), contains: t('editor.filterContains'),
       notContains: t('editor.filterNotContains'), beginsWith: t('editor.filterBeginsWith'), endsWith: t('editor.filterEndsWith'),
