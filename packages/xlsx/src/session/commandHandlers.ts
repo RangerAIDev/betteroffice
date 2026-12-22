@@ -346,6 +346,12 @@ function resolveReplayOp(handle: WorkbookHandle, state: WorkbookCommandState, co
     }
     if (toolbar.id !== 'clear') admitFormatting(handle, target.sheet, target.range);
     if (toolbar.id === 'sort') {
+      const filter = handle.sheetInfoFor(target.sheet).autoFilter;
+      const bounds = filter ? corners({ kind: 'a1', a1: filter }) : null;
+      if (!bounds || bounds.start.row !== target.start.row || bounds.start.col !== target.start.col ||
+        bounds.end.row !== target.end.row || bounds.end.col !== target.end.col) {
+        throw new WorkbookCommandRefusal('stale-target');
+      }
       const { column, order } = toolbar.args as { column: number; order: WorkbookSortOrder };
       return { method: 'applyOps', args: [sortRangeOps(handle, target, column, order)] };
     }

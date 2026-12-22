@@ -101,6 +101,31 @@ describe('sort command', () => {
     } finally { await session.dispose(); }
   });
 
+  test('refuses a range that is not the sheet\'s filter', async () => {
+    const session = await createTestWorkbookSession(await workbook(SHEET));
+    const plain = await createTestWorkbookSession(await workbook(SHEET.replace('<autoFilter ref="A1:C5"/>', '')));
+    try {
+      const before = await session.save();
+      const part = { ...target, range: { kind: 'a1' as const, a1: 'A1:C4' } };
+      expect(await sort(session, 1, 0, 'asc', part)).toMatchObject({ status: 'refused', reason: 'stale-target', committed: false });
+      expect(await session.save()).toEqual(before);
+      expect(await sort(plain, 1, 0, 'asc')).toMatchObject({ status: 'refused', reason: 'stale-target', committed: false });
+      const missing = { ...target, sheetId: 'sheet:9' };
+      expect(await sort(session, 2, 0, 'asc', missing)).toMatchObject({ status: 'refused', reason: 'target-sheet-missing' });
+    } finally { await session.dispose(); await plain.dispose(); }
+  });
+
+  test('sorts under a merged header and refuses a merge that reaches into the rows', async () => {
+    const merge = (ref: string) => SHEET.replace('</worksheet>', `<mergeCells count="1"><mergeCell ref="${ref}"/></mergeCells></worksheet>`);
+    const header = await createTestWorkbookSession(await workbook(merge('B1:C1')));
+    const straddling = await createTestWorkbookSession(await workbook(merge('A1:A2')));
+    try {
+      expect(await sort(header, 1, 0, 'asc')).toMatchObject({ status: 'applied', committed: true });
+      expect((await saved(header)).names).toEqual(['Name', 'Apple', 'banana', 'fig', 'pear']);
+      expect(await sort(straddling, 1, 1, 'asc')).toMatchObject({ status: 'refused', reason: 'unsupported', committed: false });
+    } finally { await header.dispose(); await straddling.dispose(); }
+  });
+
   test('refuses a column outside the range, bad args and merged rows', async () => {
     const merged = SHEET.replace('</worksheet>', '<mergeCells count="1"><mergeCell ref="A3:B3"/></mergeCells></worksheet>');
     const session = await createTestWorkbookSession(await workbook(merged));

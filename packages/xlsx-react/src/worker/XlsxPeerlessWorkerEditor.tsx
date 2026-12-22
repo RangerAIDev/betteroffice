@@ -264,6 +264,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   const [active, setActive, activeRef] = useSyncedState(0);
   const activeSheetId = useRef<string | undefined>(undefined);
   const viewSheetId = useRef<string | undefined>(undefined);
+  const paintedSheetId = useRef<string | undefined>(undefined);
   const [presentation] = useState(() => new WorkerPresentationStore());
   const { setSelection, selectionRef, setView, viewRef, setPainted } = presentation;
   const [catalog, setCatalog, catalogRef] = useSyncedState<WorkbookSheetSummary[]>([]);
@@ -1410,6 +1411,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
         for (const seq of requests.keys()) if (seq <= source.coversThroughSeq) requests.delete(seq);
         setPainted(frame);
         const sheetId = (run.session.editState.sheets ?? run.session.state.sheets).find((sheet) => sheet.index === frame.request.sheet)?.id;
+        paintedSheetId.current = sheetId;
         pluginHost.presentGrid(sheetId ? { frame: frame.displayList, version: frame.version,
           sheetId, sheet: frame.request.sheet, zoom: frame.request.zoom, viewport: frame.request.viewport } : null);
         if (frame.coversThroughSeq !== undefined) run.session.markPresented({
@@ -1572,14 +1574,10 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   const sortRef = useRef((_filter: FilterRegion, _column: number, _order: 'asc' | 'desc') => {});
   sortRef.current = (filter, column, order) => {
     if (!editable()) return;
-    let target: WorkbookCommandSelection;
-    try {
-      target = rangeTarget(activeRef.current, { anchor: { row: filter.top, col: filter.left },
-        focus: { row: filter.bottom, col: filter.right } });
-    } catch (error) {
-      report(error);
-      return;
-    }
+    const sheetId = paintedSheetId.current;
+    if (!sheetId || sheetId !== activeSheetId.current) return;
+    const target = { sheetId, range: { kind: 'rowCol' as const, start: { row: filter.top, col: filter.left },
+      end: { row: filter.bottom, col: filter.right } } };
     command({ kind: 'applyOps', payload: { toolbar: { id: 'sort', args: { column, order }, target } } });
   };
   const sortFilter = useCallback((filter: FilterRegion, column: number, order: 'asc' | 'desc') =>
