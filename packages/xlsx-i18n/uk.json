@@ -241,6 +241,7 @@
     "sortMenuLabel": "Меню сортування",
     "sortAscending": "Сортувати від А до Я",
     "sortDescending": "Сортувати від Я до А",
+    "sortByColor": "Сортування за кольором",
     "renameSheetLabel": "Перейменувати аркуш",
     "sheetNamePrefix": "Аркуш"
   },

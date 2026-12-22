@@ -69,6 +69,7 @@ export declare class XlsxDocument {
   setRangeNumberFormatJson(args: string): string
   selectionFormattingJson(args: string): string
   captureFormatJson(args: string): string
+  displayedFillsJson(args: string): string
   applyFormatJson(args: string): string
   mergedRangesJson(args: string): string
   visibleMergedRangesJson(sheet: number, viewportJson: string): string

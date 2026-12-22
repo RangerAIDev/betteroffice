@@ -241,6 +241,7 @@
     "sortMenuLabel": "Меню сортировки",
     "sortAscending": "Сортировка от А до Я",
     "sortDescending": "Сортировка от Я до А",
+    "sortByColor": "Сортировка по цвету",
     "renameSheetLabel": "Переименовать лист",
     "sheetNamePrefix": "Лист"
   },

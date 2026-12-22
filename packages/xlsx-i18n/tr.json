@@ -241,6 +241,7 @@
     "sortMenuLabel": "Sıralama menüsü",
     "sortAscending": "A'dan Z'ye sırala",
     "sortDescending": "Z'den A'ya sırala",
+    "sortByColor": "Renge göre sırala",
     "renameSheetLabel": "Sayfayı yeniden adlandır",
     "sheetNamePrefix": "Çalışma Sayfası"
   },

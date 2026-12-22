@@ -241,6 +241,7 @@
     "sortMenuLabel": "정렬 메뉴",
     "sortAscending": "오름차순 정렬",
     "sortDescending": "내림차순 정렬",
+    "sortByColor": "색 기준 정렬",
     "renameSheetLabel": "시트 이름 바꾸기",
     "sheetNamePrefix": "시트"
   },

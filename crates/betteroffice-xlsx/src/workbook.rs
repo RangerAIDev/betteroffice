@@ -8171,6 +8171,34 @@ impl Workbook {
         (formats, pending)
     }
 
+    /// The fill colour each cell of `range` shows, row-major: its conditional
+    /// format's fill, else its own solid fill.
+    pub fn displayed_fills(&self, sheet: SheetId, range: CellRange) -> Result<Vec<Option<String>>> {
+        self.validate_bounded_range(sheet, range)?;
+        let rows = range.start.row..range.end.row + 1;
+        let cols = range.start.col..range.end.col + 1;
+        let (effects, _) = self.conditional_effects(
+            sheet,
+            std::slice::from_ref(&rows),
+            std::slice::from_ref(&cols),
+            Budget::Complete,
+        );
+        let styles = &self.model.styles;
+        Ok(self
+            .range_formats(sheet, range)?
+            .into_iter()
+            .map(|(at, format)| {
+                effects
+                    .get(&(at.row, at.col))
+                    .and_then(|effect| effect.fill.clone())
+                    .or_else(|| match &format.fill {
+                        xlsx_model::styles::Fill::Solid(color) => styles.resolve_color(color),
+                        _ => None,
+                    })
+            })
+            .collect())
+    }
+
     /// Sets the evaluation one frame on screen spends on conditional formats.
     #[doc(hidden)]
     pub fn set_conditional_budget(&self, visits: u64) {

@@ -241,6 +241,7 @@
     "sortMenuLabel": "Sorteermenu",
     "sortAscending": "Sorteren van A naar Z",
     "sortDescending": "Sorteren van Z naar A",
+    "sortByColor": "Sorteren op kleur",
     "renameSheetLabel": "Naam van blad wijzigen",
     "sheetNamePrefix": "Werkblad"
   },

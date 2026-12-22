@@ -13,12 +13,12 @@ const GRID: GridMeta = { startRow: 0, startCol: 0, rowOffsets: [0, 20, 40], colO
   colIndices: [0, 1, 2, 5] };
 const FILTER: FilterRegion = { top: 0, left: 0, bottom: 9, right: 3 };
 
-function mount() {
-  const onSort = mock((_filter: FilterRegion, _column: number, _order: 'asc' | 'desc') => {});
+function mount(colors?: (filter: FilterRegion, column: number) => Promise<readonly string[]>) {
+  const onSort = mock((_filter: FilterRegion, _column: number, _key: 'asc' | 'desc' | { color: string }) => {});
   const view = render(
-    <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={onSort}
+    <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={onSort} colors={colors}
       buttonLabel={(column) => `Sort options for column ${column}`}
-      labels={{ menu: 'Sort menu', ascending: 'Sort A to Z', descending: 'Sort Z to A' }} />
+      labels={{ menu: 'Sort menu', ascending: 'Sort A to Z', descending: 'Sort Z to A', byColor: 'Sort by color' }} />
   );
   return { view, onSort, button: (col: number) => view.container.querySelector<HTMLElement>(`button[data-col="${col}"]`)! };
 }
@@ -64,13 +64,34 @@ describe('FilterButtons', () => {
     expect(view.queryByText('Sort Z to A')).toBeNull();
   });
 
+  it('offers the colours a column shows and sorts by the chosen one', async () => {
+    await loadMenuList();
+    const colors = mock(async (_filter: FilterRegion, _column: number) => ['#fff3cd', '#d7f2e3']);
+    const { view, onSort, button } = mount(colors);
+    fireEvent.click(button(1), { detail: 1 });
+    const submenu = await waitFor(() => view.getByText('Sort by color'));
+    expect(colors.mock.calls).toEqual([[FILTER, 1]]);
+    fireEvent.keyDown(submenu, { key: 'ArrowRight' });
+    fireEvent.click(await waitFor(() => view.getByText('#D7F2E3')));
+    expect(onSort.mock.calls).toEqual([[FILTER, 1, { color: '#d7f2e3' }]]);
+  });
+
+  it('leaves the colour submenu out when the column shows no colour', async () => {
+    await loadMenuList();
+    const { view, button } = mount(async () => []);
+    fireEvent.click(button(0), { detail: 1 });
+    await waitFor(() => view.getByText('Sort A to Z'));
+    await act(async () => {});
+    expect(view.queryByText('Sort by color')).toBeNull();
+  });
+
   it('keeps presses on its buttons and menu away from the grid, inside a layer that ignores the pointer', async () => {
     await loadMenuList();
     const onGrid = mock(() => {});
     const view = render(<div style={{ pointerEvents: 'none' }} onMouseDown={onGrid} onClick={onGrid}
       onDoubleClick={onGrid} onKeyDown={onGrid}>
       <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={() => {}} buttonLabel={(column) => column}
-        labels={{ menu: 'Sort menu', ascending: 'Up', descending: 'Down' }} />
+        labels={{ menu: 'Sort menu', ascending: 'Up', descending: 'Down', byColor: 'Color' }} />
     </div>);
     const target = view.container.querySelector('button')!;
     fireEvent.mouseDown(target);

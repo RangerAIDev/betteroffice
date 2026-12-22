@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { SyntheticEvent } from 'react';
 import { cellRect } from '@betteroffice/xlsx';
 import type { FilterRegion, GridMeta } from '@betteroffice/xlsx';
@@ -10,6 +10,8 @@ export const FILTER_BUTTON_SIZE = 16;
 const INSET = 2;
 
 export type FilterSortOrder = 'asc' | 'desc';
+/** A value order, or the fill colour whose rows go first. */
+export type FilterSortKey = FilterSortOrder | { color: string };
 
 export interface FilterButtonPlacement {
   col: number;
@@ -42,21 +44,32 @@ export interface FilterButtonsProps {
   grid: GridMeta | undefined;
   filter: FilterRegion | undefined;
   zoom: number;
-  /** Called with the filter the button belongs to, the chosen column and the order. */
-  onSort(filter: FilterRegion, column: number, order: FilterSortOrder): void;
+  /** Called with the filter the button belongs to, the chosen column and the sort key. */
+  onSort(filter: FilterRegion, column: number, key: FilterSortKey): void;
+  /** The distinct fill colours a column's rows show; they fill the colour submenu. */
+  colors?(filter: FilterRegion, column: number): Promise<readonly string[]>;
   /** Translated accessible name of a column's button. */
   buttonLabel(column: string): string;
-  labels: { menu: string; ascending: string; descending: string };
+  labels: { menu: string; ascending: string; descending: string; byColor: string };
 }
 
 const stop = (event: SyntheticEvent) => event.stopPropagation();
 
 /** Dropdown buttons on an auto filter's header cells; each opens a sort menu. */
-export const FilterButtons = memo(function FilterButtons({ grid, filter, zoom, onSort, buttonLabel, labels }: FilterButtonsProps) {
+export const FilterButtons = memo(function FilterButtons({ grid, filter, zoom, onSort, colors, buttonLabel, labels }: FilterButtonsProps) {
   const [open, setOpen] = useState<{ col: number; x: number; y: number; keyboard: boolean } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const pressedOpen = useRef<number | null>(null);
+  const [shown, setShown] = useState<{ col: number; colors: readonly string[] } | null>(null);
+  const openCol = open?.col;
+  useEffect(() => {
+    setShown(null);
+    if (openCol === undefined || !filter || !colors) return;
+    let current = true;
+    colors(filter, openCol).then((found) => { if (current) setShown({ col: openCol, colors: found }); }, () => {});
+    return () => { current = false; };
+  }, [openCol, filter, colors]);
   if (!filter) return null;
   return <>
     {filterButtonPlacements(grid, filter, zoom).map(({ col, left, top, size }) => (
@@ -90,6 +103,15 @@ export const FilterButtons = memo(function FilterButtons({ grid, filter, zoom, o
         entries={[
           { kind: 'item', id: 'sort-asc', label: labels.ascending, onSelect: () => onSort(filter, open.col, 'asc') },
           { kind: 'item', id: 'sort-desc', label: labels.descending, onSelect: () => onSort(filter, open.col, 'desc') },
+          ...(shown?.col === open.col && shown.colors.length ? [
+            { kind: 'separator' as const, id: 'sort-color-separator' },
+            { kind: 'submenu' as const, id: 'sort-color', label: labels.byColor, entries: shown.colors.map((color) => ({
+              kind: 'item' as const, id: `sort-color-${color}`, label: color.toUpperCase(),
+              icon: <span aria-hidden style={{ display: 'inline-block', width: 14, height: 14, borderRadius: 2,
+                border: '1px solid #b7b7b7', background: color }} />,
+              onSelect: () => onSort(filter, open.col, { color }),
+            })) },
+          ] : []),
         ]} />
     </div>}
   </>;

@@ -547,6 +547,10 @@ impl Document {
         self.session.capture_format_json(args).map_err(message)
     }
 
+    pub fn displayed_fills_json(&self, args: &str) -> Result<String, EngineError> {
+        self.session.displayed_fills_json(args).map_err(message)
+    }
+
     pub fn merged_ranges_json(&self, args: &str) -> Result<String, EngineError> {
         self.session.merged_ranges_json(args).map_err(message)
     }

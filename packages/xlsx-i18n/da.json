@@ -241,6 +241,7 @@
     "sortMenuLabel": "Sorteringsmenu",
     "sortAscending": "Sortér fra A til Å",
     "sortDescending": "Sortér fra Å til A",
+    "sortByColor": "Sortér efter farve",
     "renameSheetLabel": "Omdøb ark",
     "sheetNamePrefix": "Ark"
   },

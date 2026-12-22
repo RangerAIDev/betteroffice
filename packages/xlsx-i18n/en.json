@@ -241,6 +241,7 @@
     "sortMenuLabel": "Sort menu",
     "sortAscending": "Sort A to Z",
     "sortDescending": "Sort Z to A",
+    "sortByColor": "Sort by color",
     "renameSheetLabel": "Rename sheet",
     "sheetNamePrefix": "Sheet"
   },

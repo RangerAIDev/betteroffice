@@ -241,6 +241,7 @@
     "sortMenuLabel": "Menu di ordinamento",
     "sortAscending": "Ordina dalla A alla Z",
     "sortDescending": "Ordina dalla Z alla A",
+    "sortByColor": "Ordina per colore",
     "renameSheetLabel": "Rinomina foglio",
     "sheetNamePrefix": "Foglio"
   },

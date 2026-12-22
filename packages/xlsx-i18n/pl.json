@@ -241,6 +241,7 @@
     "sortMenuLabel": "Menu sortowania",
     "sortAscending": "Sortuj od A do Z",
     "sortDescending": "Sortuj od Z do A",
+    "sortByColor": "Sortuj według koloru",
     "renameSheetLabel": "Zmień nazwę arkusza",
     "sheetNamePrefix": "Arkusz"
   },

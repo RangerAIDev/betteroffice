@@ -678,6 +678,13 @@ impl XlsxDocument {
             .map_err(map_engine_error)
     }
 
+    #[wasm_bindgen(js_name = displayedFillsJson)]
+    pub fn displayed_fills_json(&self, args: &str) -> Result<String, JsValue> {
+        self.inner
+            .displayed_fills_json(args)
+            .map_err(map_engine_error)
+    }
+
     #[wasm_bindgen(js_name = applyFormatJson)]
     pub fn apply_format_json(&mut self, args: &str) -> Result<String, JsValue> {
         self.inner.apply_format_json(args).map_err(map_engine_error)

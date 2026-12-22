@@ -241,6 +241,7 @@
     "sortMenuLabel": "排序菜单",
     "sortAscending": "升序排序",
     "sortDescending": "降序排序",
+    "sortByColor": "按颜色排序",
     "renameSheetLabel": "重命名工作表",
     "sheetNamePrefix": "工作表"
   },

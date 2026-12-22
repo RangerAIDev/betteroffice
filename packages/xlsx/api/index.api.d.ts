@@ -2016,6 +2016,12 @@ export interface WorkbookCellInputs {
     version: string;
     cells: CellEdit[][];
 }
+/** @experimental Row-major fill colour each cell shows, conditional formats included; null for none. */
+export interface WorkbookDisplayedFills {
+    sheet: number;
+    version: string;
+    fills: (string | null)[];
+}
 /** @experimental */
 export interface WorkbookFrameOptions {
     sheet?: number;
@@ -2164,6 +2170,7 @@ export type WorkbookSessionMethods = FontDecoderMethods & {
     sheetView(sheet: number): WorkbookSheetView;
     cellGeometry(sheet: number, row: number, col: number): WorkbookCellGeometry;
     cellInputs(sheet: number, range: string): WorkbookCellInputs;
+    displayedFills(sheet: number, range: string): WorkbookDisplayedFills;
     /** @internal Formulas, without their `=`, moved between cells as a paste moves them. */
     translateFormulas(items: readonly {
         formula: string;
@@ -2220,6 +2227,7 @@ export declare const WORKBOOK_SESSION_METHODS: {
     sheetView: true;
     cellGeometry: true;
     cellInputs: true;
+    displayedFills: true;
     translateFormulas: true;
     selectionData: true;
     captureFormat: true;
@@ -3815,6 +3823,7 @@ export class XlsxDocument {
      */
     displayListJson(viewport_json: string): string;
     displayListProfiledJson(viewport_json: string): string;
+    displayedFillsJson(args: string): string;
     /**
      * The session-scoped version of the committed workbook state.
      */
@@ -4041,6 +4050,7 @@ export interface InitOutput {
     readonly xlsxdocument_displayListForJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly xlsxdocument_displayListJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_displayListProfiledJson: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly xlsxdocument_displayedFillsJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_documentVersion: (a: number) => [number, number];
     readonly xlsxdocument_drainUpdateEvent: (a: number) => [number, number, number, number];
     readonly xlsxdocument_editCellJson: (a: number, b: number, c: number) => [number, number, number, number];
@@ -4677,6 +4687,8 @@ export interface WorkbookHandle extends CollaborationReplica {
     setNumberFormat(sheet: number, range: string, format: NumberFormatMutation, options?: XlsxWriteOptions): EditResult;
     selectionFormatting(sheet: number, range: string): SelectionFormatting;
     captureFormat(sheet: number, range: string): CapturedFormat;
+    /** The fill colour each cell of `range` shows, row-major; conditional formats included, null for none. */
+    displayedFills(sheet: number, range: string): (string | null)[];
     applyFormat(sheet: number, range: string, format: CapturedFormat, options?: XlsxWriteOptions): EditResult;
     mergedRanges(sheet: number, range: string): MergedRange[];
     visibleMergedRanges(sheet: number, viewport: Viewport): MergedRange[];
@@ -4946,4 +4958,4 @@ export type { SaveResult, SaveWarning, SaveWarningCode } from './saveWarnings';
 export type { XlsxFontFace, XlsxPngFont, XlsxPngOptions, XlsxPngTarget, XlsxRangeAddress, XlsxSheetRef } from './wasm/pngTarget';
 export type { WorkbookEditSession } from './session/editSession';
 /** @experimental */
-export type { WorkbookCellGeometry, WorkbookCellInputs, WorkbookFrame, WorkbookFrameOptions, WorkbookInitialPaint, WorkbookInitialPaintRequest, WorkbookSessionOpenReply, WorkbookSessionEvents, WorkbookSessionMethods, WorkbookSessionOpenOptions, WorkbookSessionState, WorkbookSheetSummary, WorkbookSheetView, WorkbookPngOptions, } from './session/methods';
+export type { WorkbookCellGeometry, WorkbookCellInputs, WorkbookDisplayedFills, WorkbookFrame, WorkbookFrameOptions, WorkbookInitialPaint, WorkbookInitialPaintRequest, WorkbookSessionOpenReply, WorkbookSessionEvents, WorkbookSessionMethods, WorkbookSessionOpenOptions, WorkbookSessionState, WorkbookSheetSummary, WorkbookSheetView, WorkbookPngOptions, } from './session/methods';

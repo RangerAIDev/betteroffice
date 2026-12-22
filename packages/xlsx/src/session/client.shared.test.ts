@@ -166,6 +166,9 @@ const reads: { name: string; method: string; call(session: WorkbookSession): Pro
   { name: 'cellInputs', method: 'cellInputs', call: (session) => session.call.cellInputs(0, 'A1'),
     value: (seq) => ({ sheet: 0, version: `opaque:${seq}`, cells: [[{ input: String(seq) }]] }),
     expected: (seq) => ({ sheet: 0, version: `opaque:${seq}`, cells: [[{ input: String(seq) }]] }) },
+  { name: 'displayedFills', method: 'displayedFills', call: (session) => session.call.displayedFills(0, 'A1'),
+    value: (seq) => ({ sheet: 0, version: `opaque:${seq}`, fills: [`#${seq}`] }),
+    expected: (seq) => ({ sheet: 0, version: `opaque:${seq}`, fills: [`#${seq}`] }) },
   { name: 'frame', method: 'frame', call: (session) => session.call.frame(viewport),
     value: paint, expected: (seq) => ({ ...paint(seq), displayList }) },
   ...['viewport', 'range'].map((form) => ({

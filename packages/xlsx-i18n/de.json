@@ -241,6 +241,7 @@
     "sortMenuLabel": "Sortiermenü",
     "sortAscending": "Von A bis Z sortieren",
     "sortDescending": "Von Z bis A sortieren",
+    "sortByColor": "Nach Farbe sortieren",
     "renameSheetLabel": "Blatt umbenennen",
     "sheetNamePrefix": "Arbeitsblatt"
   },

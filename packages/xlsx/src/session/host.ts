@@ -691,6 +691,11 @@ export function createWorkbookSessionHost(
       checkSheet(opened, sheet);
       return { sheet, version: opened.version(), cells: opened.rangeCells(sheet, range) };
     },
+    displayedFills(_, sheet, range) {
+      const opened = workbook();
+      checkSheet(opened, sheet);
+      return { sheet, version: opened.version(), fills: opened.displayedFills(sheet, range) };
+    },
     translateFormulas: (_, items) => translateFormulasOn(workbook(), items),
     captureFormat(_, sheet, range) {
       const opened = workbook();

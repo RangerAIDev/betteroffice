@@ -241,6 +241,7 @@
     "sortMenuLabel": "Menu sắp xếp",
     "sortAscending": "Sắp xếp từ A đến Z",
     "sortDescending": "Sắp xếp từ Z đến A",
+    "sortByColor": "Sắp xếp theo màu",
     "renameSheetLabel": "Đổi tên trang tính",
     "sheetNamePrefix": "Trang tính"
   },

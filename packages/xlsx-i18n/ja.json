@@ -241,6 +241,7 @@
     "sortMenuLabel": "並べ替えメニュー",
     "sortAscending": "昇順で並べ替え",
     "sortDescending": "降順で並べ替え",
+    "sortByColor": "色で並べ替え",
     "renameSheetLabel": "シート名の変更",
     "sheetNamePrefix": "シート"
   },

@@ -1282,6 +1282,16 @@ impl Session {
         serde_json::to_string(&format).map_err(|error| error.to_string())
     }
 
+    pub fn displayed_fills_json(&self, args: &str) -> Result<String, String> {
+        let args: RangeArgs =
+            serde_json::from_str(args).map_err(|error| format!("bad range args: {error}"))?;
+        let fills = self
+            .workbook
+            .displayed_fills(SheetId(args.sheet), parse_range(&args.range)?)
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "fills": fills }).to_string())
+    }
+
     pub fn apply_format_json(
         &mut self,
         args: &str,

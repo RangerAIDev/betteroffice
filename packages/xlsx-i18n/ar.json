@@ -241,6 +241,7 @@
     "sortMenuLabel": "قائمة الفرز",
     "sortAscending": "فرز من أ إلى ي",
     "sortDescending": "فرز من ي إلى أ",
+    "sortByColor": "الفرز حسب اللون",
     "renameSheetLabel": "إعادة تسمية الورقة",
     "sheetNamePrefix": "ورقة عمل"
   },

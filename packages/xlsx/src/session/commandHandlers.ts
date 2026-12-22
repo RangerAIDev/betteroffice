@@ -352,8 +352,8 @@ function resolveReplayOp(handle: WorkbookHandle, state: WorkbookCommandState, co
         bounds.end.row !== target.end.row || bounds.end.col !== target.end.col) {
         throw new WorkbookCommandRefusal('stale-target');
       }
-      const { column, order } = toolbar.args as { column: number; order: WorkbookSortOrder };
-      return { method: 'applyOps', args: [sortRangeOps(handle, target, column, order)] };
+      const { column, order, color } = toolbar.args as { column: number; order?: WorkbookSortOrder; color?: string };
+      return { method: 'applyOps', args: [sortRangeOps(handle, target, column, color === undefined ? order! : { color })] };
     }
     const formatting = toolbar.id === 'clear' ? {} : handle.selectionFormatting(target.sheet, target.range);
     const merged = toolbar.id === 'merge' ? handle.mergedRanges(target.sheet, target.range) : [];

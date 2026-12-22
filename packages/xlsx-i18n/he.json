@@ -241,6 +241,7 @@
     "sortMenuLabel": "תפריט מיון",
     "sortAscending": "מיון מא׳ עד ת׳",
     "sortDescending": "מיון מת׳ עד א׳",
+    "sortByColor": "מיון לפי צבע",
     "renameSheetLabel": "שנה את שם הגיליון",
     "sheetNamePrefix": "גיליון"
   },

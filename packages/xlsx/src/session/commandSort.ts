@@ -3,6 +3,8 @@ import { translateFormulasOn, type CellPoint, type WorkbookHandle } from '../was
 import { WorkbookCommandRefusal } from './commandProtocol';
 
 export type WorkbookSortOrder = 'asc' | 'desc';
+/** A value order, or the fill colour whose rows go first. */
+export type WorkbookSortKey = WorkbookSortOrder | { color: string };
 
 const KIND_RANK = { number: 0, text: 1, bool: 2, error: 3 };
 
@@ -25,6 +27,13 @@ export function sortedRowOrder(values: readonly XlsxCellValue[], order: Workbook
   });
 }
 
+/** Source row of each destination row when rows showing `color` go first; other rows keep their order. */
+export function colorRowOrder(fills: readonly (string | null)[], color: string): number[] {
+  const wanted = color.toLowerCase();
+  const first = (index: number) => fills[index]?.toLowerCase() === wanted ? 0 : 1;
+  return fills.map((_, index) => index).sort((a, b) => first(a) - first(b) || a - b);
+}
+
 /**
  * Ops that sort the rows under a header by one column, moving each row's
  * values, formulas and formats together. Empty when the rows are already sorted.
@@ -32,7 +41,7 @@ export function sortedRowOrder(values: readonly XlsxCellValue[], order: Workbook
 export function sortRangeOps(
   handle: WorkbookHandle,
   target: { sheet: number; start: CellPoint; end: CellPoint },
-  column: number, order: WorkbookSortOrder
+  column: number, key: WorkbookSortKey
 ): unknown[] {
   const { sheet, start, end } = target;
   if (column < start.col || column > end.col) throw new WorkbookCommandRefusal('invalid-command');
@@ -43,7 +52,10 @@ export function sortRangeOps(
   const read = handle.readCells({ ranges: [{ sheetId: handle.sheetInfo().sheetIds[sheet], range: { kind: 'a1', a1 } }] });
   if (!read.ok) throw new WorkbookCommandRefusal('unsupported');
   const rows = read.ranges[0].cells;
-  const sources = sortedRowOrder(rows.map((row) => row[column - start.col].value), order);
+  const letter = handle.cell(sheet, body.start.row, column).a1.replace(/\d+$/, '');
+  const sources = typeof key === 'string'
+    ? sortedRowOrder(rows.map((row) => row[column - start.col].value), key)
+    : colorRowOrder(handle.displayedFills(sheet, `${letter}${body.start.row + 1}:${letter}${end.row + 1}`), key.color);
   if (sources.every((source, dest) => source === dest)) return [];
 
   const columns = end.col - start.col + 1;

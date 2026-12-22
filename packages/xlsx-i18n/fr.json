@@ -241,6 +241,7 @@
     "sortMenuLabel": "Menu de tri",
     "sortAscending": "Trier de A à Z",
     "sortDescending": "Trier de Z à A",
+    "sortByColor": "Trier par couleur",
     "renameSheetLabel": "Renommer la feuille",
     "sheetNamePrefix": "Feuille"
   },

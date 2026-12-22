@@ -241,6 +241,7 @@
     "sortMenuLabel": "Menu de classificação",
     "sortAscending": "Classificar de A a Z",
     "sortDescending": "Classificar de Z a A",
+    "sortByColor": "Classificar por cor",
     "renameSheetLabel": "Renomear planilha",
     "sheetNamePrefix": "Planilha"
   },

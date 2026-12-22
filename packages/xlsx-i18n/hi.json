@@ -241,6 +241,7 @@
     "sortMenuLabel": "क्रमबद्ध करने का मेनू",
     "sortAscending": "A से Z क्रम में लगाएँ",
     "sortDescending": "Z से A क्रम में लगाएँ",
+    "sortByColor": "रंग के अनुसार क्रमित करें",
     "renameSheetLabel": "शीट का नाम बदलें",
     "sheetNamePrefix": "शीट"
   },

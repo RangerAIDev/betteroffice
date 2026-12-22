@@ -44,6 +44,7 @@ import { XlsxCommandContext } from '../commands/XlsxCommandProvider';
 import { EditorToolbar } from '../components/EditorToolbar';
 import { EditorChromeContext, PeerlessChromeContext } from '../components/EditorToolbarContext';
 import type { BorderStyle } from '../components/Toolbar';
+import type { FilterSortKey } from '../components/FilterButtons';
 
 import { ToolbarCommandButton } from '../components/toolbar/ToolbarCommand';
 import { useTranslation } from '../i18n';
@@ -1571,17 +1572,25 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     if (!edits) throw new WorkerInputRefusal(t('editor.clearExceedsLimit'));
     return edits;
   };
-  const sortRef = useRef((_filter: FilterRegion, _column: number, _order: 'asc' | 'desc') => {});
-  sortRef.current = (filter, column, order) => {
+  const sortRef = useRef((_filter: FilterRegion, _column: number, _key: FilterSortKey) => {});
+  sortRef.current = (filter, column, key) => {
     if (!editable()) return;
     const sheetId = paintedSheetId.current;
     if (!sheetId || sheetId !== activeSheetId.current) return;
     const target = { sheetId, range: { kind: 'rowCol' as const, start: { row: filter.top, col: filter.left },
       end: { row: filter.bottom, col: filter.right } } };
-    command({ kind: 'applyOps', payload: { toolbar: { id: 'sort', args: { column, order }, target } } });
+    command({ kind: 'applyOps', payload: { toolbar: { id: 'sort', args: typeof key === 'string' ? { column, order: key } : { column, color: key.color }, target } } });
   };
-  const sortFilter = useCallback((filter: FilterRegion, column: number, order: 'asc' | 'desc') =>
-    sortRef.current(filter, column, order), []);
+  const sortFilter = useCallback((filter: FilterRegion, column: number, key: FilterSortKey) =>
+    sortRef.current(filter, column, key), []);
+  const filterColors = useCallback(async (filter: FilterRegion, column: number) => {
+    const owner = ownerRef.current;
+    const sheet = activeRef.current;
+    if (!owner || filter.bottom <= filter.top || paintedSheetId.current !== activeSheetId.current) return [];
+    const { fills } = await owner.session.call.displayedFills(sheet,
+      rangeA1({ top: filter.top + 1, left: column, bottom: filter.bottom, right: column }));
+    return [...new Set(fills.filter((fill): fill is string => fill !== null).map((fill) => fill.toLowerCase()))];
+  }, []);
   const clear = () => {
     const target = selectedTarget();
     const owner = ownerRef.current;
@@ -2421,7 +2430,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
                 onResizeNudge={nudgeChartResize}
                 controller={draftController} run={run} disabled={Boolean(error) || Boolean(props.readOnly)}
                 showSheetHeaders={Boolean(props.showSheetHeaders)}
-                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} onSort={sortFilter} />
+                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} onSort={sortFilter} filterColors={filterColors} />
               <PeerlessWorkerPresence store={presentation} run={run} provider={props.collaboration?.provider}
                 active={active} sheets={sheets} />
               {pluginHost.managed && <PluginOverlays host={pluginHost.host} activations={pluginHost.activations}

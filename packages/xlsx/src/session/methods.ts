@@ -68,6 +68,13 @@ export interface WorkbookCellInputs {
   cells: CellEdit[][];
 }
 
+/** @experimental Row-major fill colour each cell shows, conditional formats included; null for none. */
+export interface WorkbookDisplayedFills {
+  sheet: number;
+  version: string;
+  fills: (string | null)[];
+}
+
 /** @experimental */
 export interface WorkbookFrameOptions {
   sheet?: number;
@@ -199,6 +206,7 @@ export type WorkbookSessionMethods = FontDecoderMethods & {
   sheetView(sheet: number): WorkbookSheetView;
   cellGeometry(sheet: number, row: number, col: number): WorkbookCellGeometry;
   cellInputs(sheet: number, range: string): WorkbookCellInputs;
+  displayedFills(sheet: number, range: string): WorkbookDisplayedFills;
   /** @internal Formulas, without their `=`, moved between cells as a paste moves them. */
   translateFormulas(
     items: readonly { formula: string; from: CellPoint; to: CellPoint }[]
@@ -245,6 +253,7 @@ export const WORKBOOK_SESSION_METHODS = {
   sheetView: true,
   cellGeometry: true,
   cellInputs: true,
+  displayedFills: true,
   translateFormulas: true,
   selectionData: true,
   captureFormat: true,
@@ -283,6 +292,7 @@ export const WORKBOOK_SESSION_POLICIES: MethodPolicies<WorkbookSessionMethods> =
   sheetView: { lane: 'interactive' },
   cellGeometry: { lane: 'interactive' },
   cellInputs: { lane: 'interactive' },
+  displayedFills: { lane: 'interactive' },
   translateFormulas: { lane: 'interactive' },
   selectionData: { lane: 'interactive', reorderable: false },
   captureFormat: { lane: 'interactive', reorderable: false },

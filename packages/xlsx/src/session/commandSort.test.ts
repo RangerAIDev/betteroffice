@@ -4,20 +4,27 @@ import JSZip from 'jszip';
 import * as wasm from '../wasm/loader';
 import type { WorkbookCommand } from './commandProtocol';
 import type { WorkbookSession } from './client';
-import { sortedRowOrder } from './commandSort';
+import { colorRowOrder, sortedRowOrder } from './commandSort';
 import { createTestWorkbookSession } from './testHelpers';
 
 const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
 const text = (ref: string, value: string, style = 0) => `<c r="${ref}" s="${style}" t="inlineStr"><is><t>${value}</t></is></c>`;
 const number = (ref: string, value: number) => `<c r="${ref}"><v>${value}</v></c>`;
 
-async function workbook(sheet: string): Promise<Uint8Array> {
+const STYLES = `<styleSheet ${NS}><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>`;
+const COLOR_STYLES = STYLES
+  .replace('<fills count="2">', '<fills count="3">')
+  .replace('</fills>', '<fill><patternFill patternType="solid"><fgColor rgb="FFD7F2E3"/></patternFill></fill></fills>')
+  .replace('<xf fontId="1" applyFont="1"/>', '<xf fontId="1" fillId="2" applyFont="1" applyFill="1"/>')
+  .replace('</styleSheet>', '<dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFF3CD"/><bgColor rgb="FFFFF3CD"/></patternFill></fill></dxf></dxfs></styleSheet>');
+
+async function workbook(sheet: string, styles = STYLES): Promise<Uint8Array> {
   const zip = new JSZip();
   zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
   zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
   zip.file('xl/workbook.xml', `<workbook ${NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`);
   zip.file('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
-  zip.file('xl/styles.xml', `<styleSheet ${NS}><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf fontId="1" applyFont="1"/></cellXfs></styleSheet>`);
+  zip.file('xl/styles.xml', styles);
   zip.file('xl/worksheets/sheet1.xml', sheet);
   return zip.generateAsync({ type: 'uint8array' });
 }
@@ -35,9 +42,9 @@ function command(session: WorkbookSession, seq: number, kind: WorkbookCommand['k
 }
 
 const target = { sheetId: 'sheet:0', range: { kind: 'a1' as const, a1: 'A1:C5' } };
-const sort = (session: WorkbookSession, seq: number, column: number, order: 'asc' | 'desc', range = target) =>
+const sort = (session: WorkbookSession, seq: number, column: number, key: 'asc' | 'desc' | { color: string }, range = target) =>
   session.submit(command(session, seq, 'applyOps', {
-    toolbar: { id: 'sort', args: { column, order }, target: range }, selection: range,
+    toolbar: { id: 'sort', args: typeof key === 'string' ? { column, order: key } : { column, ...key }, target: range }, selection: range,
   }));
 
 async function saved(session: WorkbookSession) {
@@ -98,6 +105,22 @@ describe('sort command', () => {
       await sort(session, 1, 1, 'asc');
       expect(await sort(session, 2, 1, 'asc')).toMatchObject({ committed: false });
       expect(await session.save()).not.toEqual(before);
+    } finally { await session.dispose(); }
+  });
+
+  test('puts the rows showing a colour first, by conditional format or own fill', async () => {
+    expect(colorRowOrder(['#aa0000', null, '#00AA00', '#aa0000', '#00aa00'], '#00aa00')).toEqual([2, 4, 0, 1, 3]);
+    const rules = '<conditionalFormatting sqref="A2:C5"><cfRule type="expression" priority="1" dxfId="0"><formula>$B2&gt;15</formula></cfRule></conditionalFormatting>';
+    const session = await createTestWorkbookSession(await workbook(SHEET.replace('</worksheet>', `${rules}</worksheet>`), COLOR_STYLES));
+    try {
+      expect((await session.call.displayedFills(0, 'A2:A5')).fills).toEqual(['#fff3cd', '#d7f2e3', null, '#fff3cd']);
+      expect(await sort(session, 1, 0, { color: '#FFF3CD' })).toMatchObject({ status: 'applied', committed: true });
+      expect((await saved(session)).names).toEqual(['Name', 'pear', 'banana', 'Apple', 'fig']);
+      expect((await session.call.displayedFills(0, 'A2:A5')).fills).toEqual(['#fff3cd', '#fff3cd', '#d7f2e3', null]);
+      expect(await sort(session, 2, 0, { color: '#d7f2e3' })).toMatchObject({ status: 'applied', committed: true });
+      expect((await saved(session)).names).toEqual(['Name', 'Apple', 'pear', 'banana', 'fig']);
+      expect(await sort(session, 3, 0, { color: '#123456' })).toMatchObject({ committed: false });
+      expect(await sort(session, 4, 0, { color: 'red' })).toMatchObject({ status: 'refused', reason: 'invalid-command' });
     } finally { await session.dispose(); }
   });
 
