@@ -1378,6 +1378,8 @@ export * from './workerSession';
 export { WorkbookPeerHydrationError } from './session/peerHydrationError';
 /** @experimental */
 export { WorkbookEditPeerFailedError } from './session/editPeer';
+export { filterMatches, WORKBOOK_FILTER_OPERATORS } from './session/commandFilter';
+export type { WorkbookFilterCriterion, WorkbookFilterOperator } from './session/commandFilter';
 export type { Rect, TextAlign, FillRectCmd, PatternFillCmd, PatternType, LineCmd, GeometryPathCommand, PathStroke, PathCmd, TextCmd, TextWrap, TextRun, ImageCmd, ImageCrop, DrawCmd, DisplayList, GridMeta, HyperlinkRegion, FilterRegion, ChartRegion, ChartA11yAttrs, } from './display-list/types';
 export type { TrackOffsets, ViewportState, VisibleRange, VisibleCells } from './viewport/index';
 export { trackCount, totalExtent, visibleRange, visibleCells, clampScroll, uniformOffsets, } from './viewport/index';
@@ -1725,6 +1727,41 @@ export declare function createWorkbookSessionRecovery(bytes: Uint8Array, options
 };
 export {};
 
+// ---- session/commandFilter.d.ts ----
+import type { XlsxCellRead } from '../edits';
+import type { CellPoint, WorkbookHandle } from '../wasm/loader';
+export declare const WORKBOOK_FILTER_OPERATORS: readonly ["equals", "notEquals", "contains", "notContains", "beginsWith", "endsWith", "greaterThan", "lessThan"];
+export type WorkbookFilterOperator = typeof WORKBOOK_FILTER_OPERATORS[number];
+/** What one column of a filter keeps: listed display texts ('' is blank), a fill colour, or a condition. */
+export type WorkbookFilterCriterion = {
+    column: number;
+    kind: 'values';
+    values: readonly string[];
+} | {
+    column: number;
+    kind: 'color';
+    color: string;
+} | {
+    column: number;
+    kind: 'condition';
+    operator: WorkbookFilterOperator;
+    value: string;
+};
+export declare function validWorkbookFilterCriteria(criteria: unknown): criteria is WorkbookFilterCriterion[];
+/** Whether a cell passes `criterion`; text compares without case, numbers as numbers when both sides are. */
+export declare function filterMatches(cell: Pick<XlsxCellRead, 'displayText' | 'value'>, fill: string | null, criterion: WorkbookFilterCriterion): boolean;
+/** Whether each row under a filter's header is hidden; all shown when the engine cannot tell. */
+export declare function hiddenBodyRows(handle: WorkbookHandle, sheet: number, first: number, last: number): boolean[];
+/**
+ * Ops that show the rows under a header passing every criterion and hide the
+ * rest. Empty when the rows already show that way.
+ */
+export declare function filterRangeOps(handle: WorkbookHandle, target: {
+    sheet: number;
+    start: CellPoint;
+    end: CellPoint;
+}, criteria: readonly WorkbookFilterCriterion[]): unknown[];
+
 // ---- session/commandProtocol.d.ts ----
 import { type PipeCommandPayload } from '../../../../shared/collaboration-pipe/protocol';
 import type { AwarenessCursor } from '../collaboration/types';
@@ -1791,7 +1828,7 @@ type ReplayPayload<K extends WorkbookReplayMethod> = Extract<WorkbookReplayOp, {
 } : {}) : never : never;
 export type WorkbookCommandKind = WorkbookReplayMethod | 'recalculate' | 'select' | 'setReadOnly' | 'applyUpdate' | 'collabPipe';
 export type WorkbookToolbarPayload = {
-    id: 'bold' | 'italic' | 'strikethrough' | 'paintFormat' | 'clear' | 'fontFamily' | 'fontSize' | 'fontSizeStep' | 'decimalPlaces' | 'textColor' | 'fillColor' | 'borderColor' | 'numberFormat' | 'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping' | 'sort';
+    id: 'bold' | 'italic' | 'strikethrough' | 'paintFormat' | 'clear' | 'fontFamily' | 'fontSize' | 'fontSizeStep' | 'decimalPlaces' | 'textColor' | 'fillColor' | 'borderColor' | 'numberFormat' | 'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping' | 'sort' | 'filter';
     args: unknown;
     target: XlsxRangeTarget;
 } | {

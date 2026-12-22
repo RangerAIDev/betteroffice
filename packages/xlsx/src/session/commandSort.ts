@@ -1,5 +1,6 @@
 import type { XlsxCellValue } from '../edits';
 import { translateFormulasOn, type CellPoint, type WorkbookHandle } from '../wasm/loader';
+import { hiddenBodyRows } from './commandFilter';
 import { WorkbookCommandRefusal } from './commandProtocol';
 
 export type WorkbookSortOrder = 'asc' | 'desc';
@@ -36,7 +37,8 @@ export function colorRowOrder(fills: readonly (string | null)[], color: string):
 
 /**
  * Ops that sort the rows under a header by one column, moving each row's
- * values, formulas and formats together. Empty when the rows are already sorted.
+ * values, formulas and formats together; hidden rows stay where they are.
+ * Empty when the rows are already sorted.
  */
 export function sortRangeOps(
   handle: WorkbookHandle,
@@ -53,9 +55,15 @@ export function sortRangeOps(
   if (!read.ok) throw new WorkbookCommandRefusal('unsupported');
   const rows = read.ranges[0].cells;
   const letter = handle.cell(sheet, body.start.row, column).a1.replace(/\d+$/, '');
-  const sources = typeof key === 'string'
-    ? sortedRowOrder(rows.map((row) => row[column - start.col].value), key)
-    : colorRowOrder(handle.displayedFills(sheet, `${letter}${body.start.row + 1}:${letter}${end.row + 1}`), key.color);
+  const hidden = hiddenBodyRows(handle, sheet, body.start.row, end.row);
+  const shown = rows.map((_, index) => index).filter((index) => !hidden[index]);
+  const fills = typeof key === 'string' ? []
+    : handle.displayedFills(sheet, `${letter}${body.start.row + 1}:${letter}${end.row + 1}`);
+  const order = typeof key === 'string'
+    ? sortedRowOrder(shown.map((index) => rows[index][column - start.col].value), key)
+    : colorRowOrder(shown.map((index) => fills[index]), key.color);
+  const sources = rows.map((_, index) => index);
+  order.forEach((source, dest) => { sources[shown[dest]] = shown[source]; });
   if (sources.every((source, dest) => source === dest)) return [];
 
   const columns = end.col - start.col + 1;

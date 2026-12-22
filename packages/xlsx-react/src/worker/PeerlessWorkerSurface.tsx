@@ -1,12 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { buildA11yGrid, cellRect, normalizeRange, rangeRect } from '@betteroffice/xlsx';
-import type { CellAddr, CellRange, FilterRegion, WorkbookSheetSummary } from '@betteroffice/xlsx';
+import type { CellAddr, CellRange, FilterRegion, WorkbookFilterCriterion, WorkbookSheetSummary } from '@betteroffice/xlsx';
 import type { CollaborationAwareness } from '@betteroffice/xlsx/collaboration';
 import { useTranslation } from '../i18n';
 import { coversWholeTrack, deriveLimits, expandRangeToMergedCells, scaledRect } from '../viewer/sessionGeometry';
 import { FillHandle, fillHandleAnchor } from '../components/FillHandle';
-import { FilterButtons, type FilterSortKey } from '../components/FilterButtons';
+import { FilterButtons, type FilterColumnData, type FilterSortKey } from '../components/FilterButtons';
 import { PeerlessWorkerCellInput, usePeerlessReadOnly } from './PeerlessWorkerInputs';
 import { cellEditorColors } from '../viewer/cellEditorColors';
 import { frozenGridExtent } from '../plugins/geometry';
@@ -63,7 +63,7 @@ export const PeerlessWorkerExtent = memo(function PeerlessWorkerExtent({ store, 
 
 export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store, active, zoom, selectedChart,
   chartPreview, chartSheetExtent, onResizeStart, onResizeNudge, controller, disabled, run,
-  showSheetHeaders = false, onFill, cellAt, fillHandle, onSort, filterColors }: {
+  showSheetHeaders = false, onFill, cellAt, fillHandle, onSort, onFilter, loadFilterColumn, filterCriteria }: {
   store: WorkerPresentationStore;
   active: number;
   zoom: number;
@@ -81,13 +81,20 @@ export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store
   cellAt?(clientX: number, clientY: number): CellAddr | null;
   fillHandle?: boolean;
   onSort?(filter: FilterRegion, column: number, key: FilterSortKey): void;
-  filterColors?(filter: FilterRegion, column: number): Promise<readonly string[]>;
+  onFilter?(filter: FilterRegion, column: number, criterion: WorkbookFilterCriterion | null): void;
+  loadFilterColumn?(filter: FilterRegion, column: number): Promise<FilterColumnData>;
+  filterCriteria?: readonly WorkbookFilterCriterion[];
 }) {
   const unavailable = usePeerlessReadOnly(run, disabled);
   const { t } = useTranslation();
   const filterLabel = useCallback((column: string) => t('a11y.filterButtonLabel', { column }), [t]);
   const filterLabels = useMemo(() => ({ menu: t('editor.sortMenuLabel'), ascending: t('editor.sortAscending'), byColor: t('editor.sortByColor'),
-    descending: t('editor.sortDescending') }), [t]);
+    descending: t('editor.sortDescending'), filterByColor: t('editor.filterByColor'), filterByCondition: t('editor.filterByCondition'),
+    selectAll: t('editor.filterSelectAll'), search: t('editor.filterSearch'), blanks: t('editor.filterBlanks'),
+    value: t('editor.filterValue'), ok: t('editor.filterOk'), cancel: t('commands.cancel'),
+    operators: { equals: t('editor.filterEquals'), notEquals: t('editor.filterNotEquals'), contains: t('editor.filterContains'),
+      notContains: t('editor.filterNotContains'), beginsWith: t('editor.filterBeginsWith'), endsWith: t('editor.filterEndsWith'),
+      greaterThan: t('editor.filterGreaterThan'), lessThan: t('editor.filterLessThan') } }), [t]);
   const draftState = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const drafting = draftState.cell !== null || draftState.formula !== null;
   const painted = useWorkerPresentation(store, selectPainted);
@@ -174,7 +181,8 @@ export const PeerlessWorkerOverlay = memo(function PeerlessWorkerOverlay({ store
     {showHandles && scaledChart && <ChartResizeHandles rect={scaledChart}
       onStart={onResizeStart} onNudge={onResizeNudge} />}
     {onSort && !unavailable && painted?.request.sheet === active && (
-      <FilterButtons grid={grid} filter={painted.displayList.autoFilter} zoom={scale} onSort={onSort} colors={filterColors}
+      <FilterButtons grid={grid} filter={painted.displayList.autoFilter} zoom={scale} onSort={onSort}
+        onFilter={onFilter} load={loadFilterColumn} criteria={filterCriteria}
         buttonLabel={filterLabel} labels={filterLabels} />
     )}
     <PeerlessWorkerCellInput controller={controller} zoom={scale} disabled={unavailable} rect={rect} colors={colors} />

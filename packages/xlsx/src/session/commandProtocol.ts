@@ -94,7 +94,7 @@ export type WorkbookCommandKind = WorkbookReplayMethod | 'recalculate' | 'select
 export type WorkbookToolbarPayload = {
   id: 'bold' | 'italic' | 'strikethrough' | 'paintFormat' | 'clear' | 'fontFamily' | 'fontSize' |
     'fontSizeStep' | 'decimalPlaces' | 'textColor' | 'fillColor' | 'borderColor' | 'numberFormat' |
-    'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping' | 'sort';
+    'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping' | 'sort' | 'filter';
   args: unknown;
   target: XlsxRangeTarget;
 } | { id: 'refreshProposals'; args: unknown; target?: never };

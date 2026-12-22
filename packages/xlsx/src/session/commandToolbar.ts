@@ -1,4 +1,5 @@
 import type { CellPoint, MergedRange, RangeStylePatch, SelectionFormatting } from '../wasm/loader';
+import { validWorkbookFilterCriteria } from './commandFilter';
 import { WorkbookCommandRefusal, type WorkbookToolbarPayload } from './commandProtocol';
 import type { WorkbookReplayOp } from './replay';
 
@@ -31,6 +32,7 @@ export function validWorkbookToolbarArgs(id: unknown, args: unknown): boolean {
     case 'sort': return Number.isInteger(bound.column) && (bound.column as number) >= 0 && (typeof bound.color === 'string'
       ? bound.order === undefined && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(bound.color)
       : bound.color === undefined && (bound.order === 'asc' || bound.order === 'desc'));
+    case 'filter': return validWorkbookFilterCriteria(bound.criteria);
     default: return false;
   }
 }

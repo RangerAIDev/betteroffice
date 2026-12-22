@@ -4,6 +4,7 @@ import JSZip from 'jszip';
 import * as wasm from '../wasm/loader';
 import type { WorkbookCommand } from './commandProtocol';
 import type { WorkbookSession } from './client';
+import { filterMatches, type WorkbookFilterCriterion } from './commandFilter';
 import { colorRowOrder, sortedRowOrder } from './commandSort';
 import { createTestWorkbookSession } from './testHelpers';
 
@@ -46,6 +47,13 @@ const sort = (session: WorkbookSession, seq: number, column: number, key: 'asc' 
   session.submit(command(session, seq, 'applyOps', {
     toolbar: { id: 'sort', args: typeof key === 'string' ? { column, order: key } : { column, ...key }, target: range }, selection: range,
   }));
+
+const filter = (session: WorkbookSession, seq: number, criteria: WorkbookFilterCriterion[], range = target) =>
+  session.submit(command(session, seq, 'applyOps', {
+    toolbar: { id: 'filter', args: { criteria }, target: range }, selection: range,
+  }));
+const hiddenRows = async (session: WorkbookSession) =>
+  (await session.call.readSheetLayout({ sheetId: 'sheet:0', rows: '1:5' })).rows.filter((row) => row.hidden).map((row) => row.index);
 
 async function saved(session: WorkbookSession) {
   const handle = wasm.openWorkbook(await session.save());
@@ -121,6 +129,61 @@ describe('sort command', () => {
       expect((await saved(session)).names).toEqual(['Name', 'Apple', 'pear', 'banana', 'fig']);
       expect(await sort(session, 3, 0, { color: '#123456' })).toMatchObject({ committed: false });
       expect(await sort(session, 4, 0, { color: 'red' })).toMatchObject({ status: 'refused', reason: 'invalid-command' });
+    } finally { await session.dispose(); }
+  });
+
+  test('matches cells by value list, colour and condition', () => {
+    const cell = (displayText: string, value: number | null = null) =>
+      ({ displayText, value: value === null ? { kind: 'text' as const, value: displayText } : { kind: 'number' as const, value } });
+    expect(filterMatches(cell('Pear'), null, { column: 0, kind: 'values', values: ['Pear', ''] })).toBe(true);
+    expect(filterMatches(cell('pear'), null, { column: 0, kind: 'values', values: ['Pear'] })).toBe(false);
+    expect(filterMatches(cell('x'), '#FFF3CD', { column: 0, kind: 'color', color: '#fff3cd' })).toBe(true);
+    expect(filterMatches(cell('x'), null, { column: 0, kind: 'color', color: '#fff3cd' })).toBe(false);
+    const condition = (operator: 'equals' | 'contains' | 'beginsWith' | 'greaterThan' | 'lessThan' | 'notContains', value: string) =>
+      ({ column: 0, kind: 'condition' as const, operator, value });
+    expect(filterMatches(cell('30.0', 30), null, condition('equals', '30'))).toBe(true);
+    expect(filterMatches(cell('Banana'), null, condition('contains', 'NAN'))).toBe(true);
+    expect(filterMatches(cell('Banana'), null, condition('notContains', 'nan'))).toBe(false);
+    expect(filterMatches(cell('Banana'), null, condition('beginsWith', 'ba'))).toBe(true);
+    expect(filterMatches(cell('9', 9), null, condition('greaterThan', '10'))).toBe(false);
+    expect(filterMatches(cell('9', 9), null, condition('lessThan', '10'))).toBe(true);
+  });
+
+  test('hides the rows that fail the criteria, as one undo step, and sorts only the rows left showing', async () => {
+    const session = await createTestWorkbookSession(await workbook(SHEET));
+    try {
+      expect(await filter(session, 1, [{ column: 0, kind: 'values', values: ['pear', 'fig', 'banana'] }]))
+        .toMatchObject({ status: 'applied', committed: true });
+      expect(await hiddenRows(session)).toEqual([2]);
+      expect(await filter(session, 2, [
+        { column: 0, kind: 'values', values: ['pear', 'fig', 'banana'] },
+        { column: 1, kind: 'condition', operator: 'greaterThan', value: '15' },
+      ])).toMatchObject({ status: 'applied', committed: true });
+      expect(await hiddenRows(session)).toEqual([2, 3]);
+      expect(await filter(session, 3, [
+        { column: 0, kind: 'values', values: ['pear', 'fig', 'banana'] },
+        { column: 1, kind: 'condition', operator: 'greaterThan', value: '15' },
+      ])).toMatchObject({ committed: false });
+
+      expect(await sort(session, 4, 0, 'asc')).toMatchObject({ status: 'applied', committed: true });
+      expect((await saved(session)).names).toEqual(['Name', 'banana', 'Apple', 'fig', 'pear']);
+      expect(await hiddenRows(session)).toEqual([2, 3]);
+
+      expect(await filter(session, 5, [])).toMatchObject({ status: 'applied', committed: true });
+      expect(await hiddenRows(session)).toEqual([]);
+      expect(await session.submit(command(session, 6, 'undo', { args: [] }))).toMatchObject({ committed: true });
+      expect(await hiddenRows(session)).toEqual([2, 3]);
+    } finally { await session.dispose(); }
+  });
+
+  test('refuses filter criteria outside the range or malformed', async () => {
+    const session = await createTestWorkbookSession(await workbook(SHEET));
+    try {
+      expect(await filter(session, 1, [{ column: 7, kind: 'values', values: [] }])).toMatchObject({ status: 'refused', reason: 'invalid-command' });
+      expect(await filter(session, 2, [{ column: 0, kind: 'color', color: 'red' }])).toMatchObject({ status: 'refused', reason: 'invalid-command' });
+      expect(await filter(session, 3, [{ column: 0, kind: 'values', values: [] }, { column: 0, kind: 'values', values: [] }]))
+        .toMatchObject({ status: 'refused', reason: 'invalid-command' });
+      expect(await hiddenRows(session)).toEqual([]);
     } finally { await session.dispose(); }
   });
 

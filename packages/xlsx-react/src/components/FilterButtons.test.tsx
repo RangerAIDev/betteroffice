@@ -1,26 +1,44 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
 import { afterAll, afterEach, describe, expect, it, mock } from 'bun:test';
-import type { FilterRegion, GridMeta } from '@betteroffice/xlsx';
+import type { FilterRegion, GridMeta, WorkbookFilterCriterion } from '@betteroffice/xlsx';
+import type { FilterColumnData } from './FilterButtons';
 
 const ownsDom = !GlobalRegistrator.isRegistered;
 if (ownsDom) GlobalRegistrator.register();
 // testing-library must load after happy-dom installs its globals.
-const { act, cleanup, fireEvent, render, waitFor } = await import('@testing-library/react');
+const { act, cleanup, fireEvent, render } = await import('@testing-library/react');
 const { FilterButtons, filterButtonPlacements } = await import('./FilterButtons');
-const { loadMenuList } = await import('../../../../shared/react-toolbar/menuListLoader');
 
 const GRID: GridMeta = { startRow: 0, startCol: 0, rowOffsets: [0, 20, 40], colOffsets: [0, 64, 164, 170, 270],
   colIndices: [0, 1, 2, 5] };
 const FILTER: FilterRegion = { top: 0, left: 0, bottom: 9, right: 3 };
 
-function mount(colors?: (filter: FilterRegion, column: number) => Promise<readonly string[]>) {
+const LABELS = { menu: 'Sort and filter', ascending: 'Sort A to Z', descending: 'Sort Z to A', byColor: 'Sort by color',
+  filterByColor: 'Filter by color', filterByCondition: 'Filter by condition', selectAll: 'Select all', search: 'Search',
+  blanks: '(Blanks)', value: 'Value', ok: 'OK', cancel: 'Cancel',
+  operators: { equals: 'Equals', notEquals: 'Does not equal', contains: 'Contains', notContains: 'Does not contain',
+    beginsWith: 'Begins with', endsWith: 'Ends with', greaterThan: 'Greater than', lessThan: 'Less than' } };
+const DATA: FilterColumnData = {
+  values: [{ text: 'Live', shown: true }, { text: 'Next up', shown: true }, { text: '', shown: true }],
+  colors: ['#fff3cd', '#d7f2e3'],
+};
+
+function mount(data: FilterColumnData | null = DATA, criteria: WorkbookFilterCriterion[] = []) {
   const onSort = mock((_filter: FilterRegion, _column: number, _key: 'asc' | 'desc' | { color: string }) => {});
+  const onFilter = mock((_filter: FilterRegion, _column: number, _criterion: WorkbookFilterCriterion | null) => {});
+  const load = mock(async (_filter: FilterRegion, _column: number) => data!);
   const view = render(
-    <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={onSort} colors={colors}
-      buttonLabel={(column) => `Sort options for column ${column}`}
-      labels={{ menu: 'Sort menu', ascending: 'Sort A to Z', descending: 'Sort Z to A', byColor: 'Sort by color' }} />
+    <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={onSort} criteria={criteria}
+      {...(data ? { onFilter, load } : {})}
+      buttonLabel={(column) => `Sort options for column ${column}`} labels={LABELS} />
   );
-  return { view, onSort, button: (col: number) => view.container.querySelector<HTMLElement>(`button[data-col="${col}"]`)! };
+  const button = (col: number) => view.container.querySelector<HTMLElement>(`button[data-col="${col}"]`)!;
+  const open = async (col: number) => {
+    fireEvent.click(button(col), { detail: 1 });
+    await act(async () => {});
+    return view.getByTestId('xlsx-filter-menu');
+  };
+  return { view, onSort, onFilter, load, button, open };
 }
 
 afterEach(async () => {
@@ -47,61 +65,95 @@ describe('filter button placements', () => {
 });
 
 describe('FilterButtons', () => {
-  it('names each button by its column', () => {
-    const { button } = mount();
+  it('names each button by its column and marks the filtered ones', () => {
+    const { button } = mount(DATA, [{ column: 1, kind: 'color', color: '#fff3cd' }]);
     expect(button(1).getAttribute('aria-label')).toBe('Sort options for column B');
     expect(button(1).getAttribute('aria-expanded')).toBe('false');
+    expect(button(1).dataset.active).toBe('true');
+    expect(button(0).dataset.active).toBeUndefined();
   });
 
-  it('sorts the chosen column from its menu', async () => {
-    await loadMenuList();
-    const { view, onSort, button } = mount();
-    fireEvent.click(button(1), { detail: 1 });
+  it('sorts the chosen column by value or by a colour it shows, then closes', async () => {
+    const { view, onSort, load, button, open } = mount();
+    await open(1);
     expect(button(1).getAttribute('aria-expanded')).toBe('true');
-    const item = await waitFor(() => view.getByText('Sort Z to A'));
-    fireEvent.click(item);
-    expect(onSort.mock.calls).toEqual([[FILTER, 1, 'desc']]);
-    expect(view.queryByText('Sort Z to A')).toBeNull();
+    expect(load.mock.calls).toEqual([[FILTER, 1]]);
+    fireEvent.click(view.getByText('Sort Z to A'));
+    expect(view.queryByTestId('xlsx-filter-menu')).toBeNull();
+    await open(1);
+    fireEvent.click(view.getByText('Sort by color'));
+    fireEvent.click(view.getAllByTestId('xlsx-filter-sort-color')[1]);
+    expect(onSort.mock.calls).toEqual([[FILTER, 1, 'desc'], [FILTER, 1, { color: '#d7f2e3' }]]);
   });
 
-  it('offers the colours a column shows and sorts by the chosen one', async () => {
-    await loadMenuList();
-    const colors = mock(async (_filter: FilterRegion, _column: number) => ['#fff3cd', '#d7f2e3']);
-    const { view, onSort, button } = mount(colors);
-    fireEvent.click(button(1), { detail: 1 });
-    const submenu = await waitFor(() => view.getByText('Sort by color'));
-    expect(colors.mock.calls).toEqual([[FILTER, 1]]);
-    fireEvent.keyDown(submenu, { key: 'ArrowRight' });
-    fireEvent.click(await waitFor(() => view.getByText('#D7F2E3')));
-    expect(onSort.mock.calls).toEqual([[FILTER, 1, { color: '#d7f2e3' }]]);
+  it('only sorts when it is given no way to filter', async () => {
+    const { view, open } = mount(null);
+    await open(0);
+    expect(view.getByText('Sort A to Z')).not.toBeNull();
+    expect(view.queryByText('Filter by condition')).toBeNull();
+    expect(view.queryByTestId('xlsx-filter-ok')).toBeNull();
   });
 
-  it('leaves the colour submenu out when the column shows no colour', async () => {
-    await loadMenuList();
-    const { view, button } = mount(async () => []);
-    fireEvent.click(button(0), { detail: 1 });
-    await waitFor(() => view.getByText('Sort A to Z'));
-    await act(async () => {});
-    expect(view.queryByText('Sort by color')).toBeNull();
+  it('keeps the checked values, and shows everything again when all are checked', async () => {
+    const { view, onFilter, open } = mount();
+    const panel = await open(0);
+    const boxes = () => [...panel.querySelectorAll<HTMLInputElement>('[data-testid="xlsx-filter-values"] input')];
+    expect(panel.textContent).toContain('(Blanks)');
+    expect(boxes().map((box) => box.checked)).toEqual([true, true, true]);
+    fireEvent.click(boxes()[1]);
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    expect(onFilter.mock.calls).toEqual([[FILTER, 0, { column: 0, kind: 'values', values: ['Live', ''] }]]);
+
+    const again = await open(0);
+    fireEvent.click(again.querySelector<HTMLInputElement>('[data-testid="xlsx-filter-all"]')!);
+    fireEvent.click(again.querySelector<HTMLInputElement>('[data-testid="xlsx-filter-all"]')!);
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    expect(onFilter.mock.calls[1]).toEqual([FILTER, 0, null]);
   });
 
-  it('keeps presses on its buttons and menu away from the grid, inside a layer that ignores the pointer', async () => {
-    await loadMenuList();
+  it('narrows the list by search and applies nothing on Cancel or an untouched OK', async () => {
+    const { view, onFilter, open } = mount();
+    const panel = await open(0);
+    fireEvent.change(view.getByTestId('xlsx-filter-search'), { target: { value: 'next' } });
+    expect(panel.querySelectorAll('[data-testid="xlsx-filter-values"] input').length).toBe(1);
+    fireEvent.click(view.getByTestId('xlsx-filter-cancel'));
+    expect(view.queryByTestId('xlsx-filter-menu')).toBeNull();
+    await open(0);
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    expect(onFilter).not.toHaveBeenCalled();
+  });
+
+  it('filters by a colour and by a condition', async () => {
+    const { view, onFilter, open } = mount();
+    await open(1);
+    fireEvent.click(view.getByText('Filter by color'));
+    fireEvent.click(view.getAllByTestId('xlsx-filter-color')[0]);
+    await open(1);
+    fireEvent.click(view.getByText('Filter by condition'));
+    fireEvent.change(view.getByTestId('xlsx-filter-operator'), { target: { value: 'contains' } });
+    fireEvent.change(view.getByTestId('xlsx-filter-value'), { target: { value: ' live ' } });
+    fireEvent.keyDown(view.getByTestId('xlsx-filter-value'), { key: 'Enter' });
+    expect(onFilter.mock.calls).toEqual([
+      [FILTER, 1, { column: 1, kind: 'color', color: '#fff3cd' }],
+      [FILTER, 1, { column: 1, kind: 'condition', operator: 'contains', value: 'live' }],
+    ]);
+  });
+
+  it('closes on Escape and keeps presses on its buttons and panel away from the grid', async () => {
     const onGrid = mock(() => {});
     const view = render(<div style={{ pointerEvents: 'none' }} onMouseDown={onGrid} onClick={onGrid}
       onDoubleClick={onGrid} onKeyDown={onGrid}>
-      <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={() => {}} buttonLabel={(column) => column}
-        labels={{ menu: 'Sort menu', ascending: 'Up', descending: 'Down', byColor: 'Color' }} />
+      <FilterButtons grid={GRID} filter={FILTER} zoom={1} onSort={() => {}} buttonLabel={(column) => column} labels={LABELS} />
     </div>);
     const target = view.container.querySelector('button')!;
     fireEvent.mouseDown(target);
     fireEvent.click(target, { detail: 1 });
     fireEvent.doubleClick(target);
-    const item = await waitFor(() => view.getByText('Up'));
-    expect(item.closest<HTMLElement>('[style*="pointer-events: auto"]')).not.toBeNull();
+    const item = view.getByText('Sort A to Z');
     fireEvent.mouseDown(item);
     fireEvent.keyDown(item, { key: 'ArrowDown' });
-    fireEvent.click(item);
+    fireEvent.keyDown(item, { key: 'Escape' });
+    expect(view.queryByTestId('xlsx-filter-menu')).toBeNull();
     expect(onGrid).not.toHaveBeenCalled();
   });
 });
