@@ -35,7 +35,7 @@ import type { Document } from '../types/document';
 import type { EmbeddedFontFace } from '../utils/embeddedFonts';
 import type { DocxProposalRegistryState, DocxProposalRequest, DocxProposalResult, DocxProposalStateRequest, DocxProposalWithdrawRequest } from './proposals';
 import type { DocxParagraphAnchor, DocxParagraphAnchorResult, DocxParagraphIdentitySnapshot } from './paragraphIdentity';
-import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxReadTextMarksResult, DocxTextRange, DocxTextTarget } from './edits';
+import type { DocxEditRequest, DocxValidationResult, DocxFindTextRequest, DocxFindTextResult, DocxReadParagraphsRequest, DocxReadParagraphsResult, DocxReadStoriesRequest, DocxReadStoriesResult, DocxReadTextMarksResult, DocxTextTarget, DocxTextRange } from './edits';
 import type { DocxListStoriesResult } from './stories';
 import type { AnchorGeometryTarget, ProposalGeometryMirror, ProposalGeometryTarget, resolveNavigationTarget } from './proposalGeometry';
 import type { DocxPageExportOptions } from './pagedExport';
