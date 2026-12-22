@@ -44,6 +44,8 @@ export function filterButtonPlacements(
 export interface FilterColumnData {
   values: readonly { text: string; shown: boolean }[];
   colors: readonly string[];
+  /** Values kept by this column that another column's filter hides. */
+  unlisted?: readonly string[];
   /** Whether some row shows no fill. */
   noFill?: boolean;
 }
@@ -129,7 +131,7 @@ function FilterPanel({ point, keyboard, data, criterion, canFilter, labels, onSo
   const [section, setSection] = useState<Section | null>(criterion?.kind === 'condition' ? 'condition' : null);
   const [search, setSearch] = useState('');
   const [checked, setChecked] = useState<ReadonlySet<string> | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [edited, setEdited] = useState<'values' | 'condition' | null>(null);
   const [operator, setOperator] = useState<WorkbookFilterOperator>(criterion?.kind === 'condition' ? criterion.operator : 'equals');
   const [value, setValue] = useState(criterion?.kind === 'condition' ? criterion.value : '');
   const selected = checked ?? new Set(data?.values.filter((entry) => entry.shown).map((entry) => entry.text));
@@ -148,18 +150,18 @@ function FilterPanel({ point, keyboard, data, criterion, canFilter, labels, onSo
   const setAll = (on: boolean) => {
     const next = new Set(selected);
     for (const entry of listed) { if (on) next.add(entry.text); else next.delete(entry.text); }
-    setChecked(next); setDirty(true);
+    setChecked(next); setEdited('values');
   };
   const toggle = (text: string) => {
     const next = new Set(selected);
     if (!next.delete(text)) next.add(text);
-    setChecked(next); setDirty(true);
+    setChecked(next); setEdited('values');
   };
   const apply = () => {
-    if (section === 'condition' && value.trim()) onFilter({ kind: 'condition', operator, value: value.trim() });
-    else if (dirty && data) {
-      onFilter(data.values.every((entry) => selected.has(entry.text)) ? null
-        : { kind: 'values', values: data.values.filter((entry) => selected.has(entry.text)).map((entry) => entry.text) });
+    if (edited === 'condition' && value.trim()) onFilter({ kind: 'condition', operator, value: value.trim() });
+    else if (edited === 'values' && data) {
+      onFilter(data.values.every((entry) => selected.has(entry.text)) ? null : { kind: 'values',
+        values: [...data.values.filter((entry) => selected.has(entry.text)).map((entry) => entry.text), ...data.unlisted ?? []] });
     }
     onClose();
   };
@@ -206,11 +208,11 @@ function FilterPanel({ point, keyboard, data, criterion, canFilter, labels, onSo
       {heading('condition', labels.filterByCondition)}
       {section === 'condition' && <div style={{ display: 'grid', gap: 6, padding: '2px 8px 6px 20px' }}>
         <select aria-label={labels.filterByCondition} data-testid="xlsx-filter-operator" value={operator} style={FIELD}
-          onChange={(event) => setOperator(event.target.value as WorkbookFilterOperator)}>
+          onChange={(event) => { setOperator(event.target.value as WorkbookFilterOperator); setEdited('condition'); }}>
           {WORKBOOK_FILTER_OPERATORS.map((id) => <option key={id} value={id}>{labels.operators[id]}</option>)}
         </select>
         <input type="text" aria-label={labels.value} placeholder={labels.value} data-testid="xlsx-filter-value" value={value}
-          style={FIELD} onChange={(event) => setValue(event.target.value)} />
+          style={FIELD} onChange={(event) => { setValue(event.target.value); setEdited('condition'); }} />
       </div>}
       <div role="separator" style={{ height: 1, margin: '4px 0', background: '#e0e0e0' }} />
       <label style={{ ...ROW, cursor: 'default' }}>

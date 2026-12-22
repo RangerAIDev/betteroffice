@@ -8192,7 +8192,10 @@ impl Workbook {
                     .get(&(at.row, at.col))
                     .and_then(|effect| effect.fill.clone())
                     .or_else(|| match &format.fill {
-                        xlsx_model::styles::Fill::Solid(color) => styles.resolve_color(color),
+                        xlsx_model::styles::Fill::Solid(color)
+                        | xlsx_model::styles::Fill::Pattern {
+                            fg: Some(color), ..
+                        } => styles.resolve_color(color),
                         _ => None,
                     })
             })

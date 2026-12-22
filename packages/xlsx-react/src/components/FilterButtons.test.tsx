@@ -139,6 +139,23 @@ describe('FilterButtons', () => {
     ]);
   });
 
+  it('applies a checklist change over an existing condition and keeps values another column hides', async () => {
+    const data = { ...DATA, unlisted: ['Parked'] };
+    const { view, onFilter, open } = mount(data, [{ column: 0, kind: 'condition', operator: 'contains', value: 'e' }]);
+    const panel = await open(0);
+    fireEvent.click(panel.querySelectorAll<HTMLInputElement>('[data-testid="xlsx-filter-values"] input')[1]);
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    await open(0);
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    await open(0);
+    fireEvent.change(view.getByTestId('xlsx-filter-value'), { target: { value: 'up' } });
+    fireEvent.click(view.getByTestId('xlsx-filter-ok'));
+    expect(onFilter.mock.calls).toEqual([
+      [FILTER, 0, { column: 0, kind: 'values', values: ['Live', '', 'Parked'] }],
+      [FILTER, 0, { column: 0, kind: 'condition', operator: 'contains', value: 'up' }],
+    ]);
+  });
+
   it('clears a column\'s filter from the panel or by picking its colour again', async () => {
     const { view, onFilter, open } = mount(DATA, [{ column: 1, kind: 'color', color: '#FFF3CD' }]);
     await open(0);

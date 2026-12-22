@@ -298,6 +298,9 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   const [filterCriteria, setFilterCriteria] = useState<Record<string, WorkbookFilterCriterion[]>>({});
   const filterCriteriaRef = useRef(filterCriteria);
   filterCriteriaRef.current = filterCriteria;
+  const dropFilterCriteria = useCallback(() => {
+    if (Object.keys(filterCriteriaRef.current).length) setFilterCriteria({});
+  }, []);
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [replaceTarget, setReplaceTarget] = useState<ReplaceDialogTarget | null>(null);
   const replaceReveal = useRef<(cell: XlsxCellAddress) => void>(() => {});
@@ -1356,7 +1359,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     };
     pluginHost.beginLoad();
     cancelGestures();
-    setRefusal(null); presentation.reset();
+    setRefusal(null); presentation.reset(); dropFilterCriteria();
     activeSheetId.current = undefined;
     viewSheetId.current = undefined;
     pendingSheetReveal.current = null;
@@ -1547,7 +1550,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   }, [run, run?.failure, coordinator, draftController, cancelChartResize]);
 
   const command = (input: PeerlessWorkerCommandInput) => {
-    if ((input.kind === 'undo' || input.kind === 'redo') && Object.keys(filterCriteriaRef.current).length) setFilterCriteria({});
+    if (input.kind === 'undo' || input.kind === 'redo') dropFilterCriteria();
     const frame = sourceRef.current?.captureCommandFrame() ?? undefined;
     const selectionRevision = navigation.current;
     if (input.kind === 'select' && !draftController.ownsFocus) {
@@ -1611,12 +1614,14 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
         shown.set(cell.displayText, false);
       }
     });
+    const unlisted = [...new Set(read.ranges[0].cells.map(([cell]) => cell.displayText))].filter((text) => !shown.has(text));
     const texts = [...shown.keys()].sort((a, b) => a === '' || b === '' ? (a === '' ? 1 : 0) - (b === '' ? 1 : 0)
       : a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
     return {
       values: texts.map((text) => ({ text, shown: shown.get(text)! })),
       colors: [...new Set(fills.filter((fill): fill is string => fill !== null).map((fill) => fill.toLowerCase()))],
       noFill: fills.some((fill) => fill === null),
+      unlisted,
     };
   }, []);
   const applyFilterRef = useRef((_filter: FilterRegion, _column: number, _criterion: WorkbookFilterCriterion | null) => {});
@@ -1626,10 +1631,18 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     if (!sheetId || sheetId !== activeSheetId.current) return;
     const criteria = [...(filterCriteriaRef.current[sheetId] ?? []).filter((entry) => entry.column !== column),
       ...(criterion ? [criterion] : [])];
-    setFilterCriteria({ ...filterCriteriaRef.current, [sheetId]: criteria });
+    const previous = filterCriteriaRef.current;
+    const next = { ...previous, [sheetId]: criteria };
+    filterCriteriaRef.current = next; setFilterCriteria(next);
     const target = { sheetId, range: { kind: 'rowCol' as const, start: { row: filter.top, col: filter.left },
       end: { row: filter.bottom, col: filter.right } } };
-    command({ kind: 'applyOps', payload: { toolbar: { id: 'filter', args: { criteria }, target } } });
+    const options = { frame: sourceRef.current?.captureCommandFrame() ?? undefined, selectionRevision: navigation.current };
+    void coordinator.runAfterPendingInput(() => coordinator.command(
+      { kind: 'applyOps', payload: { toolbar: { id: 'filter', args: { criteria }, target } } }, options).result
+    ).catch((error) => {
+      if (filterCriteriaRef.current === next) setFilterCriteria(previous);
+      report(error);
+    });
   };
   const applyFilter = useCallback((filter: FilterRegion, column: number, criterion: WorkbookFilterCriterion | null) =>
     applyFilterRef.current(filter, column, criterion), []);
@@ -1924,9 +1937,15 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     document: () => ownerRef.current?.current ? ownerRef.current : null,
     onSaveRequest: props.onSaveRequest, fail: report,
   });
+  const toolbarCoordinator = useMemo(() => Object.assign(Object.create(coordinator) as typeof coordinator, {
+    command: (...args: Parameters<typeof coordinator.command>) => {
+      if (args[0].kind === 'undo' || args[0].kind === 'redo') dropFilterCriteria();
+      return coordinator.command(...args);
+    },
+  }), [coordinator, dropFilterCriteria]);
   usePeerlessWorkerXlsxCommands(commands, {
     requestSave,
-    session: () => run?.session ?? null, coordinator,
+    session: () => run?.session ?? null, coordinator: toolbarCoordinator,
     status: () => run?.ready ? 'ready' : run && !run.failure || loading ? 'loading' : 'empty',
     readOnly: () => propsRef.current.readOnly ?? false,
     allowHostProposals: () => propsRef.current.allowHostProposals ?? false, collaborative: () => propsRef.current.collaboration !== undefined,

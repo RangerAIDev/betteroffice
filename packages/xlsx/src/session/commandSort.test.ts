@@ -119,6 +119,7 @@ describe('sort command', () => {
   test('puts the rows showing a colour first, by conditional format or own fill', async () => {
     expect(colorRowOrder(['#aa0000', null, '#00AA00', '#aa0000', '#00aa00'], '#00aa00')).toEqual([2, 4, 0, 1, 3]);
     expect(colorRowOrder(['#aa0000', null, '#00AA00', null], 'none')).toEqual([1, 3, 0, 2]);
+    expect(colorRowOrder(['#aa0000', '#00aa00', '#00aa0080'], '#00AA00FF')).toEqual([1, 0, 2]);
     const rules = '<conditionalFormatting sqref="A2:C5"><cfRule type="expression" priority="1" dxfId="0"><formula>$B2&gt;15</formula></cfRule></conditionalFormatting>';
     const session = await createTestWorkbookSession(await workbook(SHEET.replace('</worksheet>', `${rules}</worksheet>`), COLOR_STYLES));
     try {

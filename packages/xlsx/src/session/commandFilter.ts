@@ -18,8 +18,10 @@ export const WORKBOOK_FILL_KEY = /^(none|#[0-9a-f]{6}([0-9a-f]{2})?)$/i;
 
 /** Whether a cell's displayed fill is the one a colour key names. */
 export function fillMatches(fill: string | null | undefined, key: string): boolean {
-  return key.toLowerCase() === 'none' ? !fill : fill?.toLowerCase() === key.toLowerCase();
+  return key.toLowerCase() === 'none' ? !fill : Boolean(fill) && opaque(fill!) === opaque(key);
 }
+
+const opaque = (color: string) => color.toLowerCase().replace(/^(#[0-9a-f]{6})ff$/, '$1');
 
 export function validWorkbookFilterCriteria(criteria: unknown): criteria is WorkbookFilterCriterion[] {
   if (!Array.isArray(criteria)) return false;
@@ -90,8 +92,9 @@ export function filterRangeOps(
     const read = handle.readCells({ ranges: [{ sheetId: handle.sheetInfo().sheetIds[sheet], range: { kind: 'a1', a1 } }] });
     if (!read.ok) throw new WorkbookCommandRefusal('unsupported');
     const fills = criterion.kind === 'color' ? handle.displayedFills(sheet, a1) : null;
+    const listed = criterion.kind === 'values' ? new Set(criterion.values) : null;
     read.ranges[0].cells.forEach(([cell], row) => {
-      if (!filterMatches(cell, fills?.[row] ?? null, criterion)) keep[row] = false;
+      if (!(listed ? listed.has(cell.displayText) : filterMatches(cell, fills?.[row] ?? null, criterion))) keep[row] = false;
     });
   }
   const hidden = hiddenBodyRows(handle, sheet, first, end.row);
