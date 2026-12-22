@@ -339,6 +339,18 @@ impl XlsxDocument {
             .map_err(map_engine_error)
     }
 
+    /// Open keeping cached formula results, recalculating only a file with an uncached formula
+    /// or a `calcPr` full calculation request.
+    #[wasm_bindgen(js_name = openRecalculatingStale)]
+    pub fn open_recalculating_stale(
+        bytes: &[u8],
+        context: Option<String>,
+    ) -> Result<XlsxDocument, JsValue> {
+        Document::open_recalculating_stale(bytes, context.as_deref(), wasm_host())
+            .map(|inner| XlsxDocument { inner })
+            .map_err(map_engine_error)
+    }
+
     #[wasm_bindgen(js_name = setCalculationContextJson)]
     pub fn set_calculation_context_json(&mut self, context: &str) -> Result<(), JsValue> {
         self.inner
@@ -445,10 +457,22 @@ impl XlsxDocument {
             .map_err(map_engine_error)
     }
 
+    /// the encoded bytes of the image an `image` draw command names.
+    #[wasm_bindgen(js_name = mediaBytes)]
+    pub fn media_bytes(&self, asset_id: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner.media_bytes(asset_id).map_err(map_engine_error)
+    }
+
     /// slide a chart by a pixel delta as one undo step.
     #[wasm_bindgen(js_name = moveChartJson)]
     pub fn move_chart_json(&mut self, args: &str) -> Result<String, JsValue> {
         self.inner.move_chart_json(args).map_err(map_engine_error)
+    }
+
+    /// move a chart's edges by pixel deltas as one undo step.
+    #[wasm_bindgen(js_name = resizeChartJson)]
+    pub fn resize_chart_json(&mut self, args: &str) -> Result<String, JsValue> {
+        self.inner.resize_chart_json(args).map_err(map_engine_error)
     }
 
     #[wasm_bindgen(js_name = pngDisplayListJson)]
@@ -480,6 +504,13 @@ impl XlsxDocument {
     pub fn sheet_info_for_json(&self, sheet: u32) -> Result<String, JsValue> {
         self.inner
             .sheet_info_for_json(sheet)
+            .map_err(map_engine_error)
+    }
+
+    #[wasm_bindgen(js_name = readSheetLayoutJson)]
+    pub fn read_sheet_layout_json(&self, sheet: u32, request: &str) -> Result<String, JsValue> {
+        self.inner
+            .read_sheet_layout_json(sheet, request)
             .map_err(map_engine_error)
     }
 
@@ -610,13 +641,6 @@ impl XlsxDocument {
     pub fn cell_position_json(&self, args: &str) -> Result<String, JsValue> {
         self.inner
             .cell_position_json(args)
-            .map_err(map_engine_error)
-    }
-
-    #[wasm_bindgen(js_name = colWidthForPixelsJson)]
-    pub fn col_width_for_pixels_json(&self, args: &str) -> Result<String, JsValue> {
-        self.inner
-            .col_width_for_pixels_json(args)
             .map_err(map_engine_error)
     }
 

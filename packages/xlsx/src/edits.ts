@@ -15,7 +15,7 @@ import type {
   ValidationSuccess,
 } from '../../../shared/host-contracts/edits';
 import type { XlsxSheetVisibility } from './exports';
-import type { NumberFormatMutation, RangeStylePatch } from './wasm/loader';
+import type { ConditionalFormatRuleInput, DifferentialFormatInput, NumberFormatMutation, RangeStylePatch } from './wasm/loader';
 
 export type {
   EditSuccess,
@@ -97,6 +97,8 @@ export type XlsxEditOperation =
       op: 'setCellInputs';
       target: XlsxRangeTarget;
       inputs: string[][];
+      /** Source of the top-left entry. All formulas shift by the same source-to-target offset. */
+      copyFrom?: XlsxCellAddress;
     }
   | {
       op: 'setCellValues';
@@ -108,6 +110,8 @@ export type XlsxEditOperation =
       op: 'setFormulas';
       target: XlsxRangeTarget;
       formulas: string[][];
+      /** Source of the top-left entry. All formulas shift by the same source-to-target offset. */
+      copyFrom?: XlsxCellAddress;
     }
   | {
       /** Relative mutations resolve against each cell's current format. */
@@ -115,7 +119,63 @@ export type XlsxEditOperation =
       target: XlsxRangeTarget;
       format: NumberFormatMutation;
     }
-  | { op: 'patchStyle'; target: XlsxRangeTarget; patch: RangeStylePatch };
+  | { op: 'patchStyle'; target: XlsxRangeTarget; patch: RangeStylePatch }
+  | { op: 'applyFormat'; target: XlsxRangeTarget; source: XlsxRangeTarget }
+  | { op: 'fillRange'; source: XlsxRangeTarget; target: XlsxRangeTarget }
+  | { op: 'moveRange'; source: XlsxRangeTarget; target: XlsxRangeTarget }
+  | { op: 'setColumnWidth'; target: XlsxRangeTarget; width: number | null }
+  | { op: 'setRowHeight'; target: XlsxRangeTarget; height: number | null }
+  | { op: 'setColumnsHidden'; target: XlsxRangeTarget; hidden: boolean }
+  | { op: 'setRowsHidden'; target: XlsxRangeTarget; hidden: boolean }
+  | {
+      /** Uses the target's sheet; the range does not position the pane. */
+      op: 'setFreezePanes';
+      target: XlsxRangeTarget;
+      rows: number;
+      columns: number;
+    }
+  | { op: 'mergeCells'; target: XlsxRangeTarget; across?: boolean }
+  | { op: 'unmergeCells'; target: XlsxRangeTarget }
+  | { op: 'setAutoFilter'; target: XlsxRangeTarget; enabled: boolean }
+  | {
+      op: 'addConditionalFormat';
+      target: XlsxRangeTarget;
+      rule: ConditionalFormatRuleInput & { format: DifferentialFormatInput };
+    }
+  | { op: 'removeConditionalFormat'; sheetId: string; ruleId: string }
+  | { op: 'setDefinedName'; name: string; refersTo: string; scope?: string | null; hidden?: boolean }
+  | { op: 'deleteDefinedName'; name: string; scope?: string | null }
+  | {
+      /**
+       * Literal replacement in each cell's entered text inside `target`, case-insensitive
+       * unless `matchCase`; the result is entered as if typed, as `setCellInputs` does.
+       *
+       * `values` reports formula cells as skipped; `formulas` rewrites them too. Dates,
+       * booleans, errors, merged-follower, array-filled and locked cells are skipped; a rich
+       * text cell or an entry that would not parse is refused alone while the rest applies.
+       * Limit exhaustion refuses the whole batch. It takes no `expect` guards.
+       */
+      op: 'replaceText';
+      target: XlsxRangeTarget;
+      query: string;
+      replacement: string;
+      /** Match only a cell whose whole searched text equals `query`. */
+      entireCell?: boolean;
+      /** Defaults to `values`. */
+      lookIn?: 'values' | 'formulas';
+      /** Match letter case exactly. */
+      matchCase?: boolean;
+      /** Defaults to `sheet`. `workbook` skips a hidden, very hidden or non-worksheet target. */
+      within?: 'sheet' | 'workbook';
+    }
+  | { op: 'insertRows'; target: XlsxRangeTarget; position: 'above' | 'below' }
+  | { op: 'insertColumns'; target: XlsxRangeTarget; position: 'left' | 'right' }
+  | { op: 'deleteRows'; target: XlsxRangeTarget }
+  | { op: 'deleteColumns'; target: XlsxRangeTarget }
+  | { op: 'addSheet'; name?: string; index?: number }
+  | { op: 'removeSheet'; sheetId: string }
+  | { op: 'moveSheet'; sheetId: string; index: number }
+  | { op: 'renameSheet'; sheetId: string; name: string };
 
 export type XlsxEditStep = XlsxEditOperation & { expect?: { cells: XlsxCellGuard[][] } };
 
@@ -155,12 +215,36 @@ export type XlsxEditFailure = OperationFailure<XlsxEditFailureCode, XlsxRangeTar
 
 export type XlsxEditRefusal = OperationRefusal<XlsxEditFailure>;
 
+/** Counts for one `replaceText` step; omitted for other operations. */
+export interface XlsxReplaceStats {
+  /** Cells whose searched text matched, including cells that could not be rewritten. */
+  matched: number;
+  /** Cells whose stored input changed. */
+  replaced: number;
+  /** Formula results that matched in `values` mode; their formulas are untouched. */
+  skippedFormulas: number;
+  /** Matches on merged followers, array fills or locked cells of a protected sheet. */
+  skippedLocked: number;
+  /** Dates, booleans and errors whose displayed or entered text matched; they are untouched. */
+  skippedValues?: number;
+  /** A1 references of the first skipped values, at most 10,000. */
+  skippedCells?: string[];
+  /** Matched cells left unchanged because their new entry cannot be stored, at most 10,000. */
+  refusedCells?: { cell: string; reason: string }[];
+  /** Every refused cell, including those past the `refusedCells` cap. */
+  refused?: number;
+}
+
 export interface XlsxEditReceipt {
   stepIndex: number;
   changed: boolean;
   target: XlsxRangeTarget;
   /** Row-major. */
   changedCells: XlsxCellAddress[];
+  replace?: XlsxReplaceStats;
+  sheetId?: string;
+  /** The committed rule ID from `addConditionalFormat`. */
+  ruleId?: string;
 }
 
 /** What one step would do; it cannot be committed later. */
@@ -169,6 +253,7 @@ export interface XlsxEditPreview {
   target: XlsxRangeTarget;
   wouldChange: boolean;
   changedCellCount: number;
+  replace?: XlsxReplaceStats;
 }
 
 export interface XlsxEditCalculation {
@@ -194,6 +279,7 @@ export type XlsxValidationResult = ValidationSuccess<XlsxEditPreview> | XlsxEdit
 export interface XlsxReadRequest {
   /** Empty reads only the sheet catalog. */
   ranges: readonly XlsxRangeTarget[];
+  include?: 'input'[];
 }
 
 /** Stored text with xstring escapes decoded; printable sections use dialog field tokens and normalized line breaks. */
@@ -224,7 +310,11 @@ export interface XlsxSheetHeaderFooter {
 export interface XlsxSheetEntry {
   /** Null means known absent or empty; omitted means source facts are unknown. */
   headerFooter?: XlsxSheetHeaderFooter | null;
+  frozen?: { rows: number; columns: number };
+  autoFilter?: string | null;
   visibility?: XlsxSheetVisibility;
+  /** The source part's sheet type; `worksheet` for sheets without a source. */
+  kind?: 'worksheet' | 'chartsheet' | 'dialogsheet' | 'macrosheet' | 'other';
   sheetId: string;
   name: string;
   /**
@@ -239,6 +329,7 @@ export interface XlsxCellRead {
   value: XlsxCellValue;
   formula: string | null;
   displayText: string;
+  input?: string;
 }
 
 export interface XlsxRangeRead {
@@ -277,11 +368,22 @@ export type XlsxReadResult =
     }
   | XlsxEditRefusal;
 
-/** An exact, case-sensitive substring search over display text. */
+/** A literal substring search over display text, case-insensitive unless `matchCase`. */
 export interface XlsxFindRequest {
   text: string;
   /** Defaults to every sheet. */
   sheetIds?: readonly string[];
+  /** Restricts the search to one rectangle. Takes precedence over `sheetIds`. */
+  range?: XlsxRangeTarget;
+  /**
+   * Omit or pass `values` to search the display text of every stored cell; `formulas`
+   * searches the entered text the formula bar shows, which is what `replaceText` edits.
+   */
+  lookIn?: 'values' | 'formulas';
+  /** Match only cells whose whole searched text equals `text`. */
+  entireCell?: boolean;
+  /** Match letter case exactly. */
+  matchCase?: boolean;
   /** Defaults to 100; at most 10,000. */
   limit?: number;
 }

@@ -3,27 +3,35 @@ import type { FontCdnConfiguration } from '../../../../shared/office-session/fon
 import type { PipeCommandPayload, PipeOutputBatch } from '../../../../shared/collaboration-pipe/protocol';
 import type { PptxPresenceCursor, PptxPresencePeer } from '../collaboration/types';
 import type { SessionFailure } from '../../../../shared/office-session/types';
-import type { PresentationHandle } from '../wasm/loader';
+import type { PresentationHandle, SavePresentationOptions } from '../wasm/loader';
 import type { PptxPngOptions, PptxPngTarget } from '../wasm/pngOptions';
 import type { PptxEditRequest, PptxEditResult, PptxReadRequest, PptxReadResult, PptxStoryTarget } from '../edits';
-import type { DeckSnapshot, ParagraphAlignment, ShapeRect, ShapeDraft, PresetShapeDraft, ShapeReceipt, TextStyle, TextStyleSnapshot } from '../types';
+import type { DeckSnapshot, ParagraphAlignment, ShapeRect, ShapeDraft, PresetShapeDraft, ShapeReceipt, SlideDisplayList, TextStyle, TextStyleSnapshot } from '../types';
 import type {
-  PresentationSessionOpenOptions, PresentationSlideSummary, PresentationWireFrame,
+  PresentationSessionOpenOptions, PresentationSlideLayoutSummary, PresentationSlideSummary, PresentationWireFrame,
 } from './methods';
 import type { SlicedFontRead } from './commandSlicedFonts';
 import type { DefaultFontFace } from '../../../../shared/pptxDefaultFonts';
 
-export type PresentationCommandAccessMethods = Pick<PresentationHandle,
-  'snapshot' | 'story' | 'findText' | 'validateEdits' | 'exportStructured' | 'exportMarkdown' | 'searchText' | 'listProposals' | 'comments' | 'previewProposal' | 'layoutProposalSlide' | 'layoutProposalDiffSlide' | 'layoutProposalDiffSlideById' | 'proposalSlideStrip' | 'layoutSlide' | 'encodeStateVector' | 'encodeStateAsUpdate'>;
+/** @internal */
+export const PRESENTATION_COMMAND_ACCESS_METHODS = Object.freeze([
+  'snapshot', 'story', 'findText', 'validateEdits', 'exportStructured', 'exportMarkdown', 'searchText', 'listProposals',
+  'comments', 'previewProposal', 'layoutProposalSlide', 'layoutProposalDiffSlide', 'layoutProposalDiffSlideById',
+  'proposalSlideStrip', 'layoutSlide', 'encodeStateVector', 'encodeStateAsUpdate', 'isProposalsAvailable',
+  'anchorCaret', 'resolveCaretAnchor', 'mediaBytes', 'readCommandContent', 'layouts', 'metafileSvg',
+  'replaceExportFace',
+] as const satisfies readonly (keyof PresentationHandle)[]);
+export type PresentationCommandAccessMethods = Pick<PresentationHandle, Exclude<(typeof PRESENTATION_COMMAND_ACCESS_METHODS)[number], 'replaceExportFace'>> & {
+  /** Replaces the PNG export bytes of the family's currently registered faces. */
+  replaceExportFace(family: string, bytes: Uint8Array): void;
+};
 export type PresentationCommandAccessMethod = keyof PresentationCommandAccessMethods;
 export type PresentationCommandAccessResult = ReturnType<PresentationCommandAccessMethods[PresentationCommandAccessMethod]>;
 
-export type PresentationCommandMutationMethods = Pick<PresentationHandle,
-  'insertTableRow' | 'deleteTableRow' | 'insertTableColumn' | 'deleteTableColumn' |
-  'setShapeFill' | 'setShapeStroke' | 'setShapeAdjust' | 'removeShape' | 'bringShapeToFront' |
-  'sendShapeToBack' | 'bringShapeForward' | 'sendShapeBackward' | 'insertSlide' | 'deleteSlide' | 'moveSlide' | 'duplicateSlide' | 'setSlideNotes' | 'addComment' | 'replyToComment' | 'setCommentStatus' | 'setCommentPosition' | 'removeComment' | 'setCommentFlavor' | 'propose' | 'acceptProposal' | 'rejectProposal'>;
 export const PRESENTATION_COMMAND_MUTATIONS = ['insertTableRow', 'deleteTableRow', 'insertTableColumn', 'deleteTableColumn', 'setShapeFill', 'setShapeStroke', 'setShapeAdjust', 'removeShape',
-  'bringShapeToFront', 'sendShapeToBack', 'bringShapeForward', 'sendShapeBackward', 'insertSlide', 'deleteSlide', 'moveSlide', 'duplicateSlide', 'setSlideNotes', 'addComment', 'replyToComment', 'setCommentStatus', 'setCommentPosition', 'removeComment', 'setCommentFlavor', 'propose', 'acceptProposal', 'rejectProposal'] as const satisfies readonly (keyof PresentationCommandMutationMethods)[];
+  'bringShapeToFront', 'sendShapeToBack', 'bringShapeForward', 'sendShapeBackward', 'insertSlide', 'deleteSlide', 'moveSlide', 'duplicateSlide', 'setSlideNotes', 'addComment', 'replyToComment', 'setCommentStatus', 'setCommentPosition', 'removeComment', 'setCommentFlavor', 'propose', 'acceptProposal', 'rejectProposal',
+  'setStoryParagraphs', 'insertParagraphBreak', 'addTextBox', 'addShape', 'addLine', 'addPicture', 'insertText', 'setSlideLayout'] as const satisfies readonly (keyof PresentationHandle)[];
+export type PresentationCommandMutationMethods = Pick<PresentationHandle, (typeof PRESENTATION_COMMAND_MUTATIONS)[number]>;
 
 export type PresentationCommandMutation = { [K in keyof PresentationCommandMutationMethods]: {
   method: K; args: Parameters<PresentationCommandMutationMethods[K]>;
@@ -45,6 +53,8 @@ export interface PresentationCommandSelection extends PptxStoryTarget {
   focus: number;
   affinity: 'upstream' | 'downstream';
   goalX?: number;
+  /** Whether the selected story's owning shape is an eligible top-level resize target. */
+  canResize?: boolean;
 }
 
 export interface PresentationCommandObjectSelection extends Omit<PresentationCommandSelection, 'kind'> {
@@ -73,6 +83,8 @@ export type PresentationCommandSelectionReference =
 export type PresentationCommandMotion = 'left' | 'right' | 'wordLeft' | 'wordRight'
   | 'lineStart' | 'lineEnd' | 'storyStart' | 'storyEnd' | 'up' | 'down' | 'nextCell' | 'previousCell';
 
+export type PresentationCommandResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
 export type PresentationCommandFrameTag = Pick<PresentationCommandFrame,
   'slideId' | 'slideRevision' | 'coversThroughSeq' | 'documentEpoch' | 'incarnation'>;
 
@@ -93,6 +105,10 @@ export type PresentationCommandPayloads = {
   collabPipe: PresentationCommandInput & PipeCommandPayload<PptxPresenceCursor>;
   applyEdits: PresentationCommandInput & { request: PptxEditRequest };
   registerFont: PresentationCommandInput & { font: { family: string; bytes: ArrayBuffer; bold?: boolean; italic?: boolean }; fallback?: boolean };
+  insertSlide: PresentationCommandInput & {
+    index: number;
+    layoutPartPath?: string;
+  };
   insertTextBox: PresentationCommandInput & { slideId: string; draft: ShapeDraft };
   insertShape: PresentationCommandInput & { slideId: string; draft: PresetShapeDraft };
   insertPicture: PresentationCommandInput & {
@@ -106,8 +122,10 @@ export type PresentationCommandPayloads = {
   } & ({ target: PresentationCommandObjectTarget; x: number; y: number }
     | { at: PresentationCommandSelectionReference; shapeId: string; delta: { x: number; y: number } });
   setShapeRect: PresentationCommandInput & {
-    frame: PresentationCommandFrameTag; target: PresentationCommandObjectTarget; rect: ShapeRect;
-  };
+    frame: PresentationCommandFrameTag;
+  } & ({ target: PresentationCommandObjectTarget; rect: ShapeRect }
+    | { at: PresentationCommandSelectionReference; shapeId: string; handle: PresentationCommandResizeHandle;
+      delta: { x: number; y: number } });
   undo: PresentationCommandInput;
   redo: PresentationCommandInput;
   activateSlide: Partial<PresentationCommandInput> & { slideId: string };
@@ -144,7 +162,7 @@ export const PRESENTATION_COMMAND_ADMISSION = Object.freeze({
   setChangeObserver: 'mode', invoke: 'local-write',
   applyRemoteUpdate: 'remote-update', collabPipe: 'remote-update',
   applyEdits: 'local-write', registerFont: 'local-write',
-  insertTextBox: 'local-write', insertShape: 'local-write', insertPicture: 'local-write',
+  insertSlide: 'local-write', insertTextBox: 'local-write', insertShape: 'local-write', insertPicture: 'local-write',
   moveShape: 'local-write', setShapeRect: 'local-write', undo: 'local-write', redo: 'local-write',
   insertText: 'local-write', replaceText: 'local-write', formatText: 'local-write',
   setParagraphAlignment: 'local-write', deleteBackward: 'local-write', deleteForward: 'local-write',
@@ -198,6 +216,7 @@ export interface PresentationCommandOutcome {
   seq: number;
   status: 'applied' | 'noop' | 'refused' | 'cancelled';
   reason?: PresentationCommandRefusalReason;
+  staleProposalTargets?: string[];
   committed: boolean;
 }
 
@@ -265,6 +284,8 @@ export interface PresentationCommandOpenOptions
   observeChanges?: boolean;
   defaultFonts?: boolean;
   slicedFonts?: boolean;
+  /** The main thread answers `fontFaceRequest` events before default fonts load. @internal */
+  hostFontFaces?: boolean;
 }
 
 export interface PresentationCommandOpenResult extends PresentationCommandAck {
@@ -272,6 +293,7 @@ export interface PresentationCommandOpenResult extends PresentationCommandAck {
   recoveryEngine?: string;
   recoveryUpdate?: ArrayBuffer;
   slides: PresentationSlideSummary[];
+  layouts?: PresentationSlideLayoutSummary[];
   size: { width: number; height: number };
   activeSlideId: string | null;
   frame: PresentationCommandFrame | null;
@@ -284,6 +306,13 @@ export interface PresentationCommandFence extends PresentationCommandIdentity {
 export interface PresentationCommandThumbnailRequest extends PresentationCommandIdentity {
   slideId: string;
   knownRevision?: number;
+}
+
+export interface PresentationShapeRectPreviewRequest extends PresentationCommandIdentity {
+  basis: PresentationCommandBasis;
+  frame: PresentationCommandFrameTag;
+  target: PresentationCommandObjectTarget;
+  rect: ShapeRect;
 }
 
 export type PresentationCommandThumbnailResult = PresentationCommandIdentity & {
@@ -317,9 +346,10 @@ export type PresentationCommandMethods = FontDecoderMethods & {
   wholeCoverageFonts(have: string[]): DefaultFontFace[];
   openCommandEditor(bytes: ArrayBuffer, options: PresentationCommandOpenOptions): PresentationCommandOpenResult;
   command(envelope: PresentationCommandEnvelope): PresentationCommandAck;
+  previewShapeRect(request: PresentationShapeRectPreviewRequest): ArrayBuffer;
   thumbnailFrame(request: PresentationCommandThumbnailRequest): PresentationCommandThumbnailResult;
   flushCommandEditor(fence: PresentationCommandFence): PresentationCommandAck;
-  saveCommandEditor(fence: PresentationCommandFence): PresentationCommandSaveResult;
+  saveCommandEditor(fence: PresentationCommandFence, options?: SavePresentationOptions): PresentationCommandSaveResult;
   /** Draws a slide as PNG bytes in the worker, after the fenced commands. */
   renderCommandPng(fence: PresentationCommandFence, target: PptxPngTarget, options: Omit<PptxPngOptions, 'signal'>): ArrayBuffer;
   accessCommandEditor(fence: PresentationCommandFence, method: PresentationCommandAccessMethod, args: unknown[]): PresentationCommandAccessResult;
@@ -346,7 +376,7 @@ export interface PresentationCommandClient {
   wholeCoverageFonts?(have: string[]): Promise<DefaultFontFace[]>;
   dispatch(intent: PresentationCommandIntent, basis?: PresentationCommandBasis): Promise<PresentationCommandAck>;
   flush(seq?: number): Promise<PresentationCommandAck>;
-  save(): Promise<Uint8Array>;
+  save(options?: SavePresentationOptions): Promise<Uint8Array>;
   /** Draws a slide as PNG bytes in the worker, after the commands sent so far. */
   renderPng?(target: PptxPngTarget, options?: PptxPngOptions): Promise<Uint8Array>;
   access?<K extends PresentationCommandAccessMethod>(method: K, ...args: Parameters<PresentationCommandAccessMethods[K]>): Promise<ReturnType<PresentationCommandAccessMethods[K]>>;
@@ -356,6 +386,9 @@ export interface PresentationCommandClient {
   checkpoint?(options?: { rebase?: boolean }): Promise<PresentationCommandSaveResult>;
   preparePicture?(bytes: ArrayBuffer): Promise<ArrayBuffer>;
   read(request?: PptxReadRequest): Promise<PresentationCommandReadResult>;
+  previewShapeRect(
+    frame: PresentationCommandFrameTag, target: PresentationCommandObjectTarget, rect: ShapeRect,
+  ): Promise<SlideDisplayList>;
   thumbnail(slideId: string, knownRevision?: number): Promise<PresentationCommandThumbnailResult>;
   subscribe(listener: (ack: PresentationCommandAck) => void): () => void;
   subscribeFrame(listener: (frame: PresentationCommandFrame) => void): () => void;
@@ -372,6 +405,7 @@ export const PRESENTATION_COMMAND_METHODS = {
   wholeCoverageFonts: true,
   openCommandEditor: true,
   command: true,
+  previewShapeRect: true,
   thumbnailFrame: true,
   flushCommandEditor: true,
   saveCommandEditor: true,

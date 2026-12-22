@@ -62,15 +62,17 @@
 //! - **Line height** follows `spacing.lineRule` (`exact` / `atLeast` /
 //!   `auto`) and `lineUnit` (`multiplier` / `px`), defaulting to single
 //!   spacing. An empty paragraph floors at 1.15 × the font size under the
-//!   `auto` and `atLeast` rules.
+//!   `auto` and `atLeast` rules, except a run-less paragraph in single-spaced
+//!   Vijaya with no document grid.
 //! - **`totalHeight`** sums line heights and float skips, plus
 //!   `spacing.before` and `spacing.after`.
 //!
 //! # Tabs, fields, images, list markers
 //!
-//! Tab widths resolve against the 720-twip grid overlaid with the
-//! paragraph's declared stops; `end` and `center` stops subtract the width
-//! of the runs that follow the tab. Field runs measure their `fallback`
+//! Tab widths resolve against the `w:defaultTabStop` grid (defaulting to
+//! 720 twips) overlaid with the paragraph's declared stops; `end` and `center`
+//! stops subtract the width of the runs that follow the tab. Field runs measure
+//! their `fallback`
 //! text (`"1"` when absent or empty) at the run's family, size, bold and
 //! italic, with no caps and no letter spacing.
 //!
@@ -134,10 +136,14 @@ pub use input::{
     RunLanguageSlotsIn, SpacingIn, TabStopIn,
 };
 pub use intrinsic::measure_intrinsic_widths;
+pub use list_marker::{
+    InlineListMarker, InlineListMarkerRun, InlineListMarkerShape, inline_list_marker,
+};
 pub use packed_glyphs::{
     GlyphRunHead, GlyphRunWriter, MeasuredGlyph, MeasuredGlyphRun, pack_glyph_runs,
     unpack_glyph_runs,
 };
+pub use prepare::run_character_faces;
 
 use crate::font_store::{FontId, FontStore};
 
@@ -217,6 +223,8 @@ pub struct TypesetRowOut {
     /// Extra first-line px after a marker overruns its hanging indent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker_tab_offset: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_list_marker: Option<InlineListMarker<f32>>,
     /// Exact advances for run slices, emitted in visual paint order.
     /// `Some` only under `authoritativeShaping`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -333,6 +341,14 @@ pub fn measure_paragraph(
     measure_paragraph_typed(store, &input.as_request())
 }
 
+struct ParagraphContext<'a> {
+    runs: &'a [RunIn],
+    in_table_cell: bool,
+    has_list_marker: bool,
+    snap_pitch_px: Option<f32>,
+    all_runs_snap: bool,
+}
+
 /// Typed boundary: a borrowed [`MeasureRequest`] in, a [`ParagraphExtentOut`]
 /// out — no JSON round trip on either side. Semantics are identical to
 /// [`measure_paragraph_json`]; an `Err` starting with `"UNSUPPORTED"` means
@@ -385,17 +401,26 @@ pub fn measure_paragraph_typed(
     // Snap-to-grid (§17.6.5 rule 4): the host gates the pitch to an
     // activating grid type; the paragraph opts out with `w:snapToGrid`.
     // An invalid pitch silently disables snapping rather than refusing the
-    // paragraph. Run-level opt-outs are resolved per line in the filler,
-    // which additionally snaps only `auto`-ruled lines (pinned
-    // `exact`/`atLeast` heights never snap).
+    // paragraph.
     let snap_pitch_px = attrs
         .and_then(|a| a.doc_grid_pitch_px)
         .filter(|pitch| pitch.is_finite() && *pitch > 0.0 && *pitch <= 100_000.0)
         .filter(|_| attrs.and_then(|a| a.snap_to_grid) != Some(false));
-    let run_snaps: Vec<bool> = runs
-        .iter()
-        .map(|run| run.snap_to_grid != Some(false))
-        .collect();
+    let context = ParagraphContext {
+        runs,
+        in_table_cell: request.in_table_cell,
+        has_list_marker: attrs.and_then(list_marker::visible_marker).is_some(),
+        snap_pitch_px,
+        all_runs_snap: runs.iter().all(|run| run.snap_to_grid != Some(false)),
+    };
+    let with_inline_marker = |mut extent: ParagraphExtentOut| {
+        if let Some(line) = extent.lines.first_mut() {
+            line.inline_list_marker =
+                list_marker::measure_inline_list_marker(store, request, request.max_width, true)?;
+        }
+        Ok(extent)
+    };
+    let marker_ascent = || list_marker::marker_ascent(store, request);
 
     if runs.is_empty() {
         if attrs.is_some_and(|a| a.suppress_empty_paragraph_height) {
@@ -416,13 +441,19 @@ pub fn measure_paragraph_typed(
         let font = regular_chain_head(store, request, family)?;
         return line_filler::empty_paragraph_extent(
             store,
-            font,
-            size_pt,
+            (
+                font,
+                size_pt,
+                empty_line_skips_floor(family)
+                    && attrs.is_none_or(|a| a.doc_grid_pitch_px.is_none()),
+            ),
             spacing,
             &request.compat,
-            snap_pitch_px,
+            &context,
             (zones, paragraph_y_offset),
-        );
+            marker_ascent(),
+        )
+        .and_then(with_inline_marker);
     }
 
     // ---- single whitespace-only text run measures like an empty paragraph ----
@@ -441,16 +472,17 @@ pub fn measure_paragraph_typed(
         let font = regular_chain_head(store, request, family)?;
         return line_filler::empty_paragraph_extent(
             store,
-            font,
-            size_pt,
+            (font, size_pt, false),
             spacing,
             &request.compat,
-            snap_pitch_px,
+            &context,
             (zones, paragraph_y_offset),
-        );
+            marker_ascent(),
+        )
+        .and_then(with_inline_marker);
     }
 
-    let insets = line_insets(store, request)?;
+    let insets = line_insets(store, request, request.max_width)?;
     let prepared = prepare::prepare_runs(store, request)?;
 
     // The paragraph mark sizes any line that ends up with no font-bearing
@@ -469,34 +501,42 @@ pub fn measure_paragraph_typed(
         .map(|font| (font, mark_size_pt));
 
     let body_width = (request.max_width - insets.left - insets.right).max(1.0);
-    let first_line_width =
-        (body_width - insets.first_line_offset - insets.marker_inline_width).max(1.0);
+    let marker_advance = insets
+        .inline_list_marker
+        .as_ref()
+        .map_or(0.0, |marker| marker.advance);
+    let first_line_width = (body_width - insets.first_line_offset - marker_advance).max(1.0);
 
     let mut extent = line_filler::fill(line_filler::FillParams {
         space_shrink_limit,
         justify: attrs.and_then(|attrs| attrs.alignment.as_deref()) == Some("justify"),
         store,
         prepared: &prepared,
-        runs: &request.block.runs,
+        context: &context,
         spacing,
         body_width,
         first_line_width,
         default_font_size_pt: request.defaults.font_size,
         mark_font,
+        marker_ascent: marker_ascent(),
         compat: &request.compat,
         tabs: attrs.and_then(|a| a.tabs.as_deref()).unwrap_or(&[]),
+        default_tab_twips: if request.authoritative_shaping {
+            tabs::default_interval_twips(attrs.and_then(|a| a.default_tab_stop_twips))
+        } else {
+            tabs::DEFAULT_TAB_INTERVAL_TWIPS
+        },
         indent_left_px: insets.left,
-        first_line_offset_px: insets.first_line_offset,
+        first_line_offset_px: insets.first_line_offset + marker_advance,
         zones,
         paragraph_y_offset,
         authoritative_shaping: request.authoritative_shaping,
-        snap_pitch_px,
-        run_snaps: &run_snaps,
     })?;
-    if insets.marker_tab_overrun > 0.0
-        && let Some(line) = extent.lines.first_mut()
-    {
-        line.marker_tab_offset = Some(insets.marker_tab_overrun);
+    if let Some(line) = extent.lines.first_mut() {
+        if insets.marker_tab_overrun > 0.0 {
+            line.marker_tab_offset = Some(insets.marker_tab_overrun);
+        }
+        line.inline_list_marker = insets.inline_list_marker;
     }
     Ok(extent)
 }
@@ -507,36 +547,28 @@ struct LineInsets {
     right: f32,
     /// Offset of the first line's text from the left indent.
     first_line_offset: f32,
-    /// Width an inline (zero-hanging) list marker takes from the first line.
-    marker_inline_width: f32,
+    inline_list_marker: Option<InlineListMarker<f32>>,
     marker_tab_overrun: f32,
 }
 
 fn line_insets(
     store: &FontStore,
     request: &MeasureRequest<'_>,
+    max_width: f32,
 ) -> Result<LineInsets, MeasureError> {
     let attrs = request.block.attrs.as_ref();
     let indent = attrs.and_then(|a| a.indent.as_ref());
     let hanging = indent.and_then(|i| i.hanging).unwrap_or(0.0);
-    // Visible markers consume width only at zero hanging.
-    let marker_inline_width = match attrs {
-        Some(a) if hanging == 0.0 => list_marker::list_marker_inline_width(store, request, a)?,
-        _ => 0.0,
-    };
-    let visible_marker = attrs.is_some_and(|a| {
-        !a.list_marker_hidden
-            && a.list_marker
-                .as_ref()
-                .is_some_and(|marker| !marker.is_empty())
-    });
+    let inline_list_marker =
+        list_marker::measure_inline_list_marker(store, request, max_width, false)?;
+    let has_list_marker = attrs.and_then(list_marker::visible_marker).is_some();
     let marker_tab_overrun = match attrs {
-        Some(a) if visible_marker && hanging > 0.0 => {
+        Some(a) if has_list_marker && hanging > 0.0 => {
             list_marker::list_marker_tab_overrun(store, request, a)?
         }
         _ => 0.0,
     };
-    let first_line_offset = if visible_marker && hanging > 0.0 {
+    let first_line_offset = if has_list_marker && hanging > 0.0 {
         marker_tab_overrun
     } else {
         indent.and_then(|i| i.first_line).unwrap_or(0.0) - hanging
@@ -545,7 +577,7 @@ fn line_insets(
         left: indent.and_then(|i| i.left).unwrap_or(0.0),
         right: indent.and_then(|i| i.right).unwrap_or(0.0),
         first_line_offset,
-        marker_inline_width,
+        inline_list_marker,
         marker_tab_overrun,
     })
 }
@@ -577,13 +609,18 @@ pub fn min_content_width_typed(
     {
         return Ok(0.0);
     }
-    let insets = line_insets(store, request)?;
+    let insets = line_insets(store, request, f32::INFINITY)?;
     let prepared = prepare::prepare_runs(store, request)?;
     let (widest, first) = line_filler::unbreakable_spans(&prepared, runs);
-    Ok((insets.left
-        + insets.right
-        + widest.max(first + insets.first_line_offset + insets.marker_inline_width))
-    .max(0.0))
+    let marker_advance = insets
+        .inline_list_marker
+        .map_or(0.0, |marker| marker.advance);
+    Ok(
+        (insets.left
+            + insets.right
+            + widest.max(first + insets.first_line_offset + marker_advance))
+        .max(0.0),
+    )
 }
 
 /// JSON boundary: a [`MeasureInput`] envelope in, a serialized
@@ -612,6 +649,7 @@ fn zero_row() -> TypesetRowOut {
         segments: None,
         float_skip_before: None,
         marker_tab_offset: None,
+        inline_list_marker: None,
         run_advances: None,
         cluster_advances: None,
         bidi_slices: None,
@@ -625,6 +663,12 @@ fn is_whitespace_only(run: &RunIn) -> bool {
         None => true,
         Some(t) => t.chars().all(|c| c == '\u{00a0}' || c.is_whitespace()),
     }
+}
+
+/// Families whose run-less paragraphs, single-spaced with no document grid,
+/// Word sets at the height of a text line even below the empty-line floor.
+fn empty_line_skips_floor(family: &str) -> bool {
+    family.trim().eq_ignore_ascii_case("vijaya")
 }
 
 /// Head of the regular (`|0|0`) chain for `family` — the metrics source for
@@ -744,6 +788,42 @@ mod authoritative_tests {
         assert_eq!(extent.lines[0].descent, 6.0);
         assert_eq!(extent.lines[0].line_height, 16.0);
         assert_eq!(extent.total_height, 16.0);
+    }
+
+    #[test]
+    fn line_metric_experiments_measure_a_substitute_in_its_own_em() {
+        let mut store = FontStore::new();
+        let base = store
+            .register(include_bytes!("../../tests/fonts/NotoSansKR-Subset.otf").to_vec())
+            .unwrap();
+        let requested = crate::word_fonts::requested_line_metrics("Cambria").unwrap();
+        let view = store.register_substitute(base, requested).unwrap();
+        let mut input: MeasureInput = serde_json::from_value(serde_json::json!({
+            "block": {
+                "kind": "paragraph",
+                "runs": [{ "kind": "text", "text": "Cambria" }]
+            },
+            "maxWidth": 1000.0,
+            "fontChains": { "cambria|0|0": [view.to_u32()] },
+            "defaults": { "fontSize": 11.0, "fontFamily": "Cambria" }
+        }))
+        .unwrap();
+        input.compat.gdi_line_metrics = true;
+        input.compat.typo_line_spacing = true;
+        let flags = crate::word_metrics::CompatFlags {
+            gdi_line_metrics: true,
+            typo_line_spacing: true,
+            ..crate::word_metrics::CompatFlags::default()
+        };
+        let expected = crate::word_metrics::single_line_box(
+            store.metrics(view).unwrap(),
+            pt_to_px(11.0),
+            &flags,
+        );
+
+        let line = &measure_paragraph(&store, &input).unwrap().lines[0];
+        assert_eq!(line.ascent, expected.ascent);
+        assert_eq!(line.line_height, expected.height());
     }
 
     #[test]

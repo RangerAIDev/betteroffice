@@ -4,9 +4,14 @@
 compile_error!("betteroffice-docx-raster is server-side only");
 
 mod font;
+#[cfg(feature = "pdf")]
+mod pdf_raster;
 mod shadow;
 
 pub use font::{GlyphCache, measure_text};
+#[cfg(feature = "pdf")]
+#[doc(hidden)]
+pub use pdf_raster::PdfPictureRaster;
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
@@ -22,20 +27,22 @@ use docx_layout::display_list::{
     RevisionKind, ShapePathCommand, ShapePrimitive,
 };
 use docx_layout::skipped_effects::{PrimitiveAt, Region};
+use docx_layout::text_placement::FontSpecCache;
 use ooxml_raster::svg;
-use ooxml_raster::{encode_png, parse_css_color};
-use ooxml_text::{FontId, FontStore};
+use ooxml_raster::{
+    clip_dashed_polyline, clipped_dash_outline, encode_png, parse_css_color, stroke_path_length,
+};
+use ooxml_text::FontStore;
 use serde_json::{Number, Value};
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, IntRect, IntSize, LineCap, LineJoin,
-    LinearGradient, Mask, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, Point,
-    RadialGradient, Rect, SpreadMode, Stroke, StrokeDash, Transform,
+    LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient,
+    Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
-use font::{FontSpecCache, PaintContext};
+use font::PaintContext;
 
-/// Layout font chains keyed as `"<family lowercase>|<bold>|<italic>"`.
-pub type FontChains = HashMap<String, Vec<FontId>>;
+pub use docx_layout::text_placement::FontChains;
 
 /// Embedded image bytes keyed by display-list relationship ID.
 pub type ImageMap = HashMap<String, Vec<u8>>;
@@ -75,7 +82,8 @@ const MASK_BYTES_PER_PIXEL: u64 = 1;
 const CLIP_BYTES_PER_PIXEL: u64 = 5;
 // Keeps the affordable wave step count under f32 stagnation: raising the scratch
 // budget per pixel or lowering this turns `paint_wave`'s loop into a hang.
-const PATH_SEGMENT_BYTES: u64 = 40;
+#[doc(hidden)]
+pub const PATH_SEGMENT_BYTES: u64 = 40;
 const MAX_CACHED_CROP_MASKS: usize = 16;
 const MAX_CACHED_CROP_MASK_BYTES_PER_PIXEL: u64 = 8;
 const CLIP_SURFACE_SLACK: u64 = 4;
@@ -222,6 +230,8 @@ pub struct RenderedPage {
     pub skipped_images: usize,
     pub skipped_pictures: Vec<SkippedPicture>,
     pub skipped_effects: BTreeMap<String, usize>,
+    /// Stand-in faces drawn for requested families; filled by the facade.
+    pub substitutions: Vec<betteroffice_fonts::FontSubstitution>,
 }
 
 /// Renders one display-list page to deterministic PNG bytes.
@@ -290,6 +300,7 @@ pub fn render_page_cached_scaled(
         skipped_images: renderer.scratch.images.skipped,
         skipped_pictures: renderer.scratch.images.pictures,
         skipped_effects: renderer.scratch.skipped,
+        substitutions: Vec::new(),
     })
 }
 
@@ -369,6 +380,33 @@ impl PageBudget {
 
     fn charge_path(&mut self, segments: u64) -> Result<(), String> {
         self.charge_scratch(segments.saturating_mul(PATH_SEGMENT_BYTES))
+    }
+
+    fn charge_clipped_dash(
+        &mut self,
+        length: f32,
+        dash: &[f32],
+        mut phase: f32,
+    ) -> Result<(), String> {
+        if !length.is_finite() {
+            return self.charge_path(u64::MAX);
+        }
+        let mut remaining = f64::from(length);
+        for (index, &interval) in dash.iter().enumerate().cycle() {
+            if remaining <= 0.0 {
+                break;
+            }
+            if phase > interval || (phase == interval && interval > 0.0) {
+                phase -= interval;
+                continue;
+            }
+            if index.is_multiple_of(2) {
+                self.charge_path(1)?;
+            }
+            remaining -= f64::from(interval - phase);
+            phase = 0.0;
+        }
+        Ok(())
     }
 
     pub(crate) fn charge_glyphs(&mut self, glyphs: u64) -> Result<(), String> {
@@ -876,23 +914,43 @@ fn paint_shape<'k>(
         )?;
     }
     let stroked = shape_stroke(shape, opacity)?;
-    if let Some(dash) = stroked.as_ref().and_then(|stroked| stroked.dash.as_ref()) {
-        budget.charge_path(dash_segments(path_length(&path), dash))?;
+    let mut ends = Vec::new();
+    if let Some(stroked) = &stroked
+        && (stroked.head.is_some() || stroked.tail.is_some())
+        && let Some([start, next, previous, end]) = path_endpoints(&shape.geometry_path)?
+    {
+        let width = stroked.stroke.width;
+        ends.extend(
+            stroked
+                .head
+                .as_ref()
+                .and_then(|head| line_end_path(head, start, next, width)),
+        );
+        ends.extend(
+            stroked
+                .tail
+                .as_ref()
+                .and_then(|tail| line_end_path(tail, end, previous, width)),
+        );
+        budget.charge_path(ends.len() as u64)?;
     }
-    type Draw<'d> = Box<dyn Fn(&mut Pixmap, Transform, Option<&Mask>) + 'd>;
+    type Draw<'d> = Box<
+        dyn Fn(&mut Pixmap, Transform, Option<&Mask>, &mut PageBudget) -> Result<(), String> + 'd,
+    >;
     let mut parts: Vec<Draw<'_>> = Vec::new();
     if let (Some((source, _)), Some(draws)) = (&picture, &picture_draws) {
         let path = &path;
         parts.push(Box::new(
-            move |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>| {
+            move |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>, _| {
                 paint_picture_fill(target, path, source, draws, opacity, transform, mask);
+                Ok(())
             },
         ));
     }
     if failed_picture {
         let path = &path;
         parts.push(Box::new(
-            move |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>| {
+            move |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>, _| {
                 paint_picture_placeholder(
                     target,
                     path,
@@ -901,20 +959,79 @@ fn paint_shape<'k>(
                     mask,
                     opacity,
                 );
+                Ok(())
             },
         ));
     }
     if let Some(paint) = &fill {
         parts.push(Box::new(
-            |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>| {
+            |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>, _| {
                 target.fill_path(&path, paint, FillRule::Winding, transform, mask);
+                Ok(())
             },
         ));
     }
     if let Some(stroked) = &stroked {
         parts.push(Box::new(
-            |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>| {
+            |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>, budget| {
+                if let Some(dash) = &stroked.dash {
+                    let period = dash.iter().sum::<f32>();
+                    if let Some(fragments) = clip_dashed_polyline(
+                        &path,
+                        &stroked.stroke,
+                        transform,
+                        (target.width(), target.height()),
+                        f64::from(period),
+                    ) {
+                        budget.charge_scratch(
+                            (std::mem::size_of_val(dash.as_slice()) as u64)
+                                .saturating_mul(fragments.len() as u64),
+                        )?;
+                        for (fragment, phase) in &fragments {
+                            budget.charge_clipped_dash(
+                                stroke_path_length(fragment),
+                                dash,
+                                *phase % period,
+                            )?;
+                        }
+                        if let Some(outline) =
+                            clipped_dash_outline(fragments, dash, &stroked.stroke, transform)
+                        {
+                            target.fill_path(
+                                &outline,
+                                &stroked.paint,
+                                FillRule::Winding,
+                                transform,
+                                mask,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    budget.charge_path(dash_segments(stroke_path_length(&path), dash))?;
+                }
                 target.stroke_path(&path, &stroked.paint, &stroked.stroke, transform, mask);
+                Ok(())
+            },
+        ));
+    }
+    if let Some(stroked) = &stroked
+        && !ends.is_empty()
+    {
+        let ends = &ends;
+        let outline = Stroke {
+            dash: None,
+            ..stroked.stroke.clone()
+        };
+        parts.push(Box::new(
+            move |target: &mut Pixmap, transform: Transform, mask: Option<&Mask>, _| {
+                for (end, open) in ends {
+                    if *open {
+                        target.stroke_path(end, &stroked.paint, &outline, transform, mask);
+                    } else {
+                        target.fill_path(end, &stroked.paint, FillRule::Winding, transform, mask);
+                    }
+                }
+                Ok(())
             },
         ));
     }
@@ -942,10 +1059,11 @@ fn paint_shape<'k>(
                 &mut surface.pixmap,
                 surface.offset.pre_concat(transform),
                 None,
-            );
+                budget,
+            )?;
             shadow::composite_shadow(pixmap, mask, surface, &shadow);
         }
-        draw(pixmap, transform, mask);
+        draw(pixmap, transform, mask, budget)?;
     }
     Ok(())
 }
@@ -1508,6 +1626,109 @@ struct ShapeStroke {
     paint: Paint<'static>,
     stroke: Stroke,
     dash: Option<Vec<f32>>,
+    head: Option<LineEnd>,
+    tail: Option<LineEnd>,
+}
+
+/// An arrowhead, oval or diamond at one end of an open shape outline.
+#[derive(Clone)]
+struct LineEnd {
+    kind: String,
+    width: f32,
+    length: f32,
+}
+
+fn line_end(value: Option<&Value>) -> Result<Option<LineEnd>, String> {
+    let Some(object) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let object = object
+        .as_object()
+        .ok_or_else(|| "shape stroke line end must be an object".to_string())?;
+    ensure_keys(
+        object,
+        &["type", "width", "length"],
+        "shape stroke line end",
+    )?;
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("none");
+    if kind == "none" {
+        return Ok(None);
+    }
+    let scale = |key: &str, base: f32| match object.get(key).and_then(Value::as_str) {
+        Some("sm") => base * 0.75,
+        Some("lg") => base * 1.5,
+        _ => base,
+    };
+    Ok(Some(LineEnd {
+        kind: kind.to_owned(),
+        width: scale("width", 2.0),
+        length: scale("length", 4.0),
+    }))
+}
+
+fn path_endpoints(commands: &[ShapePathCommand]) -> Result<Option<[(f32, f32); 4]>, String> {
+    let mut points = Vec::new();
+    for command in commands {
+        let (x, y) = match command {
+            ShapePathCommand::Move { x, y } | ShapePathCommand::Line { x, y } => (x, y),
+            ShapePathCommand::Quad { cpx, cpy, x, y } => {
+                points.push((number_f32(cpx)?, number_f32(cpy)?));
+                (x, y)
+            }
+            ShapePathCommand::Cubic {
+                cp1x,
+                cp1y,
+                cp2x,
+                cp2y,
+                x,
+                y,
+            } => {
+                points.push((number_f32(cp1x)?, number_f32(cp1y)?));
+                points.push((number_f32(cp2x)?, number_f32(cp2y)?));
+                (x, y)
+            }
+            ShapePathCommand::Close => continue,
+        };
+        points.push((number_f32(x)?, number_f32(y)?));
+    }
+    points.dedup();
+    let count = points.len();
+    if count < 2 {
+        return Ok(None);
+    }
+    Ok(Some([
+        points[0],
+        points[1],
+        points[count - 2],
+        points[count - 1],
+    ]))
+}
+
+/// The path a line end fills, and whether an open `arrow` strokes it instead.
+fn line_end_path(
+    end: &LineEnd,
+    tip: (f32, f32),
+    toward: (f32, f32),
+    stroke_width: f32,
+) -> Option<(Path, bool)> {
+    let angle = (toward.1 - tip.1).atan2(toward.0 - tip.0);
+    let (sin, cos) = angle.sin_cos();
+    let length = stroke_width * end.length;
+    let half_width = stroke_width * end.width;
+    let base = (tip.0 + cos * length, tip.1 + sin * length);
+    let normal = (-sin * half_width, cos * half_width);
+    if end.kind == "oval" {
+        return PathBuilder::from_circle(tip.0, tip.1, half_width).map(|path| (path, false));
+    }
+    let mut builder = PathBuilder::new();
+    builder.move_to(tip.0, tip.1);
+    builder.line_to(base.0 + normal.0, base.1 + normal.1);
+    if end.kind == "diamond" {
+        builder.line_to(tip.0 + cos * length * 2.0, tip.1 + sin * length * 2.0);
+    }
+    builder.line_to(base.0 - normal.0, base.1 - normal.1);
+    builder.close();
+    builder.finish().map(|path| (path, end.kind == "arrow"))
 }
 
 fn shape_stroke(shape: &ShapePrimitive, opacity: f32) -> Result<Option<ShapeStroke>, String> {
@@ -1524,6 +1745,7 @@ fn shape_stroke(shape: &ShapePrimitive, opacity: f32) -> Result<Option<ShapeStro
         .and_then(|stroke| stroke.dash.as_deref());
     let mut custom_dash = None;
     let mut style = StrokeStyle::default();
+    let (mut head, mut tail) = (None, None);
     if let Some(value) = &shape.attrs.stroke_paint {
         let object = value
             .as_object()
@@ -1564,12 +1786,8 @@ fn shape_stroke(shape: &ShapePrimitive, opacity: f32) -> Result<Option<ShapeStro
         {
             return Err(format!("unsupported shape stroke alignment: {alignment}"));
         }
-        if object.get("headEnd").is_some_and(|value| !value.is_null()) {
-            return Err("unsupported shape stroke field: headEnd".to_string());
-        }
-        if object.get("tailEnd").is_some_and(|value| !value.is_null()) {
-            return Err("unsupported shape stroke field: tailEnd".to_string());
-        }
+        head = line_end(object.get("headEnd"))?;
+        tail = line_end(object.get("tailEnd"))?;
         if let Some(cap) = object.get("cap").and_then(Value::as_str) {
             style.cap = match cap {
                 "flat" => LineCap::Butt,
@@ -1618,6 +1836,8 @@ fn shape_stroke(shape: &ShapePrimitive, opacity: f32) -> Result<Option<ShapeStro
         paint,
         stroke,
         dash,
+        head,
+        tail,
     }))
 }
 
@@ -2828,6 +3048,30 @@ fn paint_image_revision(
     let Some(revision) = &image.attrs.revision else {
         return Ok(());
     };
+    if let Some(color) = revision.revision_color.as_deref() {
+        let (y, width) = match revision.kind {
+            RevisionKind::Ins => (frame.y + frame.h + 3.0, 1.0),
+            RevisionKind::Del => (frame.y + frame.h / 2.0, 2.0),
+            RevisionKind::Format => return Ok(()),
+        };
+        return stroke_segment(
+            pixmap,
+            Segment {
+                x1: frame.x,
+                y1: y,
+                x2: frame.x + frame.w,
+                y2: y,
+            },
+            width,
+            color,
+            None,
+            transform,
+            mask,
+            opacity,
+            StrokeStyle::default(),
+            budget,
+        );
+    }
     let color = match revision.kind {
         RevisionKind::Ins => "rgb(46, 125, 50)",
         RevisionKind::Del => "rgb(198, 40, 40)",
@@ -3012,45 +3256,6 @@ fn dash_segments(length: f32, dash: &[f32]) -> u64 {
         return 0;
     }
     count.min(u64::MAX as f64) as u64
-}
-
-/// An upper bound on the length a stroke walks, since a curve is no longer
-/// than the control polygon it is drawn from.
-fn path_length(path: &Path) -> f32 {
-    let mut total = 0.0;
-    let mut cursor = Point::zero();
-    let mut start = Point::zero();
-    let mut step = |from: Point, to: Point| {
-        total += (to.x - from.x).hypot(to.y - from.y);
-    };
-    for segment in path.segments() {
-        match segment {
-            PathSegment::MoveTo(point) => {
-                cursor = point;
-                start = point;
-            }
-            PathSegment::LineTo(point) => {
-                step(cursor, point);
-                cursor = point;
-            }
-            PathSegment::QuadTo(control, point) => {
-                step(cursor, control);
-                step(control, point);
-                cursor = point;
-            }
-            PathSegment::CubicTo(first, second, point) => {
-                step(cursor, first);
-                step(first, second);
-                step(second, point);
-                cursor = point;
-            }
-            PathSegment::Close => {
-                step(cursor, start);
-                cursor = start;
-            }
-        }
-    }
-    total
 }
 
 fn stroke_style(width: f32, dash: Option<&[f32]>, style: StrokeStyle) -> Result<Stroke, String> {
@@ -3920,6 +4125,125 @@ fn ensure_keys(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn overlapping_clipped_dashes_preserve_stroke_opacity() {
+        let scene: DisplayList = serde_json::from_value(json!({
+            "pages": [{
+                "pageIndex": 0, "width": 32, "height": 16,
+                "primitives": [{
+                    "kind": "shape", "x": 0, "y": 0, "w": 32, "h": 16,
+                    "geometryPath": [
+                        {"type": "move", "x": 8, "y": 8},
+                        {"type": "line", "x": 104, "y": 8},
+                        {"type": "line", "x": 8, "y": 8}
+                    ],
+                    "strokePaint": {"color": "#ff000080", "width": 4, "customDash": [2, 1]}
+                }]
+            }]
+        }))
+        .unwrap();
+        let png = render_png(
+            &scene,
+            0,
+            &RenderResources::new(&FontStore::new(), &FontChains::new(), &ImageMap::new()),
+        )
+        .unwrap();
+        let single = picture_pixel(&png, 10, 8);
+        assert!((126..=128).contains(&single[1]));
+        assert_eq!(picture_pixel(&png, 14, 8), single);
+        assert_eq!(picture_pixel(&png, 18, 8), single);
+    }
+
+    #[test]
+    fn off_page_dashed_connector_exports_with_its_original_dash_phase() {
+        let scene: DisplayList = serde_json::from_value(json!({
+            "pages": [{
+                "pageIndex": 0, "width": 192, "height": 160,
+                "primitives": [{
+                    "kind": "shape", "x": 32, "y": 24, "w": 96, "h": 96,
+                    "geometryPath": [
+                        {"type": "move", "x": 32, "y": 24},
+                        {"type": "line", "x": 96000032, "y": 24},
+                        {"type": "line", "x": 96000032, "y": 120},
+                        {"type": "line", "x": 128, "y": 120}
+                    ],
+                    "strokePaint": {"color": "#ff0000", "width": 4, "customDash": [2, 1]}
+                }]
+            }]
+        }))
+        .unwrap();
+        let png = render_png(
+            &scene,
+            0,
+            &RenderResources::new(&FontStore::new(), &FontChains::new(), &ImageMap::new()),
+        )
+        .unwrap();
+        assert_eq!(picture_pixel(&png, 160, 120), [255, 0, 0, 255]);
+        assert_eq!(picture_pixel(&png, 154, 120), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn shape_line_ends_point_back_along_the_outline() {
+        assert!(line_end(Some(&json!({"type": "none"}))).unwrap().is_none());
+        let end = line_end(Some(
+            &json!({"type": "triangle", "width": null, "length": "lg"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!((end.width, end.length), (2.0, 6.0));
+        let commands: Vec<ShapePathCommand> = serde_json::from_value(json!([
+            {"type": "move", "x": 0, "y": 0},
+            {"type": "line", "x": 10, "y": 0}
+        ]))
+        .unwrap();
+        let [start, next, previous, tip] = path_endpoints(&commands).unwrap().unwrap();
+        assert_eq!((start, next), ((0.0, 0.0), (10.0, 0.0)));
+        let (path, open) = line_end_path(&end, tip, previous, 2.0).unwrap();
+        assert!(!open);
+        let bounds = path.bounds();
+        for (actual, expected) in [
+            (bounds.left(), -2.0),
+            (bounds.right(), 10.0),
+            (bounds.top(), -4.0),
+            (bounds.bottom(), 4.0),
+        ] {
+            assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+        }
+        let arrow = line_end(Some(&json!({"type": "arrow"}))).unwrap().unwrap();
+        assert!(line_end_path(&arrow, tip, previous, 2.0).unwrap().1);
+    }
+
+    #[test]
+    fn connector_line_ends_follow_the_first_and_last_nonzero_tangents() {
+        for (preset, commands, expected) in [
+            (
+                "bentConnector2",
+                json!([
+                    {"type": "move", "x": 0, "y": 0},
+                    {"type": "line", "x": 100, "y": 0},
+                    {"type": "line", "x": 100, "y": 0}
+                ]),
+                [(0.0, 0.0), (100.0, 0.0), (0.0, 0.0), (100.0, 0.0)],
+            ),
+            (
+                "curvedConnector2",
+                json!([
+                    {"type": "move", "x": 0, "y": 0},
+                    {"type": "cubic", "cp1x": 50, "cp1y": 0, "cp2x": 100, "cp2y": 40,
+                        "x": 100, "y": 80}
+                ]),
+                [(0.0, 0.0), (50.0, 0.0), (100.0, 40.0), (100.0, 80.0)],
+            ),
+        ] {
+            let commands: Vec<ShapePathCommand> = serde_json::from_value(commands).unwrap();
+            assert_eq!(
+                path_endpoints(&commands).unwrap(),
+                Some(expected),
+                "{preset}"
+            );
+        }
+    }
 
     fn picture_scene(references: &[&str]) -> DisplayList {
         let primitives: Vec<Value> = references

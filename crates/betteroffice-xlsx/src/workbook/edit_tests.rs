@@ -1610,8 +1610,7 @@ fn preserved_state_snapshots_copy_on_write() {
     original.remove(0);
     assert_eq!(original.shared_string_cells[1], expected[1]);
     original.resize(3);
-    original.forget_shared_strings();
-    assert!(original.shared_string_cells.iter().all(BTreeMap::is_empty));
+    assert!(original.shared_string_cells[2].is_empty());
     assert_eq!(*snapshot.shared_string_cells, expected);
 }
 
@@ -1677,6 +1676,7 @@ fn moved_tables_recover_after_move_undo_and_redo() {
             header_rows: 1,
             totals_rows: 0,
             columns: vec!["Value".into()],
+            style: Vec::new(),
         });
         model.defined_names.push(DefinedName {
             name: "LocalValue".into(),

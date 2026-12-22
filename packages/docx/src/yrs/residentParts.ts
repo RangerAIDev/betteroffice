@@ -85,11 +85,25 @@ export function resolvePart(engine: ResidentEngineSession, target: DocxPartTarge
   }
   const variant = partVariant(engine, target, props);
   if (!variant) return null;
-  const refs = target.kind === 'header' ? props.headerReferences : props.footerReferences;
-  const ref = refs?.find(ref => ref.type === variant);
-  if (!ref) return null;
-  const story = engine.partStory(ref.rId);
-  return engine.geometryReader.hasStory(story) ? { ...target, variant, story } : null;
+  const key = target.kind === 'header' ? 'headerReferences' : 'footerReferences';
+  const missing = new Set<string>();
+  const find = (current: SectionProperties) => {
+    for (const ref of current[key] ?? []) {
+      if (ref.type !== variant || missing.has(ref.rId)) continue;
+      const story = engine.partStory(ref.rId);
+      if (engine.geometryReader.hasStory(story)) return { ...target, variant, story };
+      missing.add(ref.rId);
+    }
+  };
+  const own = find(props);
+  if (own) return own;
+  if (!props[key]?.some(ref => ref.type === variant)) return null;
+  const sections = document.package.document.sections ?? [];
+  for (let i = sections.findIndex(entry => entry.properties === props) - 1; i >= 0; i--) {
+    const inherited = find(sections[i]!.properties);
+    if (inherited) return inherited;
+  }
+  return null;
 }
 
 export function ensurePartDocument(engine: ResidentEngineSession, target: DocxPartTarget): Document | null {
@@ -146,10 +160,18 @@ export function removePartDocument(engine: ResidentEngineSession, target: DocxPa
 
 export function readPartGeometry(engine: ResidentEngineSession, frame: RetainedFrame): ResidentPartGeometry[] {
   const result: ResidentPartGeometry[] = [];
+  let aliases: ReadonlyMap<string, string> | undefined;
+  const partStory = (id: string) => {
+    if (!engine.geometryReader.headerFooterAliases) return engine.partStory(id);
+    aliases ??= engine.geometryReader.headerFooterAliases();
+    return `hf:${aliases.get(id) ?? id}`;
+  };
   for (const page of frame.pages) {
     if (page.page.unbuilt) continue;
-    for (const part of [page.page.header, page.page.footer]) if (part) result.push({ kind: part.kind, story: engine.partStory(part.rId),
-      pageIndex: page.pageIndex, pageId: page.pageId.toString(), x: 0, y: part.y, width: page.page.width, height: part.height });
+    for (const part of [page.page.header, page.page.footer]) if (part) {
+      result.push({ kind: part.kind, story: partStory(part.rId),
+        pageIndex: page.pageIndex, pageId: page.pageId.toString(), x: 0, y: part.y, width: page.page.width, height: part.height });
+    }
     for (const area of page.page.noteAreas ?? []) for (const id of area.noteIds ?? area.notes?.flatMap(note => note.id === undefined ? [] : [note.id]) ?? []) result.push({ kind: area.kind ?? 'footnote',
       story: `${area.kind === 'endnote' ? 'en' : 'fn'}:${id}`, pageIndex: page.pageIndex, pageId: page.pageId.toString(),
       x: area.x ?? 0, y: area.y ?? 0, width: area.width ?? page.page.width, height: area.height ?? 0 });

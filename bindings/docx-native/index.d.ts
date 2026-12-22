@@ -35,6 +35,7 @@ export declare class EditSession {
   reset_frame_base(): void
   build_display_list_json(input: string): string
   renderPngTarget(displayListJson: string, targetJson: string, optionsJson: string): Uint8Array
+  exportPdf(displayListJson: string, optionsJson: string): PdfExportReport
   renderPngTargetReport(displayListJson: string, targetJson: string, optionsJson: string): PngTargetReport
   build_display_list_frame(input: string, expectedFrameEpoch: number): Uint8Array
   set_display_window(start: number, end: number): void
@@ -67,14 +68,17 @@ export declare class EditSession {
   display_range_rects_on_pages_json(from: number, to: number, firstPage: number, lastPage: number): string
   display_range_rects_region_json(region: string, partId: string, from: number, to: number): string
   display_range_rects_batch(region: string, partId: string, ranges: Float64Array): Float64Array
-  outline_glyph_json(fontId: number, glyphId: number): string
-  echo_glyph_set_json(fontId: number, size: number, kern: boolean, alphabet: string): string
+  outline_glyph_json(fontId: number, glyphId: number, syntheticBold?: boolean | undefined | null): string
+  echo_faces_json(position: number, alphabet: string, lineStart: number, lineEnd: number): string | undefined
+  echo_glyph_set_json(fontId: number, size: number, kern: boolean, alphabet: string, language?: string | undefined | null, known?: number | undefined | null): string
   accept_change(targetJson: string): string
   add_comment(rangesJson: string, author: string, date: string, bodyJson: string): string
   add_undo_boundary(): void
   apply_edits_json(request: string): string
   apply_host_update(update: Uint8Array): void
   apply_local_update(update: Uint8Array): void
+  /** @internal */
+  apply_local_update_with_provenance(update: Uint8Array, sidecar: Uint8Array): void
   apply_paragraph_style(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, styleId: string, authorName?: string | undefined | null, authorDate?: string | undefined | null): void
   apply_raw_ops(story: string, opsJson: string): void
   apply_seed_raw_ops(story: string, opsJson: string): void
@@ -84,6 +88,8 @@ export declare class EditSession {
   begin_opening(generation?: string | undefined | null): void
   begin_shared_reads(): void
   bootstrap_peer(state: Uint8Array, metadata: Uint8Array, source?: Uint8Array | undefined | null): void
+  /** @internal */
+  bootstrap_peer_with_provenance(state: Uint8Array, metadata: Uint8Array, source: Uint8Array | undefined | null, sidecar: Uint8Array): void
   can_redo(): boolean
   can_undo(): boolean
   cell_selection(): string
@@ -105,8 +111,11 @@ export declare class EditSession {
   document_properties_json(): string
   drain_update_event(): Uint8Array
   edit_text_resident(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, text?: string | undefined | null): string
+  edit_text_resident_marked(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, text: string, deltaJson: string): string | undefined
   encode_diff_chunks(remoteStateVector: Uint8Array, maxChunkBytes: number): Array<any>
   encode_diff(remoteStateVector: Uint8Array): Uint8Array
+  /** @internal */
+  encode_edit_provenance_for_transfer(bytes: Uint8Array, base?: Uint8Array | undefined | null): Uint8Array
   encode_peer_metadata(): Uint8Array
   encode_state(): Uint8Array
   encode_state_vector(): Uint8Array
@@ -124,6 +133,8 @@ export declare class EditSession {
   format_range(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, deltaJson: string, authorName?: string | undefined | null, authorDate?: string | undefined | null): string
   format_text_target_json(targetJson: string, deltaJson: string): string
   geometry_position_outline_json(root: string): string
+  /** @internal */
+  has_live_comment_anchor(commentId: string): boolean
   has_pending_update(): boolean
   has_story(story: string): boolean
   header_footer_aliases_json(): string
@@ -168,7 +179,10 @@ export declare class EditSession {
   paragraph_identities(): string
   prime_save_seed_states(paragraphs: number, inflated: number): boolean
   prime_save_seed_states_slice(paragraphs: number, inflated: number, maxBytes: number): number
+  prime_last_slice_cost(): number
   paragraph_save_plan(): string
+  /** @internal */
+  paragraph_save_plan_with_local_provenance(): string
   paragraph_spans(story: string): string
   paragraph_unit(story: string, paraId: string): number
   paragraphs(story: string): string
@@ -188,6 +202,7 @@ export declare class EditSession {
   resolve_comment(commentId: string): string
   resolve_encoded_selection(story: string, anchor: Uint8Array, head: Uint8Array): string
   resolve_paragraph_anchor(anchorJson: string): string
+  resolve_raw_marks(): string
   resolve_sticky_position(story: string, position: Uint8Array): string
   revision_ids_at(story: string, paraId: string, offset: number): string
   revision_stamps_json(idsJson: string): string
@@ -217,6 +232,11 @@ export declare class EditSession {
   lists_need_numbering(): boolean
   numbering_part_path(document: string, relationships?: string | undefined | null): string
   patch_numbering_parts(document: string, part: string, numbering: string | undefined | null, contentTypes: string, relationships?: string | undefined | null): string | undefined
+  ensure_list_definition(story: string, paraId: string, kind: string): string
+  ensure_list_definition_after(story: string, paraId: string, kind: string, lead?: string | undefined | null): string
+  paragraph_style_numbers(story: string, paraId: string): boolean | undefined
+  created_list_definitions_json(): string
+  list_definition_keys_in_use_json(): string
   set_document_property(key: string, json: string): boolean
   set_header_footer_aliases(json: string): void
   set_hyperlink(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, hyperlinkJson: string, authorName?: string | undefined | null, authorDate?: string | undefined | null): void
@@ -252,6 +272,10 @@ export declare class EditSession {
   story_segment_unit_digests(story: string): string
   story_segment_units(story: string, units: Uint32Array): string
   story_segments(story: string): string
+  /** @internal */
+  paragraph_segments(story: string, paraId: string): string
+  /** @internal */
+  work_counts(): string
   table_payload(story: string, tableIndex: number): string | undefined
   toggle_mark(story: string, startPara: string, startOffset: number, endPara: string, endOffset: number, markJson: string, authorName?: string | undefined | null, authorDate?: string | undefined | null): string
   track_undo(): void
@@ -301,6 +325,12 @@ export declare function export_docx_markdown_json(bytes: Uint8Array, options: st
 
 export declare function export_docx_structured_json(bytes: Uint8Array, options: string): string
 
+/**
+ * The digest the writer compares a complex field's `sourceRunDigest` with, or `undefined` when
+ * `field_json` is not a complex field.
+ */
+export declare function field_run_digest(fieldJson: string): string | undefined
+
 export declare function find_docx_content_controls_json(bytes: Uint8Array, query: string, options: string): string
 
 export declare function font_preflight(bytes: Uint8Array): string
@@ -321,7 +351,7 @@ export declare function measure_paragraph_json(input: string): string
 
 export declare function open_display_list(displayList: string): number
 
-export declare function outline_glyph_json(fontId: number, glyphId: number): string
+export declare function outline_glyph_json(fontId: number, glyphId: number, syntheticBold?: boolean | undefined | null): string
 
 export declare function paragraphPatchWriterVersion(): number
 
@@ -344,6 +374,17 @@ export declare function parse_docx_s8(data: Uint8Array): string
 export declare function parse_docx_s9(data: Uint8Array, optionsJson: string): string
 
 export declare function parse_relationships_xml(xml: Uint8Array, partPath: string): string
+
+export interface PdfExportReport {
+  bytes: Buffer
+  warnings: Array<PdfWarningReport>
+}
+
+export interface PdfWarningReport {
+  page: number | null
+  kind: string
+  name: string | null
+}
 
 export interface PngPictureReport {
   id: string

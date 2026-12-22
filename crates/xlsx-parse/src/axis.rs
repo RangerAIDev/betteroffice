@@ -5,10 +5,11 @@ use std::ops::Range;
 use xlsx_model::addr::{MAX_COLS, MAX_ROWS};
 
 /// A monotone partial map from source index to current index on one axis.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct AxisMap {
     segments: Vec<Segment>,
     limit: u32,
+    evicted: Vec<Range<u32>>,
 }
 
 /// `len` consecutive source indices from `source` that now start at `current`.
@@ -17,6 +18,13 @@ struct Segment {
     source: u32,
     len: u32,
     current: u32,
+}
+
+impl PartialEq for AxisMap {
+    /// Compares the coordinate projection stored in recovery checkpoints.
+    fn eq(&self, other: &Self) -> bool {
+        self.limit == other.limit && self.segments == other.segments
+    }
 }
 
 impl AxisMap {
@@ -28,6 +36,7 @@ impl AxisMap {
                 current: 0,
             }],
             limit,
+            evicted: Vec::new(),
         }
     }
 
@@ -38,6 +47,23 @@ impl AxisMap {
                 len: self.limit,
                 current: 0,
             }]
+    }
+
+    /// Whether source order survives: only inserts and deletes, no track move.
+    pub(crate) fn is_monotone(&self) -> bool {
+        self.segments
+            .windows(2)
+            .all(|pair| pair[0].current + pair[0].len <= pair[1].current)
+    }
+
+    /// Whether an insert pushed any of these source tracks off the sheet.
+    pub(crate) fn has_evicted(&self, source: Range<u32>) -> bool {
+        let first = self
+            .evicted
+            .partition_point(|range| range.end <= source.start);
+        self.evicted
+            .get(first)
+            .is_some_and(|range| range.start < source.end)
     }
 
     /// Current index of a source index; `None` when deleted or past the limit.
@@ -62,11 +88,12 @@ impl AxisMap {
 
     /// The source index of a current index; `None` for an inserted one.
     pub fn source(&self, current: u32) -> Option<u32> {
-        let index = self
-            .segments
-            .partition_point(|segment| segment.current + segment.len <= current);
-        let segment = self.segments.get(index)?;
-        (current >= segment.current).then(|| segment.source + (current - segment.current))
+        // a move keeps the segments ordered by source, not by current, so the
+        // current index is searched rather than binary-partitioned
+        self.segments.iter().find_map(|segment| {
+            (current >= segment.current && current < segment.current + segment.len)
+                .then(|| segment.source + (current - segment.current))
+        })
     }
 
     /// Current spans of a source span, in order; gaps stay split.
@@ -107,37 +134,50 @@ impl AxisMap {
     /// Records `count` indices inserted at current index `at`.
     pub fn insert(&mut self, at: u32, count: u32) {
         let mut segments = Vec::with_capacity(self.segments.len() + 1);
+        let mut evicted = std::mem::take(&mut self.evicted);
+        let mut push = |segment: Segment| {
+            let kept = segment.len.min(self.limit.saturating_sub(segment.current));
+            if kept < segment.len {
+                Self::record_eviction(
+                    &mut evicted,
+                    segment.source + kept..segment.source + segment.len,
+                );
+            }
+            self.push(&mut segments, segment);
+        };
         for segment in &self.segments {
             if segment.current + segment.len <= at {
-                self.push(&mut segments, *segment);
+                push(*segment);
             } else if segment.current >= at {
-                self.push(
-                    &mut segments,
-                    Segment {
-                        current: segment.current.saturating_add(count),
-                        ..*segment
-                    },
-                );
+                push(Segment {
+                    current: segment.current.saturating_add(count),
+                    ..*segment
+                });
             } else {
                 let head = at - segment.current;
-                self.push(
-                    &mut segments,
-                    Segment {
-                        len: head,
-                        ..*segment
-                    },
-                );
-                self.push(
-                    &mut segments,
-                    Segment {
-                        source: segment.source + head,
-                        len: segment.len - head,
-                        current: at.saturating_add(count),
-                    },
-                );
+                push(Segment {
+                    len: head,
+                    ..*segment
+                });
+                push(Segment {
+                    source: segment.source + head,
+                    len: segment.len - head,
+                    current: at.saturating_add(count),
+                });
             }
         }
         self.segments = segments;
+        self.evicted = evicted;
+    }
+
+    fn record_eviction(evicted: &mut Vec<Range<u32>>, mut source: Range<u32>) {
+        let first = evicted.partition_point(|range| range.end < source.start);
+        let count = evicted[first..].partition_point(|range| range.start <= source.end);
+        if count > 0 {
+            source.start = source.start.min(evicted[first].start);
+            source.end = source.end.max(evicted[first + count - 1].end);
+        }
+        evicted.splice(first..first + count, [source]);
     }
 
     /// Records `count` indices deleted from current index `at`.
@@ -181,6 +221,70 @@ impl AxisMap {
                     },
                 );
             }
+        }
+        self.segments = segments;
+    }
+
+    /// Records `count` indices moved from current index `at` to the gap at
+    /// `before` (a permutation, not a shift, so the map is no longer monotone).
+    /// Both indices are current coordinates, as every other edit takes them.
+    pub fn move_block(&mut self, at: u32, count: u32, before: u32) {
+        let end = at.saturating_add(count);
+        if count == 0 || (before >= at && before <= end) {
+            return;
+        }
+        let target = if before > end { before - count } else { before };
+        let permuted = |current: u32| {
+            if current >= at && current < end {
+                target + (current - at)
+            } else if before > end && current >= end && current < before {
+                current - count
+            } else if before < at && current >= before && current < at {
+                current + count
+            } else {
+                current
+            }
+        };
+        // split every segment against the three current intervals the move
+        // distinguishes, then reorder the pieces by source: the map stays
+        // searchable by source and every lookup finds its permuted position
+        let bounds = [at, end, before];
+        let mut pieces: Vec<(u32, u32, u32)> = Vec::new();
+        for segment in &self.segments {
+            let segment_start = segment.current;
+            let segment_end = segment.current + segment.len;
+            let mut cuts = vec![segment_start, segment_end];
+            cuts.extend(
+                bounds
+                    .into_iter()
+                    .filter(|b| *b > segment_start && *b < segment_end),
+            );
+            cuts.sort_unstable();
+            cuts.dedup();
+            for window in cuts.windows(2) {
+                let (start, stop) = (window[0], window[1]);
+                if start >= stop {
+                    continue;
+                }
+                let source = segment.source + (start - segment.current);
+                let current = permuted(start);
+                let len = stop - start;
+                if current < self.limit {
+                    pieces.push((source, len.min(self.limit - current), current));
+                }
+            }
+        }
+        pieces.sort_unstable_by_key(|(source, _, _)| *source);
+        let mut segments = Vec::with_capacity(pieces.len());
+        for (source, len, current) in pieces {
+            self.push(
+                &mut segments,
+                Segment {
+                    source,
+                    len,
+                    current,
+                },
+            );
         }
         self.segments = segments;
     }
@@ -242,6 +346,52 @@ mod tests {
         assert_eq!(map.source(4), None);
         assert_eq!(map.source(5), Some(3));
         assert!(!map.is_identity());
+        assert!(map.is_monotone());
+    }
+
+    #[test]
+    fn a_moved_block_permutes_both_axes_and_round_trips() {
+        let mut map = AxisMap::identity(10);
+        map.move_block(1, 2, 5);
+        // 1,2 step over nothing: they land in the gap before 5, and 3,4 close up
+        assert_eq!(map.current(0), Some(0));
+        assert_eq!(map.current(1), Some(3));
+        assert_eq!(map.current(2), Some(4));
+        assert_eq!(map.current(3), Some(1));
+        assert_eq!(map.current(4), Some(2));
+        assert_eq!(map.current(5), Some(5));
+        assert_eq!(map.source(3), Some(1));
+        assert_eq!(map.source(1), Some(3));
+        assert!(!map.is_identity());
+        assert!(!map.is_monotone());
+    }
+
+    #[test]
+    fn a_block_moved_earlier_lands_before_the_tracks_it_passed() {
+        let mut map = AxisMap::identity(10);
+        map.move_block(6, 2, 1);
+        assert_eq!(map.current(1), Some(3));
+        assert_eq!(map.current(5), Some(7));
+        assert_eq!(map.current(6), Some(1));
+        assert_eq!(map.current(7), Some(2));
+        assert_eq!(map.current(8), Some(8));
+        assert_eq!(map.source(1), Some(6));
+        assert_eq!(map.source(7), Some(5));
+    }
+
+    #[test]
+    fn a_move_after_an_insert_permutes_current_positions_not_source_ones() {
+        let mut map = AxisMap::identity(10);
+        map.insert(1, 1);
+        // B moved to column C by the insert; moving A after D puts it on D and
+        // closes the columns between, so B lands back on B
+        assert_eq!(map.current(1), Some(2));
+        map.move_block(0, 1, 4);
+        assert_eq!(map.current(0), Some(3));
+        assert_eq!(map.current(1), Some(1));
+        assert_eq!(map.current(2), Some(2));
+        assert_eq!(map.source(3), Some(0));
+        assert_eq!(map.source(1), Some(1));
     }
 
     #[test]

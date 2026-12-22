@@ -1195,7 +1195,7 @@ test('d2d_legacy_input_regression', async ({ page }) => {
   expect(await page.evaluate(() => window.__docxPeerlessInput.mainInstances)).toBeGreaterThan(0);
 });
 
-test('d2d_composition_event_orders_commit_once', async ({ page }) => {
+test('d2d_composition_steps_type_the_document_and_event_orders_commit_once', async ({ page }) => {
   await open(page);
   const input = await focusDocument(page);
   for (const order of ['end-beforeinput-input', 'beforeinput-end-input', 'input-end-beforeinput']) {
@@ -1216,7 +1216,9 @@ test('d2d_composition_event_orders_commit_once', async ({ page }) => {
         }));
       }
     });
-    expect((await commandsSince(page, start)).map((command) => command.kind)).toEqual(['insertText']);
+    expect((await commandsSince(page, start)).map((command) => [command.kind, command.payload]) as unknown[]).toEqual([
+      ['insertText', { text: 'P' }], ['replaceSelection', { text: 'か' }], ['insertText', { text: 'かな', replaceBefore: 'か' }],
+    ]);
     await page.evaluate(() => window.__docxPeerlessInput.releaseAcks());
     await settled(page);
     await expect(input).toHaveValue('かな');
@@ -1235,25 +1237,26 @@ test('d2d_composition_event_orders_commit_once', async ({ page }) => {
       }, source);
       if (source === 'end') ended = true;
       if (ended) {
-        await expect.poll(async () => (await commandsSince(page, start)).length).toBe(2);
+        await expect.poll(async () => (await commandsSince(page, start)).length).toBe(4);
       }
       await paintTurns(page);
-      expect((await commandsSince(page, start)).map((command) => command.kind)).toEqual(
-        ended ? ['insertText', 'replaceSelection'] : ['insertText']
-      );
+      expect((await commandsSince(page, start)).length).toBe(ended ? 4 : 3);
     }
-    await expect.poll(async () => (await commandsSince(page, start)).length).toBe(2);
+    await expect.poll(async () => (await commandsSince(page, start)).length).toBe(4);
     await settled(page);
     const commands = await commandsSince(page, start);
-    expect(commands.map((command) => command.kind)).toEqual(['insertText', 'replaceSelection']);
-    expect(commands[1]!.payload).toEqual({ text: '漢字' });
+    expect(commands.map((command) => command.kind)).toEqual(['insertText', 'replaceSelection', 'insertText', 'insertText']);
+    expect(commands[3]!.payload).toEqual({ text: '漢字', replaceBefore: 'かな' });
+    expect(new Set(commands.slice(1).map((command) => command.inputTime)).size).toBe(1);
     const sent = await page.evaluate((start) => window.__docxPeerlessInput.commands.slice(start), start);
-    const insert = sent.findIndex((command) => command.seq === commands[0]!.seq);
-    const commit = sent.findIndex((command) => command.seq === commands[1]!.seq);
-    expect(sent.slice(insert + 1, commit).map((command) => command.kind)).toEqual(
-      Array(commit - insert - 1).fill('setFontEnvironment')
-    );
-    expect(commands[1]!.afterSeq).toBe(sent[commit - 1]!.seq);
+    for (let index = 1; index < commands.length; index += 1) {
+      const previous = sent.findIndex((command) => command.seq === commands[index - 1]!.seq);
+      const step = sent.findIndex((command) => command.seq === commands[index]!.seq);
+      expect(sent.slice(previous + 1, step).map((command) => command.kind)).toEqual(
+        Array(step - previous - 1).fill('setFontEnvironment')
+      );
+      expect(commands[index]!.afterSeq).toBe(sent[step - 1]!.seq);
+    }
   }
   expect(await savedText(page)).toBe('P漢字'.repeat(3) + 'abcd');
 });
@@ -1508,3 +1511,52 @@ test(`viewport-first ${feature} open paints later pages after certified geometry
   await expect.poll(() => later.evaluate((element) => (element as HTMLCanvasElement).width)).toBeGreaterThan(0);
 });
 }
+
+async function checklistBytes() {
+  const zip = await JSZip.loadAsync(await documentBytes());
+  const xml = await zip.file('word/document.xml')!.async('string');
+  const checkbox = (id: number) => `<w:sdt><w:sdtPr><w:id w:val="${id}"/><w:alias w:val="Done"/>` +
+    '<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>';
+  zip.file('word/document.xml', xml
+    .replace('<w:document ', '<w:document xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ')
+    .replace('<w:p><w:r><w:t>abcd</w:t></w:r></w:p>',
+      `<w:p>${checkbox(1)}<w:r><w:t>Item one</w:t></w:r></w:p><w:p>${checkbox(2)}<w:r><w:t>Item two</w:t></w:r></w:p>`));
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function workerFocus(page: Page) {
+  return page.evaluate(() => {
+    const probe = window.__docxPeerlessInput;
+    return ([...probe.acks].reverse().find((ack) => ack.selection)?.selection ?? probe.initial?.selection)?.focus;
+  });
+}
+
+async function savedParagraphs(page: Page) {
+  const xml = await savedXml(page);
+  return page.evaluate((xml) => Array.from(
+    new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagNameNS('*', 'p')
+  ).map((paragraph) => Array.from(paragraph.getElementsByTagNameNS('*', 't')).map((node) => node.textContent ?? '').join('')), xml);
+}
+
+test('worker click beside the checkbox of checklist line 2 types into paragraph 2 before the control', async ({ page }) => {
+  await open(page, true, null, 1, await checklistBytes());
+  const input = await focusDocument(page);
+  const first = (await workerFocus(page))!.paraId;
+  const checkbox = page.locator('[data-worker-control]').getByRole('checkbox', { name: 'Done', exact: true }).nth(1);
+  const box = (await checkbox.boundingBox())!;
+  await page.mouse.click(box.x - 12, box.y + box.height / 2);
+  await settled(page);
+  const focus = (await workerFocus(page))!;
+  expect(focus.paraId).not.toBe(first);
+  expect(focus.offset).toBe(0);
+  await beforeinput(input, 'Z');
+  await settled(page);
+  expect(await savedParagraphs(page)).toEqual(['☐Item one', 'Z☐Item two']);
+});
+
+test('today: Ctrl+Home before a leading checkbox control has no caret rectangle', async ({ page }) => {
+  await open(page, true, null, 1, await checklistBytes());
+  await focusDocument(page);
+  expect(await workerFocus(page)).toMatchObject({ offset: 0 });
+  await expect(page.locator('[data-docx-worker-editor] [data-docx-caret]')).toHaveCount(0);
+});

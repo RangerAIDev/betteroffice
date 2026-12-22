@@ -6,6 +6,7 @@ use xlsx_model::styles::{
 };
 use xlsx_model::{
     AnchorCell, AutoFilter, ChartRefKind, ConditionalFormatRule, DifferentialFormat, RunUnderline,
+    TableStyleElement, TableStyleElementType,
 };
 
 use crate::snapshot::growth::Growth;
@@ -42,7 +43,7 @@ pub(crate) trait Codec: Sized + Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct CalculationSettings(pub DateSystem, pub Option<bool>);
+pub(crate) struct CalculationSettings(pub DateSystem, pub Option<bool>, pub bool);
 
 impl Codec for CalculationSettings {
     fn write(&self, w: &mut Writer) {
@@ -50,22 +51,24 @@ impl Codec for CalculationSettings {
             DateSystem::V1900 => 0,
             DateSystem::V1904 => 1,
         };
-        w.u8(date | if self.1 == Some(false) { 2 } else { 0 });
+        let precision = if self.1 == Some(false) { 2 } else { 0 };
+        let iterate = if self.2 { 4 } else { 0 };
+        w.u8(date | precision | iterate);
     }
 
     fn read(r: &mut Reader<'_>) -> SnapshotResult<Self> {
         let settings = r.u8()?;
-        let precision = match settings {
-            0 | 1 => None,
-            2 | 3 => Some(false),
-            _ => return Err(SnapshotError::new("invalid snapshot calculation settings")),
-        };
+        if settings > 7 {
+            return Err(SnapshotError::new("invalid snapshot calculation settings"));
+        }
         let date = if settings & 1 == 0 {
             DateSystem::V1900
         } else {
             DateSystem::V1904
         };
-        Ok(Self(date, precision))
+        let precision = (settings & 2 != 0).then_some(false);
+        let iterate = settings & 4 != 0;
+        Ok(Self(date, precision, iterate))
     }
 }
 
@@ -1053,7 +1056,21 @@ struct_codec!(Table {
     header_rows,
     totals_rows,
     columns
+}; style = Vec::new());
+enum_codec!(TableStyleElementType {
+    WholeTable = 0, FirstColumnStripe = 1, SecondColumnStripe = 2, FirstRowStripe = 3,
+    SecondRowStripe = 4, LastColumn = 5, FirstColumn = 6, HeaderRow = 7, TotalRow = 8,
+    FirstHeaderCell = 9, LastHeaderCell = 10, FirstTotalCell = 11, LastTotalCell = 12,
 });
+struct_codec!(TableStyleElement { kind, size, format });
+
+/// A table as a `STYLED_TABLE_TAG` record lays it out: its `Table` record,
+/// then its style.
+pub(crate) type StyledTable = (Table, Vec<TableStyleElement>);
+
+pub(crate) fn styled_table((table, style): StyledTable) -> Table {
+    Table { style, ..table }
+}
 struct_codec!(Hyperlink {
     range,
     external_target,
@@ -1067,7 +1084,7 @@ struct_codec!(SheetFormat {
     zero_height,
     default_col_width,
     base_col_width
-});
+}; hide_gridlines = false);
 
 /// `SheetFormat` as laid out before column defaults, which it reads as absent.
 pub(super) struct LegacyFormat {
@@ -1656,8 +1673,14 @@ const CHART_XML_TAG: usize = 27;
 /// Tags a format section record that carries column defaults; a record
 /// tagged with the section itself predates them.
 const SIZED_FORMAT_TAG: usize = 28;
+/// Tags a format section record, laid out as one tagged `SIZED_FORMAT_TAG`,
+/// whose sheet hides its gridlines.
+const GRIDLESS_FORMAT_TAG: usize = 29;
 const FILL_RECORD: usize = 18;
 const BORDER_RECORD: usize = 19;
+/// Tags a table section record that carries the table's style; a record
+/// tagged with the section itself predates it.
+const STYLED_TABLE_TAG: usize = 30;
 
 fn base_section(tag: usize) -> usize {
     match tag {
@@ -1667,7 +1690,8 @@ fn base_section(tag: usize) -> usize {
         21 => ROW_STYLE_SECTION,
         XF_V2_TAG => XF_SECTION,
         CHART_XML_TAG => 7,
-        SIZED_FORMAT_TAG => 4,
+        STYLED_TABLE_TAG => 16,
+        SIZED_FORMAT_TAG | GRIDLESS_FORMAT_TAG => 4,
         FILL_RECORD => 11,
         BORDER_RECORD => 12,
         tag if tag <= RELEASED_BASE_SECTIONS => tag,
@@ -1745,6 +1769,7 @@ fn base_counts(base: &WorkbookBase) -> [usize; BASE_SECTIONS] {
         bootstrap_client_id: _,
         date_system: _,
         full_precision: _,
+        iterate: _,
         defined_names,
         fingerprint: _,
         fingerprints,
@@ -1795,6 +1820,7 @@ fn write_manifest(base: &WorkbookBase, w: &mut Writer) {
         bootstrap_client_id,
         date_system,
         full_precision,
+        iterate,
         defined_names: _,
         fingerprint,
         fingerprints: _,
@@ -1812,7 +1838,7 @@ fn write_manifest(base: &WorkbookBase, w: &mut Writer) {
         tables: _,
     } = base;
     bootstrap_client_id.write(w);
-    CalculationSettings(*date_system, *full_precision).write(w);
+    CalculationSettings(*date_system, *full_precision, *iterate).write(w);
     fingerprint.write(w);
     styles.theme.write(w);
     for count in &base_counts(base)[..manifest_counts(usize::from(manifest_tag(base)))] {
@@ -1849,6 +1875,7 @@ impl BaseCursor {
             bootstrap_client_id: _,
             date_system: _,
             full_precision: _,
+            iterate: _,
             defined_names,
             fingerprint: _,
             fingerprints,
@@ -1872,6 +1899,8 @@ impl BaseCursor {
             && charts[self.index]
                 .iter()
                 .any(|chart| chart.raw_xml.is_some());
+        let styled = self.section == 16 && !tables[self.index].style.is_empty();
+        let gridless = self.section == 4 && formats[self.index].hide_gridlines;
         let sized = self.section == 4
             && (formats[self.index].default_col_width.is_some()
                 || formats[self.index].base_col_width.is_some());
@@ -1886,6 +1915,8 @@ impl BaseCursor {
             12 => BORDER_RECORD,
             XF_SECTION if !released => XF_V2_TAG,
             7 if edited => CHART_XML_TAG,
+            16 if styled => STYLED_TABLE_TAG,
+            4 if gridless => GRIDLESS_FORMAT_TAG,
             4 if sized => SIZED_FORMAT_TAG,
             section => section,
         } as u8);
@@ -1906,7 +1937,7 @@ impl BaseCursor {
                 self.fingerprint_key = Some(*key);
             }
             3 => freeze_panes[index].write(&mut w),
-            4 if sized => formats[index].write(&mut w),
+            4 if gridless || sized => formats[index].write(&mut w),
             4 => LegacyFormat::from(&formats[index]).write(&mut w),
             5 => col_styles[index].write(&mut w),
             6 => hyperlinks[index].write(&mut w),
@@ -1925,7 +1956,12 @@ impl BaseCursor {
             13 => styles.cell_xfs[index].write(&mut w),
             14 => styles.num_fmts[index].write(&mut w),
             15 => styles.indexed_colors[index].write(&mut w),
-            16 => tables[index].write(&mut w),
+            16 => {
+                tables[index].write(&mut w);
+                if styled {
+                    tables[index].style.write(&mut w);
+                }
+            }
             17 => row_styles[index].write(&mut w),
             AUTO_FILTER_SECTION => auto_filters.write(&mut w),
             CONDITIONAL_FORMATS_SECTION if italic => {
@@ -2228,7 +2264,7 @@ impl BaseRecord {
             2 => r.value::<(i64, Vec<String>)>()?,
             3 => r.value::<Option<FreezePane>>()?,
             4 => r.value::<LegacyFormat>()?,
-            SIZED_FORMAT_TAG => r.value::<SheetFormat>()?,
+            SIZED_FORMAT_TAG | GRIDLESS_FORMAT_TAG => r.value::<SheetFormat>()?,
             5 => r.value::<Vec<ColStyle>>()?,
             6 => r.value::<Vec<Hyperlink>>()?,
             7 => r.value::<Vec<SheetChart>>()?,
@@ -2242,6 +2278,7 @@ impl BaseRecord {
             XF_V2_TAG => r.value::<Xf>()?,
             14 => r.value::<(u16, String)>()?,
             16 => r.value::<Table>()?,
+            STYLED_TABLE_TAG => r.value::<StyledTable>()?,
             21 => r.value::<BTreeMap<u32, u32>>()?,
             FILL_RECORD => r.value::<Fill>()?,
             BORDER_RECORD => r.value::<Border>()?,
@@ -2266,7 +2303,7 @@ impl BaseRecord {
             2 => <(i64, Vec<String>)>::decode_cost(),
             3 => <Option<FreezePane>>::decode_cost(),
             4 => LegacyFormat::decode_cost(),
-            SIZED_FORMAT_TAG => SheetFormat::decode_cost(),
+            SIZED_FORMAT_TAG | GRIDLESS_FORMAT_TAG => SheetFormat::decode_cost(),
             5 => <Vec<ColStyle>>::decode_cost(),
             6 => <Vec<Hyperlink>>::decode_cost(),
             7 => <Vec<SheetChart>>::decode_cost(),
@@ -2280,6 +2317,7 @@ impl BaseRecord {
             XF_V2_TAG => Xf::decode_cost(),
             14 => <(u16, String)>::decode_cost(),
             16 => Table::decode_cost(),
+            STYLED_TABLE_TAG => StyledTable::decode_cost(),
             21 => <BTreeMap<u32, u32>>::decode_cost(),
             FILL_RECORD => Fill::decode_cost(),
             BORDER_RECORD => Border::decode_cost(),
@@ -2330,6 +2368,10 @@ impl BaseRecord {
             3 => Self::FreezePane(r.value()?),
             4 => Self::Format(r.value::<LegacyFormat>()?.into()),
             SIZED_FORMAT_TAG => Self::Format(r.value()?),
+            GRIDLESS_FORMAT_TAG => Self::Format(SheetFormat {
+                hide_gridlines: true,
+                ..r.value()?
+            }),
             5 => Self::Columns(r.value()?),
             6 => Self::Hyperlinks(r.value()?),
             7 => Self::Charts(r.value()?),
@@ -2344,6 +2386,7 @@ impl BaseRecord {
             14 => Self::NumberFormat(r.value()?),
             15 => Self::Color(r.value()?),
             16 => Self::Table(r.value()?),
+            STYLED_TABLE_TAG => Self::Table(styled_table(r.value()?)),
             21 => Self::Rows(r.value()?),
             FILL_RECORD => Self::Fill(r.value()?),
             BORDER_RECORD => Self::Border(r.value()?),
@@ -2429,7 +2472,7 @@ impl BaseBuilder {
             BaseRecord::Manifest(manifest) => {
                 let BaseManifest {
                     client,
-                    date,
+                    date: CalculationSettings(date_system, full_precision, iterate),
                     fingerprint,
                     theme,
                     counts,
@@ -2439,8 +2482,9 @@ impl BaseBuilder {
                 styles.theme = theme;
                 self.base = Some(WorkbookBase {
                     bootstrap_client_id: client,
-                    date_system: date.0,
-                    full_precision: date.1,
+                    date_system,
+                    full_precision,
+                    iterate,
                     defined_names: Vec::new(),
                     fingerprint,
                     fingerprints: BTreeMap::new().into(),
@@ -2520,7 +2564,7 @@ impl BaseBuilder {
         }
         if section == 0 {
             let bootstrap_client_id = Codec::read(&mut r)?;
-            let CalculationSettings(date_system, full_precision) = Codec::read(&mut r)?;
+            let CalculationSettings(date_system, full_precision, iterate) = Codec::read(&mut r)?;
             let fingerprint = Codec::read(&mut r)?;
             let theme = Codec::read(&mut r)?;
             let mut styles = Stylesheet::default();
@@ -2532,6 +2576,7 @@ impl BaseBuilder {
                 bootstrap_client_id,
                 date_system,
                 full_precision,
+                iterate,
                 defined_names: Vec::new(),
                 fingerprint,
                 fingerprints: BTreeMap::new().into(),
@@ -2573,6 +2618,10 @@ impl BaseBuilder {
                 3 => base.freeze_panes.push(Codec::read(&mut r)?),
                 4 => base.formats.push(LegacyFormat::read(&mut r)?.into()),
                 SIZED_FORMAT_TAG => base.formats.push(Codec::read(&mut r)?),
+                GRIDLESS_FORMAT_TAG => base.formats.push(SheetFormat {
+                    hide_gridlines: true,
+                    ..Codec::read(&mut r)?
+                }),
                 5 => base.col_styles.push(Codec::read(&mut r)?),
                 6 => base.hyperlinks.push(Codec::read(&mut r)?),
                 7 => base.charts.push(Codec::read(&mut r)?),
@@ -2590,6 +2639,7 @@ impl BaseBuilder {
                 14 => base.styles.num_fmts.push(Codec::read(&mut r)?),
                 15 => base.styles.indexed_colors.push(Codec::read(&mut r)?),
                 16 => base.tables.push(Codec::read(&mut r)?),
+                STYLED_TABLE_TAG => base.tables.push(styled_table(Codec::read(&mut r)?)),
                 21 => base.row_styles.push(Codec::read(&mut r)?),
                 FILL_RECORD => base.styles.fills.push(Codec::read(&mut r)?),
                 BORDER_RECORD => base.styles.borders.push(Codec::read(&mut r)?),
@@ -3021,23 +3071,31 @@ mod tests {
     }
 
     #[test]
-    fn precision_settings_are_rejected_by_the_legacy_date_reader() {
-        for date in [DateSystem::V1900, DateSystem::V1904] {
+    fn calculation_flags_are_rejected_by_the_legacy_date_reader() {
+        for (date, date_bit) in [(DateSystem::V1900, 0u8), (DateSystem::V1904, 1)] {
             for precision in [None, Some(true), Some(false)] {
-                let mut writer = Writer::new();
-                CalculationSettings(date, precision).write(&mut writer);
-                let bytes = writer.into_bytes();
-                let legacy = DateSystem::read(&mut Reader::new(&bytes));
-                if precision == Some(false) {
-                    assert!(legacy.is_err());
-                } else {
-                    assert_eq!(legacy.unwrap(), date);
+                let legacy_byte = date_bit | if precision == Some(false) { 2 } else { 0 };
+                for iterate in [false, true] {
+                    let mut writer = Writer::new();
+                    CalculationSettings(date, precision, iterate).write(&mut writer);
+                    let bytes = writer.into_bytes();
+                    assert_eq!(bytes, [legacy_byte | if iterate { 4 } else { 0 }]);
+                    let legacy = DateSystem::read(&mut Reader::new(&bytes));
+                    if precision == Some(false) || iterate {
+                        assert!(legacy.is_err());
+                    } else {
+                        assert_eq!(legacy.unwrap(), date);
+                    }
+                    let CalculationSettings(restored_date, restored_precision, restored_iterate) =
+                        CalculationSettings::read(&mut Reader::new(&bytes)).unwrap();
+                    assert_eq!(restored_date, date);
+                    assert_eq!(restored_precision, precision.filter(|full| !full));
+                    assert_eq!(restored_iterate, iterate);
                 }
-                let CalculationSettings(restored_date, restored_precision) =
-                    CalculationSettings::read(&mut Reader::new(&bytes)).unwrap();
-                assert_eq!(restored_date, date);
-                assert_eq!(restored_precision, precision.filter(|full| !full));
             }
+        }
+        for invalid in 8..=u8::MAX {
+            assert!(CalculationSettings::read(&mut Reader::new(&[invalid])).is_err());
         }
     }
 
@@ -3895,6 +3953,7 @@ mod tests {
                 default_row_height_pt: Some(-0.0),
                 custom_height: false,
                 zero_height: true,
+                hide_gridlines: true,
                 ..SheetFormat::default()
             },
             SheetFormat::default(),
@@ -4052,6 +4111,15 @@ mod tests {
             header_rows: 0,
             totals_rows: u32::MAX,
             columns: vec!["second".into(), String::new(), "second".into()],
+            style: vec![TableStyleElement {
+                kind: TableStyleElementType::HeaderRow,
+                size: 1,
+                format: DifferentialFormat {
+                    bold: Some(true),
+                    fill: Some("#4472c4".into()),
+                    ..Default::default()
+                },
+            }],
         }];
         let budget = SnapshotBudget::new(1, 128).unwrap();
         let mut encoder = AuthoritySnapshotEncoder::new(&a, budget).unwrap();
@@ -4060,6 +4128,15 @@ mod tests {
         push_all(&mut encoder, &mut hydrator, budget);
         let restored = hydrator.finish().unwrap();
         assert_eq!(base_records(&a.base), base_records(&restored.base));
+        assert_eq!(
+            restored
+                .base
+                .formats
+                .iter()
+                .map(|format| format.hide_gridlines)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
         assert_eq!(restored.base.bootstrap_client_id, 17);
         assert_eq!(restored.base.fingerprint, "kept-verbatim");
         assert_eq!(restored.base.fingerprints, a.base.fingerprints);
@@ -4732,7 +4809,7 @@ mod tests {
             unknown
                 .iter_mut()
                 .find(|record| usize::from(record[0]) == tag)
-                .unwrap()[0] = 29;
+                .unwrap()[0] = STYLED_TABLE_TAG as u8 + 1;
             let mut whole = BaseBuilder::default();
             assert!(
                 unknown

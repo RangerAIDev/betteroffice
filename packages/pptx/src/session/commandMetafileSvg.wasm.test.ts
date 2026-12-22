@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import JSZip from 'jszip';
 import { createInProcessPair } from '../../../../shared/office-session/testing/inProcessTransport';
 import { isClientMessage, isHostMessage } from '../../../../shared/office-session/protocol';
+import { pngPicturesFixture } from '../../test/__fixtures__/pngPicturesFixture';
 import { initWasm } from '../wasm/loader';
 import { engineKind } from '../wasm/engine';
 import { createPresentationCommandClient, createSharedPresentationCommandClient } from './commandClient';
@@ -88,6 +89,29 @@ const wasmTest = test.skipIf(engineKind === 'native');
 const isSvg = (bytes: ArrayBuffer | Uint8Array | undefined) =>
   bytes !== undefined && /^\s*<svg[\s>]/.test(new TextDecoder().decode(new Uint8Array(bytes).subarray(0, 256)));
 
+function emf(id = 0): Uint8Array {
+  const bytes = new Uint8Array(44);
+  const header = new DataView(bytes.buffer);
+  header.setUint32(0, 1, true);
+  header.setUint32(8, id, true);
+  header.setUint32(40, 0x464d4520, true);
+  return bytes;
+}
+
+function pngCanvas() {
+  const canvas = globalThis.OffscreenCanvas;
+  const png = Uint8Array.of(137, 80, 78, 71);
+  let pictures = 0;
+  globalThis.OffscreenCanvas = class {
+    getContext() {
+      return new Proxy({}, { get: (_, key) => key === 'drawImage' ? () => { pictures++; } : () => {} });
+    }
+    convertToBlob() { return Promise.resolve(new Blob([png])); }
+  } as unknown as typeof OffscreenCanvas;
+  restorers.push(() => { globalThis.OffscreenCanvas = canvas; });
+  return { png, get pictures() { return pictures; } };
+}
+
 beforeAll(async () => {
   await initWasm(await readFile(new URL('../wasm/generated/pptx_wasm_lean_bg.wasm', import.meta.url)));
 });
@@ -112,7 +136,10 @@ wasmTest('openPresentationSession frames await lazy SVG media on the lean core',
   expect(load).toHaveBeenCalledTimes(1);
 });
 
-wasmTest('openPresentationSession retries a failed converter load on the next frame', async () => {
+wasmTest('openPresentationSession retries a failed converter load on the next frame after backoff', async () => {
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  restorers.push(() => clock.mockRestore());
   let attempts = 0;
   const load = loader(async () => {
     if (++attempts === 1) throw new Error('unavailable');
@@ -122,6 +149,7 @@ wasmTest('openPresentationSession retries a failed converter load on the next fr
   clients.push(client);
   expect((await client.call.frame(0)).media.get('ppt/media/picture.emf')).toHaveLength(0);
   expect(load).toHaveBeenCalledTimes(1);
+  now += 5_000;
   expect((await client.call.frame(0)).media.get('ppt/media/picture.emf')).toEqual(svg);
   expect(load).toHaveBeenCalledTimes(2);
 });
@@ -175,6 +203,95 @@ wasmTest('metafiles only on slide two load at idle after the first reply', async
   clients.push(client);
   expect(client.state.frame?.media).toEqual([]);
   await requested.promise;
+});
+
+wasmTest('worker PNG reports progress and blanks a metafile when its converter load stalls', async () => {
+  const pending = deferred<MetafileSvgModule>();
+  const requested = deferred<void>();
+  loader(() => { requested.resolve(); return pending.promise; });
+  const wire = connection();
+  const browser = pngCanvas();
+  const bytes = await pngPicturesFixture([{ name: 'stalled.emf', bytes: emf(), slide: 2 }]);
+  const client = await createPresentationCommandClient(bytes, options, wire.transport);
+  clients.push(client);
+  const encoding = deferred<void>();
+  const encoded = deferred<Blob>();
+  const encoder = spyOn(OffscreenCanvas.prototype, 'convertToBlob').mockImplementation(() => {
+    encoding.resolve();
+    return encoded.promise;
+  });
+  const realTimer = setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) =>
+    realTimer(fn, ms && ms > 19_000 && ms <= 20_000 ? 2200 : ms)) as typeof setTimeout);
+  try {
+    const start = wire.messages.length;
+    const exported = client.renderPng!({ slide: 1 });
+    await requested.promise;
+    await encoding.promise;
+    expect(wire.messages.slice(start).some((message) => isHostMessage(message) && message.kind === 'progress')).toBe(true);
+    expect(browser.pictures).toBe(0);
+    const encodeStart = wire.messages.length;
+    await new Promise((resolve) => realTimer(resolve, 1100));
+    expect(wire.messages.slice(encodeStart).some((message) => isHostMessage(message) && message.kind === 'progress')).toBe(false);
+    encoded.resolve(new Blob([browser.png]));
+    await expect(exported).resolves.toEqual(browser.png);
+    expect((await client.thumbnail(client.state.slides[0]!.id)).status).toBe('frame');
+  } finally {
+    timer.mockRestore();
+    encoder.mockRestore();
+    encoded.resolve(new Blob([browser.png]));
+    pending.resolve(svgModule());
+  }
+}, 10_000);
+
+wasmTest('legacy worker PNG stays silent while the metafile converter loads', async () => {
+  const pending = deferred<MetafileSvgModule>();
+  const requested = deferred<void>();
+  loader(() => { requested.resolve(); return pending.promise; });
+  const browser = pngCanvas();
+  const bytes = await pngPicturesFixture([{ name: 'stalled.emf', bytes: emf() }]);
+  const client = await openPresentationSession(bytes, { worker: sessionWorker });
+  clients.push(client);
+  const intervals = spyOn(globalThis, 'setInterval');
+  const exported = client.call.renderPng({ slide: 0 });
+  try {
+    await requested.promise;
+    expect(intervals.mock.calls.map(([, delay]) => delay)).not.toContain(1000);
+  } finally {
+    intervals.mockRestore();
+    pending.resolve({ MetafileConverter: class { toSvg() { return undefined; } } });
+  }
+  await expect(exported).resolves.toEqual(browser.png);
+});
+
+wasmTest('command PNG conversions leave the frame converter allowance available', async () => {
+  const converted: number[] = [];
+  const freed: number[] = [];
+  loader(async () => ({
+    MetafileConverter: class {
+      private usedBy: number | undefined;
+      toSvg(bytes: Uint8Array) {
+        if (this.usedBy !== undefined) return undefined;
+        this.usedBy = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
+        converted.push(this.usedBy);
+        return svg;
+      }
+      free() { if (this.usedBy !== undefined) freed.push(this.usedBy); }
+    },
+  }));
+  const browser = pngCanvas();
+  const bytes = await pngPicturesFixture([
+    { name: 'export.emf', bytes: emf(2), slide: 2 },
+    { name: 'frame.emf', bytes: emf(3), slide: 3 },
+  ]);
+  const client = await createPresentationCommandClient(bytes, options, connection().transport);
+  clients.push(client);
+  await expect(client.renderPng!({ slide: 1 })).resolves.toEqual(browser.png);
+  const thumbnail = await client.thumbnail(client.state.slides[2]!.id);
+  expect(thumbnail.status).toBe('frame');
+  if (thumbnail.status === 'frame') expect(isSvg(thumbnail.frame.media[0]?.bytes)).toBe(true);
+  expect(converted).toEqual([2, 3]);
+  expect(freed).toEqual([2]);
 });
 
 for (const shared of [false, true]) wasmTest(`fallback loading sends a worker repaint with fresh SVG media (${shared ? 'shared' : 'direct'})`, async () => {
@@ -287,7 +404,14 @@ wasmTest('disposal during a converter load sends no later messages', async () =>
   expect(wire.messages).toHaveLength(count);
 });
 
-wasmTest('a failed opening load retries after the first frame and repaints', async () => {
+wasmTest('a failed opening load retries after backoff and repaints', async () => {
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  restorers.push(() => clock.mockRestore());
+  const timeout = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) =>
+    delay === 5_000 ? timeout(() => { now += 5_000; callback(); }, 0) : timeout(callback, delay, ...args)) as typeof setTimeout);
+  restorers.push(() => timer.mockRestore());
   const pending = deferred<MetafileSvgModule>();
   const requested = deferred<void>();
   let attempts = 0;
@@ -306,6 +430,34 @@ wasmTest('a failed opening load retries after the first frame and repaints', asy
   pending.resolve(svgModule());
   await repainted.promise;
   expect(new Uint8Array(client.state.frame!.media[0]!.bytes)).toEqual(svg);
+});
+
+wasmTest('failed opening loads wake up after each backoff delay and stop after four attempts', async () => {
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  restorers.push(() => clock.mockRestore());
+  const backoff = [5_000, 30_000, 120_000];
+  const scheduled: number[] = [];
+  const timeout = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+    if (delay === undefined || !backoff.includes(delay)) return timeout(callback, delay, ...args);
+    scheduled.push(delay);
+    return timeout(() => { now += delay; callback(); }, 0);
+  }) as typeof setTimeout);
+  restorers.push(() => timer.mockRestore());
+  let attempts = 0;
+  const exhausted = deferred<void>();
+  loader(() => {
+    if (++attempts === 4) exhausted.resolve();
+    return Promise.reject(new Error('unavailable'));
+  });
+  const wire = connection();
+  const client = await createPresentationCommandClient(await deck(1), options, wire.transport);
+  clients.push(client);
+  await exhausted.promise;
+  await new Promise((resolve) => timeout(resolve, 50));
+  expect(scheduled).toEqual(backoff);
+  expect(attempts).toBe(4);
 });
 
 wasmTest('a late metafile repaint drops the worker raster media cached from the empty first frame', async () => {

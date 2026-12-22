@@ -187,6 +187,132 @@ fn paragraph_patch_s13_unsupported_structure_uses_legacy_replacement() {
     assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
 }
 
+#[test]
+fn paragraph_patch_s13_text_beside_a_seeded_complex_field_keeps_the_field_bytes() {
+    let field = concat!(
+        "<w:r w:rsidR='00112233'><w:fldChar w:fldCharType='begin' w:dirty='true'/></w:r>",
+        "<w:r><w:instrText xml:space='preserve'> PAGEREF _Toc1 \\h </w:instrText></w:r>",
+        "<w:r><w:rPr><w:webHidden/></w:rPr><w:fldChar w:fldCharType='separate'/></w:r>",
+        "<w:r><w:rPr><w:noProof/><w:webHidden/></w:rPr><w:t>12</w:t></w:r>",
+        "<w:r><w:rPr><w:webHidden/></w:rPr><w:fldChar w:fldCharType='end'/></w:r>"
+    );
+    let paragraph = format!(
+        "<w:p><w:r><w:rPr><w:noProof/></w:rPr><w:t>old</w:t></w:r>{field}<w:r><w:t>tail</w:t></w:r></w:p>"
+    );
+    let root = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
+    let source = format!("{root}{paragraph}</w:body></w:document>");
+    let atom = UnitV1::Atom {
+        atom_kind: "field".to_owned(),
+        payload: serde_json::from_value(json!({
+            "fieldType": "PAGEREF", "instruction": "PAGEREF _Toc1 \\h", "displayText": "12",
+            "fieldKind": "complex", "fldLock": false, "dirty": true,
+            "displayMode": "result", "hasCachedResult": true, "modelKind": "field"
+        }))
+        .unwrap(),
+        attrs: Attrs::new(),
+    };
+    let units = |text: &str| {
+        vec![
+            UnitV1::Text {
+                text: text.to_owned(),
+                attrs: Attrs::new(),
+            },
+            atom.clone(),
+            UnitV1::Text {
+                text: "tail".to_owned(),
+                attrs: Attrs::new(),
+            },
+        ]
+    };
+    let seed = units("old");
+    let mut edited = text_paragraph("new", None);
+    edited["sourceOrdinal"] = json!(0);
+    let request: S13SaveRequest = serde_json::from_value(json!({
+        "determinism": determinism(),
+        "document": {"content": [edited]},
+        "options": {"updateModifiedDate": false},
+        "paragraphIds": {"splicedParts": [{
+            "part": "word/document.xml",
+            "sha256": format!("{:x}", Sha256::digest(source.as_bytes())),
+            "paragraphs": [0], "changed": [0],
+            "paragraphPatches": [{
+                "ordinal": 0, "sessionKey": "source:0",
+                "seed": {"units": seed, "properties": {}, "unitSha256": unit_sha256(&seed)},
+                "textEdits": [{"from": 0, "to": 3, "insert": [{"text": "new", "attrs": {}, "inherit": {}}], "donor": {"kind": "at", "at": 0}}],
+                "runEdits": [], "paraDeltas": [], "paraInherit": {},
+                "resultSha256": result_sha256(&units("new"), &Attrs::new())
+            }]
+        }]}
+    }))
+    .unwrap();
+    let (saved, warnings) = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
+    let output = String::from_utf8(part_map(&saved)["word/document.xml"].clone()).unwrap();
+    assert_eq!(output, source.replace(">old<", ">new<"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn paragraph_patch_s13_a_declined_edit_beside_a_field_result_saves_the_edited_text() {
+    let root = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
+    let source = format!(
+        "{root}<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>12</w:t><w:fldChar w:fldCharType=\"end\"/><w:t>abc</w:t></w:r></w:p></w:body></w:document>"
+    );
+    let paragraph_text = |package: Vec<u8>| {
+        let parsed = crate::parse_docx_s9_wire(&package, Default::default()).unwrap();
+        match &parsed.document.package.document.content[0] {
+            crate::BlockContent::Paragraph(paragraph) => crate::get_paragraph_text(paragraph),
+            _ => panic!("not a paragraph"),
+        }
+    };
+    let parsed = crate::parse_docx_s9_wire(&base_package(&source), Default::default()).unwrap();
+    let model = serde_json::to_string(&parsed.document.package.document.content[0]).unwrap();
+    let mut edited: Value = serde_json::from_str(&model.replace("\"abc\"", "\"Abc\"")).unwrap();
+    edited["sourceOrdinal"] = json!(0);
+    let atom = UnitV1::Atom {
+        atom_kind: "field".to_owned(),
+        payload: serde_json::from_value(json!({
+            "fieldType": "PAGE", "instruction": "PAGE", "displayText": "12",
+            "fieldKind": "complex", "modelKind": "field"
+        }))
+        .unwrap(),
+        attrs: Attrs::new(),
+    };
+    let units = |text: &str| {
+        vec![
+            atom.clone(),
+            UnitV1::Text {
+                text: text.to_owned(),
+                attrs: Attrs::new(),
+            },
+        ]
+    };
+    let seed = units("abc");
+    let request: S13SaveRequest = serde_json::from_value(json!({
+        "determinism": determinism(),
+        "document": {"content": [edited]},
+        "options": {"updateModifiedDate": false},
+        "paragraphIds": {"splicedParts": [{
+            "part": "word/document.xml",
+            "sha256": format!("{:x}", Sha256::digest(source.as_bytes())),
+            "paragraphs": [0], "changed": [0],
+            "paragraphPatches": [{
+                "ordinal": 0, "sessionKey": "source:0",
+                "seed": {"units": seed, "properties": {}, "unitSha256": unit_sha256(&seed)},
+                "textEdits": [{"from": 1, "to": 2, "insert": [{"text": "A", "attrs": {}, "inherit": {}}], "donor": {"kind": "at", "at": 1}}],
+                "runEdits": [], "paraDeltas": [], "paraInherit": {},
+                "resultSha256": result_sha256(&units("Abc"), &Attrs::new())
+            }]
+        }]}
+    }))
+    .unwrap();
+    let (saved, warnings) = write_docx_s13_with_warnings(request, &base_package(&source)).unwrap();
+    assert_eq!(
+        paragraph_text(saved),
+        paragraph_text(base_package(&source)).replacen("abc", "Abc", 1)
+    );
+    assert_eq!(warnings, ["DOCX_MINIMAL_PATCH replace counts {\"field\":1}"]);
+}
+
 fn mixed_request(middle: &str) -> (String, S13SaveRequest) {
     let root = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
     let patched = "<w:p><w:r><w:rPr><w:noProof/></w:rPr><w:t>old</w:t></w:r></w:p>";
@@ -918,6 +1044,116 @@ fn paragraph_patch_s13_a_part_written_whole_with_all_its_structure_reports_nothi
             .iter()
             .any(|warning| warning.starts_with("DOCX_STRUCTURE_DROPPED "))
     );
+}
+
+fn saved_report(source: &str, request: S13SaveRequest) -> S13SaveReport {
+    let parts = ooxml_opc::unzip_parts(&base_package(source)).unwrap();
+    let (_, report) = write_docx_s13_parts_with_report(request.clone(), &parts, None).unwrap();
+    assert_eq!(report.warnings, saved_document(source, request).1);
+    report
+}
+
+fn warning_json(warnings: &[String], prefix: &str) -> Option<Value> {
+    warnings
+        .iter()
+        .find_map(|warning| warning.strip_prefix(prefix))
+        .map(|json| serde_json::from_str(json).unwrap())
+}
+
+fn unless_empty(empty: bool, value: Value) -> Option<Value> {
+    (!empty).then_some(value)
+}
+
+fn assert_report_matches_warnings(report: &S13SaveReport) {
+    let warnings = &report.warnings;
+    assert_eq!(
+        warning_json(warnings, "DOCX_KEPT_UNCHANGED structure "),
+        unless_empty(
+            report.kept_unchanged.is_empty(),
+            json!(report.kept_unchanged)
+        )
+    );
+    assert_eq!(
+        warning_json(warnings, "DOCX_KEPT_PARAGRAPHS "),
+        unless_empty(
+            report.kept_paragraphs.is_empty(),
+            json!(report.kept_paragraphs)
+        )
+    );
+    assert_eq!(
+        warning_json(warnings, "DOCX_STRUCTURE_DROPPED "),
+        unless_empty(
+            report.structure_dropped.is_empty(),
+            json!(report.structure_dropped)
+        )
+    );
+}
+
+#[test]
+fn paragraph_patch_s13_report_types_the_kept_paragraphs_its_warnings_describe() {
+    for (tag, middle) in STRUCTURES {
+        let (source, request) = formatting_alone(middle);
+        let report = saved_report(&source, request);
+        assert_report_matches_warnings(&report);
+        assert_eq!(
+            report.kept_unchanged,
+            BTreeMap::from([("word/document.xml".to_owned(), 1)]),
+            "{tag}"
+        );
+        assert_eq!(report.kept_paragraphs.len(), 1, "{tag}");
+        assert_eq!(report.kept_paragraphs[0].part, "word/document.xml");
+        assert_eq!(report.kept_paragraphs[0].scope, "paragraph");
+        assert!(
+            serde_json::to_string(&report.kept_paragraphs[0].dropped)
+                .unwrap()
+                .contains(tag),
+            "{tag}"
+        );
+        assert!(report.structure_dropped.is_empty(), "{tag}");
+    }
+}
+
+#[test]
+fn paragraph_patch_s13_report_types_a_part_kept_whole() {
+    for (tag, middle) in STRUCTURES {
+        let (source, mut request) = formatting_alone(middle);
+        request.paragraph_ids.as_mut().unwrap().spliced_parts[0]
+            .paragraphs
+            .push(99);
+        let report = saved_report(&source, request);
+        assert_report_matches_warnings(&report);
+        assert_eq!(
+            report.kept_unchanged,
+            BTreeMap::from([("word/document.xml".to_owned(), 3)]),
+            "{tag}"
+        );
+        assert!(
+            report
+                .kept_paragraphs
+                .iter()
+                .any(|paragraph| paragraph.scope == "part"),
+            "{tag}"
+        );
+        assert!(report.structure_dropped.is_empty(), "{tag}");
+    }
+}
+
+#[test]
+fn paragraph_patch_s13_report_types_the_structure_its_warnings_say_dropped() {
+    let (source, mut request) = mixed_request(HYPERLINK);
+    request
+        .paragraph_ids
+        .as_mut()
+        .unwrap()
+        .spliced_parts
+        .clear();
+    let report = saved_report(&source, request);
+    assert_report_matches_warnings(&report);
+    assert!(report.kept_unchanged.is_empty());
+    assert!(report.kept_paragraphs.is_empty());
+    assert_eq!(report.structure_dropped.len(), 1);
+    assert_eq!(report.structure_dropped[0].part, "word/document.xml");
+    assert_eq!(report.structure_dropped[0].dropped, ["w:hyperlink"]);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import initPreflight, { font_preflight as wasmFontPreflight } from '../../packages/xlsx/src/wasm/generated/preflight/xlsx_preflight.js';
 import { fontPreflightFixture } from '../../packages/xlsx/src/wasm/__fixtures__/fontPreflight';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +34,7 @@ type EngineDocument = {
   sheetInfoJson(): string;
   displayListJson(viewportJson: string): string;
   editCellJson(args: string): string;
+  resizeChartJson(args: string): string;
   setCalculationContextJson(context: string): void;
   recalculateJson(): string;
   encodeStateVector(): Uint8Array;
@@ -45,7 +47,11 @@ type EngineDocument = {
   drainUpdateEvent(): Uint8Array;
   undoJson(): string;
   readCellsJson(request: string): string;
+  readSheetLayoutJson(sheet: number, request: string): string;
+  applyOpsJson(transactionJson: string): string;
   calculationStatusJson(): string;
+  documentVersion(): string;
+  clearUpdateObservation(): void;
   exportStructuredJson(options: string): string;
   saveBytes(): Uint8Array;
   free(): void;
@@ -57,6 +63,33 @@ function expectPlainBytes(bytes: Uint8Array) {
   expect(Object.getPrototypeOf(bytes)).toBe(Uint8Array.prototype);
   expect(bytes.byteOffset).toBe(0);
   expect(bytes.buffer.byteLength).toBe(bytes.byteLength);
+}
+
+async function calculationBook(calcPr: string, cells: string): Promise<Uint8Array> {
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const packageRels = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml',
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    + '<Default Extension="xml" ContentType="application/xml"/>'
+    + '<Override PartName="/xl/workbook.xml"'
+    + ' ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+    + '<Override PartName="/xl/worksheets/sheet1.xml"'
+    + ' ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+    + '</Types>');
+  zip.file('_rels/.rels', `<Relationships xmlns="${packageRels}">
+<Relationship Id="rId1" Type="${rels}/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`);
+  zip.file('xl/workbook.xml', `<workbook xmlns="${main}" xmlns:r="${rels}">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>${calcPr}</workbook>`);
+  zip.file('xl/_rels/workbook.xml.rels', `<Relationships xmlns="${packageRels}">
+<Relationship Id="rId1" Type="${rels}/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`);
+  zip.file('xl/worksheets/sheet1.xml',
+    `<worksheet xmlns="${main}"><sheetData>${cells}</sheetData></worksheet>`);
+  return zip.generateAsync({ type: 'uint8array' });
 }
 
 function pngPixels(bytes: Uint8Array): Uint8Array {
@@ -155,6 +188,30 @@ describe('xlsx native engine parity', () => {
       }
       expect(pngFontOutcomeFailures(results)).toEqual([]);
     });
+
+    test('draws a selected WOFF2 face as its TrueType source and names a broken one', async () => {
+      const entry = await import('./dist/index.js') as typeof import('../../packages/xlsx/src/index');
+      await entry.initWasm();
+      const woff2 = new Uint8Array(readFileSync(new URL('../../crates/betteroffice-fonts/tests/fixtures/Synthetic-Regular.woff2', import.meta.url)));
+      const ttf = new Uint8Array(readFileSync(new URL(`../../${PNG_FONT_FACES.regular}`, import.meta.url)));
+      const workbook = entry.openWorkbook(await pngFontsWorkbook());
+      try {
+        const render = async (bytes: Uint8Array) => Buffer.from(await workbook.renderPng(PNG_FONT_TARGET, { fonts: [{ family: 'Calibri', bytes }] }));
+        const fromTtf = await render(ttf);
+        expect((await render(woff2)).equals(fromTtf)).toBe(true);
+        await expect(render(woff2.slice(0, 64))).rejects.toMatchObject({
+          name: 'PngExportError',
+          code: 'font-unavailable',
+          message: 'unsupported font face codec: woff2',
+        });
+        const reason = new DOMException('unsupported font face codec: woff2', 'AbortError');
+        const signal = AbortSignal.abort(reason);
+        await expect(workbook.renderPng(PNG_FONT_TARGET, { fonts: [{ family: 'Calibri', bytes: woff2 }], signal }))
+          .rejects.toBe(reason);
+      } finally {
+        workbook.dispose();
+      }
+    });
   });
 
   test('the package renders installed CJK and Devanagari faces without fetching', async () => {
@@ -247,6 +304,14 @@ describe('xlsx native engine parity', () => {
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ name: 'Error', message: entry.message });
     }
+  });
+
+  test('native decodes WOFF2 to the reference font and wasm names it an unsupported codec', () => {
+    const bytes = new Uint8Array(readFileSync(new URL('../../crates/betteroffice-fonts/tests/fixtures/Synthetic-Regular.woff2', import.meta.url)));
+    expect(() => wasmDecodeFontFace(bytes, 'woff2')).toThrow(new Error('unsupported font face codec: woff2'));
+    const decoded = native.decodeFontFace(bytes, 'woff2');
+    expect(createHash('sha256').update(decoded.font).digest('hex')).toBe('82f68c00d05d85acb6393df3a6ced1b89cd44bb879b505b69eff507236209cd0');
+    expect(() => native.decodeFontFace(bytes, 'woff2', null, 64)).toThrow();
   });
 
   test('native byte results are plain Uint8Arrays and drained slices are independent', () => {
@@ -417,22 +482,37 @@ describe('xlsx native engine parity', () => {
     }
   });
 
-  test('native opens report progress through the shared JS hook', async () => {
-    const zip = await JSZip.loadAsync(fixture);
-    const rows = ['<row r="1"><c r="A1"><v>1</v></c></row>'];
-    for (let row = 2; row <= 20_000; row++) {
-      rows.push(`<row r="${row}"><c r="A${row}"><f>A${row - 1}+1</f></c></row>`);
-    }
-    zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.join('')}</sheetData></worksheet>`);
-    const bytes = await zip.generateAsync({ type: 'uint8array' });
+  describe('engine callbacks', () => {
     const host = globalThis as typeof globalThis & { __betterofficeEngineProgress?: () => void };
-    const previous = host.__betterofficeEngineProgress;
-    try {
+    const recursiveUse = 'recursive use of an object detected which would lead to unsafe aliasing in rust';
+    let bytes: Uint8Array;
+
+    beforeAll(async () => {
+      const zip = await JSZip.loadAsync(fixture);
+      const rows = ['<row r="1"><c r="A1"><v>1</v></c></row>'];
+      for (let row = 2; row <= 20_000; row++) {
+        rows.push(`<row r="${row}"><c r="A${row}"><f>A${row - 1}+1</f></c></row>`);
+      }
+      zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.join('')}</sheetData></worksheet>`);
+      bytes = await zip.generateAsync({ type: 'uint8array' });
+    });
+
+    function withProgressHook<T>(hook: () => void, call: () => T): T {
+      const previous = host.__betterofficeEngineProgress;
+      host.__betterofficeEngineProgress = hook;
+      try {
+        return call();
+      } finally {
+        if (previous === undefined) delete host.__betterofficeEngineProgress;
+        else host.__betterofficeEngineProgress = previous;
+      }
+    }
+
+    test('native opens report progress through the shared JS hook', () => {
       for (const Document of [WasmDocument, native.XlsxDocument]) {
         let ticks = 0;
         const input = bytes.slice();
-        host.__betterofficeEngineProgress = () => { ticks++; input.fill(0); };
-        const doc = Document.open(input);
+        const doc = withProgressHook(() => { ticks++; input.fill(0); }, () => Document.open(input));
         try {
           expect(ticks).toBeGreaterThanOrEqual(4);
           expect(input.every((byte) => byte === 0)).toBe(true);
@@ -440,10 +520,116 @@ describe('xlsx native engine parity', () => {
           doc.free();
         }
       }
-    } finally {
-      if (previous === undefined) delete host.__betterofficeEngineProgress;
-      else host.__betterofficeEngineProgress = previous;
-    }
+    });
+
+    test.each(['free', 'documentVersion', 'clearUpdateObservation'] as const)(
+      'progress callbacks cannot call %s on a busy workbook', (method) => {
+        const engines = method === 'free' ? [native.XlsxDocument] : [WasmDocument, native.XlsxDocument];
+        for (const Document of engines) {
+          const doc = Document.open(bytes.slice()) as EngineDocument;
+          try {
+            const expected = doc.recalculateJson();
+            const version = doc.documentVersion();
+            let attempted = false;
+            let error: unknown;
+            const actual = withProgressHook(() => {
+              if (attempted) return;
+              attempted = true;
+              try {
+                doc[method]();
+              } catch (caught) {
+                error = caught;
+              }
+            }, () => doc.recalculateJson());
+            expect(attempted).toBe(true);
+            expect(error).toBeInstanceOf(Error);
+            expect((error as Error).message).toBe(recursiveUse);
+            expect(actual).toBe(expected);
+            expect(doc.documentVersion()).toBe(version);
+          } finally {
+            if (Document !== WasmDocument) doc.free();
+          }
+        }
+      },
+    );
+
+    test('a throwing progress hook leaves recalculation and subsequent reads unaffected', () => {
+      for (const Document of [WasmDocument, native.XlsxDocument]) {
+        const doc = Document.open(bytes.slice()) as EngineDocument;
+        try {
+          const expected = doc.recalculateJson();
+          const version = doc.documentVersion();
+          let ticks = 0;
+          const actual = withProgressHook(() => {
+            ticks++;
+            throw new Error('progress callback failed');
+          }, () => doc.recalculateJson());
+          expect(ticks).toBeGreaterThan(0);
+          expect(actual).toBe(expected);
+          expect(doc.documentVersion()).toBe(version);
+        } finally {
+          doc.free();
+        }
+      }
+    });
+
+    test('a progress hook that throws is still called on every tick', () => {
+      const doc = native.XlsxDocument.open(bytes.slice()) as EngineDocument;
+      try {
+        doc.recalculateJson();
+        let quiet = 0;
+        withProgressHook(() => { quiet++; }, () => doc.recalculateJson());
+        let throwing = 0;
+        withProgressHook(() => {
+          throwing++;
+          throw new Error('progress callback failed');
+        }, () => doc.recalculateJson());
+        expect(quiet).toBeGreaterThan(4);
+        expect(throwing).toBeGreaterThanOrEqual(quiet - 2);
+      } finally {
+        doc.free();
+      }
+    });
+
+    test('the clock can recalculate another workbook while the first remains busy', () => {
+      const doc = native.XlsxDocument.open(new Uint8Array(fixture)) as EngineDocument;
+      const other = native.XlsxDocument.open(new Uint8Array(fixture)) as EngineDocument;
+      try {
+        const expected = doc.recalculateJson();
+        const expectedOther = other.recalculateJson();
+        const now = Date.now;
+        let calls = 0;
+        let otherResult: string | undefined;
+        let error: unknown;
+        let actual: string;
+        Date.now = () => {
+          if (++calls === 1) {
+            otherResult = other.recalculateJson();
+          } else if (calls === 2) {
+            try {
+              doc.documentVersion();
+            } catch (caught) {
+              error = caught;
+            }
+          }
+          return now();
+        };
+        try {
+          actual = doc.recalculateJson();
+        } finally {
+          Date.now = now;
+        }
+        expect(calls).toBe(2);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toBe(recursiveUse);
+        expect(otherResult).toBe(expectedOther);
+        expect(actual).toBe(expected);
+        expect(doc.calculationStatusJson()).toBe(expected);
+      } finally {
+        other.free();
+        doc.free();
+      }
+    });
   });
 
   test('wasm and native engines return identical results', () => {
@@ -466,6 +652,37 @@ describe('xlsx native engine parity', () => {
     }
   });
 
+  test('sheet layout reads the same on both engines', () => {
+    const wasmDoc = WasmDocument.open(new Uint8Array(fixture)) as EngineDocument;
+    const nativeDoc = native.XlsxDocument.open(new Uint8Array(fixture)) as EngineDocument;
+    const ops = JSON.stringify({ ops: [
+      { type: 'setColWidth', sheet: 0, col: 1, width: 20 },
+      { type: 'setColWidth', sheet: 0, col: 2, width: 14 },
+      { type: 'setColVisibility', sheet: 0, col: 2, hidden: true },
+      { type: 'setRowHeight', sheet: 0, row: 3, height: 30 },
+    ] });
+    const requests: Array<[number, string]> = [
+      [0, JSON.stringify({ columns: 'B:D', rows: '3:4' })],
+      [0, JSON.stringify({ columns: 'C' })],
+      [0, JSON.stringify({ rows: 'A1' })],
+      [0, JSON.stringify({ columns: 'A:XFD', rows: '1:83617' })],
+      [99, JSON.stringify({ columns: 'A' })],
+    ];
+    try {
+      wasmDoc.applyOpsJson(ops);
+      nativeDoc.applyOpsJson(ops);
+      const layouts = requests.map(([sheet, request]) => nativeDoc.readSheetLayoutJson(sheet, request));
+      expect(layouts).toEqual(requests.map(([sheet, request]) => wasmDoc.readSheetLayoutJson(sheet, request)));
+      expect(JSON.parse(layouts[1])).toEqual({ ok: true, columns: [{ index: 2, width: 14, hidden: true }], rows: [] });
+      expect(JSON.parse(layouts[0]).rows[1]).toEqual({ index: 3, height: 30, hidden: false });
+      for (const refused of layouts.slice(2)) expect(JSON.parse(refused)).toEqual({ ok: false, columns: [], rows: [] });
+      expect(() => nativeDoc.readSheetLayoutJson(0, '{"cols":"A"}')).toThrow();
+    } finally {
+      wasmDoc.free();
+      nativeDoc.free();
+    }
+  });
+
   test('recalculation reports and saves the same on both engines', () => {
     const wasmDoc = WasmDocument.openWithCalculationJson(new Uint8Array(fixture), context) as EngineDocument;
     const nativeDoc = native.XlsxDocument.openWithCalculationJson(new Uint8Array(fixture), context) as EngineDocument;
@@ -478,16 +695,12 @@ describe('xlsx native engine parity', () => {
     }
   });
 
-  test('a flagged workbook with a stale array-formula cache saves the same calculated values on both engines', async () => {
-    const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-    const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-    const zip = new JSZip();
-    zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
-    zip.file('_rels/.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rels}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
-    zip.file('xl/workbook.xml', `<workbook xmlns="${main}" xmlns:r="${rels}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>`);
-    zip.file('xl/_rels/workbook.xml.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rels}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
-    zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="${main}"><sheetData><row r="2"><c r="C2"><f t="array" ref="C2:C3">1</f><v>1</v></c></row><row r="3"><c r="C3"><v>100</v></c></row></sheetData></worksheet>`);
-    const source = await zip.generateAsync({ type: 'uint8array' });
+  test('a flagged workbook saves unchanged without an edit on both engines', async () => {
+    const source = await calculationBook(
+      '<calcPr fullCalcOnLoad="1"/>',
+      '<row r="2"><c r="C2"><f t="array" ref="C2:C3">1</f><v>1</v></c><c r="D2"><f>2+3</f><v/></c></row>'
+      + '<row r="3"><c r="C3"><v>100</v></c></row>',
+    );
     const opens: Array<[string, (engine: typeof WasmDocument) => EngineDocument]> = [
       ['open', engine => engine.open(source) as EngineDocument],
       ['openWithCalculationJson', engine => engine.openWithCalculationJson(source, context) as EngineDocument],
@@ -499,14 +712,39 @@ describe('xlsx native engine parity', () => {
         const wasmSaved = new Uint8Array(wasmDoc.saveBytes());
         const nativeSaved = new Uint8Array(nativeDoc.saveBytes());
         expect(nativeSaved, name).toEqual(wasmSaved);
-        for (const saved of [wasmSaved, nativeSaved]) {
-          const sheet = await (await JSZip.loadAsync(saved)).file('xl/worksheets/sheet1.xml')!.async('string');
-          expect(sheet.match(/<c r="C3"[^>]*>.*?<\/c>/)?.[0], name).toContain('<v>1</v>');
-        }
+        expect(nativeSaved, name).toEqual(new Uint8Array(source));
+        expect(new Uint8Array(nativeDoc.saveBytes()), name).toEqual(new Uint8Array(source));
       } finally {
         wasmDoc.free();
         nativeDoc.free();
       }
+    }
+  });
+
+  test('the default native open keeps cached array booleans on save', async () => {
+    const cells = '<row r="1"><c r="A1" t="b"><f t="array" ref="A1:A3">FALSE()</f><v>1</v></c></row>'
+      + '<row r="2"><c r="A2" t="b"><v>1</v></c></row>'
+      + '<row r="3"><c r="A3" t="b"><v>1</v></c></row>';
+    const source = await calculationBook('<calcPr fullCalcOnLoad="1"/>', cells);
+    const document = native.XlsxDocument.open(source) as EngineDocument;
+    try {
+      expect(new Uint8Array(document.saveBytes())).toEqual(new Uint8Array(source));
+    } finally {
+      document.free();
+    }
+  });
+
+  test('the default native open keeps iterative caches on save', async () => {
+    const cells = '<row r="1">'
+      + '<c r="A1"><f>(A1+10)/2</f><v>10</v></c><c r="B1"><f>A1*2</f><v>20</v></c>'
+      + '<c r="C1"><v>5</v></c><c r="D1"><f>C1+1</f><v>999</v></c>'
+      + '<c r="E1"><f>F1/2+10</f><v>20</v></c><c r="F1"><f>E1</f><v>20</v></c></row>';
+    const source = await calculationBook('<calcPr iterate="1" fullCalcOnLoad="1"/>', cells);
+    const document = native.XlsxDocument.open(source) as EngineDocument;
+    try {
+      expect(new Uint8Array(document.saveBytes())).toEqual(new Uint8Array(source));
+    } finally {
+      document.free();
     }
   });
 
@@ -527,6 +765,66 @@ describe('xlsx native engine parity', () => {
         wasmDoc.free();
         nativeDoc.free();
       }
+    }
+  });
+
+  test('resizeChartJson lands the same anchor on both engines and keeps the untouched marker', async () => {
+    const zip = await JSZip.loadAsync(readFileSync(new URL('../../packages/xlsx/test-fixtures/charts.xlsx', import.meta.url)));
+    const original = await zip.file('xl/drawings/drawing1.xml')!.async('string');
+    const fromMarker = (xml: string) => [...(xml.match(/<(\w+:)?from>[\s\S]*?<\/\1from>/)?.[0] ?? '')
+      .matchAll(/<(?:\w+:)?(col|colOff|row|rowOff)>(\d+)</g)].map(([, name, value]) => `${name}=${value}`);
+    const drawing = original.replace(/<(\w+:)?from>[\s\S]*?<\/\1from>/, (marker) =>
+      marker.replace(/(<(?:\w+:)?rowOff>)\d+(<\/(?:\w+:)?rowOff>)/, '$1381000$2'));
+    expect(fromMarker(drawing)).toContain('rowOff=381000');
+    expect(fromMarker(drawing)).not.toEqual(fromMarker(original));
+    zip.file('xl/drawings/drawing1.xml', drawing);
+    const source = await zip.generateAsync({ type: 'uint8array' });
+    const args = JSON.stringify({ sheet: 0, chart: 'xl/drawings/drawing1.xml#0', left: 0, top: 0, right: 0, bottom: 30 });
+    const wasmDoc = WasmDocument.openWithCalculationJson(source, context) as EngineDocument;
+    const nativeDoc = native.XlsxDocument.openWithCalculationJson(source, context) as EngineDocument;
+    try {
+      const wasmResult = wasmDoc.resizeChartJson(args);
+      expect(withoutVersion(nativeDoc.resizeChartJson(args))).toBe(withoutVersion(wasmResult));
+      expect(JSON.parse(wasmResult)).toMatchObject({ applied: true });
+      expect(nativeDoc.displayListJson(viewport)).toBe(wasmDoc.displayListJson(viewport));
+      const wasmSaved = new Uint8Array(wasmDoc.saveBytes());
+      expect(new Uint8Array(nativeDoc.saveBytes())).toEqual(wasmSaved);
+      const saved = await (await JSZip.loadAsync(wasmSaved)).file('xl/drawings/drawing1.xml')!.async('string');
+      expect(fromMarker(saved)).toEqual(fromMarker(drawing));
+    } finally {
+      wasmDoc.free();
+      nativeDoc.free();
+    }
+  });
+
+  test('renderPngTarget paints the shared rich text fixture from the runs both engines build, to the pin the Python binding checks', async () => {
+    const shared = JSON.parse(readFileSync(new URL('../xlsx-rich-text-png.json', import.meta.url), 'utf8')) as {
+      target: { sheet: number; range: string };
+      sha256: string;
+      parts: Record<string, string>;
+    };
+    const zip = new JSZip();
+    for (const [name, content] of Object.entries(shared.parts)) zip.file(name, content);
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const wasmDoc = WasmDocument.open(bytes) as EngineDocument;
+    const nativeDoc = native.XlsxDocument.open(bytes) as EngineDocument;
+    try {
+      const range = JSON.stringify({ range: shared.target.range });
+      const list = nativeDoc.rangePngDisplayListJson(range);
+      expect(list).toBe(wasmDoc.rangePngDisplayListJson(range));
+      const texts = (JSON.parse(list) as { commands: { op: string; text?: string; runs?: unknown[] }[] }).commands
+        .filter((command) => command.op === 'text')
+        .map((command) => [command.text ?? '', (command.runs?.length ?? 0) > 0] as const);
+      expect(Object.fromEntries(texts)).toEqual({
+        'Total due now by Friday': true,
+        'Wrapped words in a narrow cell': true,
+        'plain text': false,
+      });
+      const png = nativeDoc.renderPngTarget(JSON.stringify(shared.target), '{}');
+      expect(createHash('sha256').update(png).digest('hex')).toBe(shared.sha256);
+    } finally {
+      wasmDoc.free();
+      nativeDoc.free();
     }
   });
 

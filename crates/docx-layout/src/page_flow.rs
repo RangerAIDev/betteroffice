@@ -35,7 +35,7 @@ use std::sync::Arc;
 use crate::LayoutError;
 use crate::types::{
     BlockId, ColumnLayout, Fragment, Page, PageFloatBand, PageMargins, ParagraphFragment,
-    SectionPageFloatBands, SectionPageMargins, Size,
+    SectionPageFloatBands, SectionPageMargins, Size, TypesetRow,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -164,7 +164,7 @@ pub(crate) fn unequal_column_rectangles(
     gap: f64,
     columns: impl Iterator<Item = (Option<f64>, Option<f64>)>,
 ) -> Vec<(f64, f64)> {
-    let count = count.clamp(1, 45);
+    let count = count.clamp(1, crate::types::MAX_COLUMNS);
     let mut widths = vec![0.0; count];
     let mut gaps = vec![if gap.is_finite() { gap.max(0.0) } else { 0.0 }; count];
     for (index, (width, space)) in columns.take(count).enumerate() {
@@ -283,7 +283,7 @@ fn effective_margins(margins: PageMargins) -> PageMargins {
     }
 }
 
-fn normalize_page_float_bands(mut bands: Vec<PageFloatBand>) -> Vec<PageFloatBand> {
+pub(crate) fn normalize_page_float_bands(mut bands: Vec<PageFloatBand>) -> Vec<PageFloatBand> {
     bands.retain(|band| band.top < band.bottom);
     bands.sort_by(|a, b| a.top.total_cmp(&b.top));
     let mut merged: Vec<PageFloatBand> = Vec::with_capacity(bands.len());
@@ -296,6 +296,29 @@ fn normalize_page_float_bands(mut bands: Vec<PageFloatBand>) -> Vec<PageFloatBan
         }
     }
     merged
+}
+
+fn overlaps_band(bands: &[PageFloatBand], top: f64, bottom: f64) -> bool {
+    let first = bands.partition_point(|band| band.bottom <= top);
+    bands
+        .get(first)
+        .is_some_and(|band| band.top < bottom && band.bottom > top)
+}
+
+pub(crate) fn exclude_bands(
+    marks: &mut [bool],
+    mut y: f64,
+    lines: &[TypesetRow],
+    bands: &[PageFloatBand],
+) {
+    if bands.is_empty() {
+        return;
+    }
+    for (mark, line) in marks.iter_mut().zip(lines) {
+        let top = y + line.float_skip_before.unwrap_or(0.0);
+        y = top + line.line_height;
+        *mark &= !overlaps_band(bands, top, y);
+    }
 }
 
 /// The page/column cursor and the pages it has produced so far.
@@ -369,6 +392,7 @@ impl Paginator {
         columns: ColumnLayout,
         footnote_reserved_heights: Option<std::collections::BTreeMap<String, f64>>,
     ) -> Result<Self, LayoutError> {
+        let columns = columns.clamped();
         let margins = effective_margins(margins);
         let content_height = (page_size.h - margins.bottom) - margins.top;
         if content_height <= 0.0 {
@@ -512,7 +536,7 @@ impl Paginator {
         paginator.resumed_pending = Some((
             geometry.pending_page_size.clone(),
             geometry.pending_margins.clone(),
-            geometry.pending_columns.clone(),
+            geometry.pending_columns.clone().map(ColumnLayout::clamped),
         ));
         paginator.start_page_number = start_page_number;
         paginator.leading_spacing_spent = geometry.leading_spacing_spent;
@@ -855,6 +879,7 @@ impl Paginator {
             self.pages[page_index].footnote_reserved_height = (reserved > 0.0).then_some(reserved);
         }
         self.pages[page_index].float_bands = float_bands;
+        self.pages[page_index].unobstructed_lines.clear();
         self.column_capacities[idx] = None;
         self.pages[page_index].size = self.page_size.clone();
         self.pages[page_index].margins = margins;
@@ -941,6 +966,7 @@ impl Paginator {
             number: page_number,
             fragments: Vec::new(),
             float_bands,
+            unobstructed_lines: Default::default(),
             opening_fragment_geometry: None,
             margins,
             body_margins,
@@ -1203,7 +1229,7 @@ impl Paginator {
         space_before: f64,
         space_after: f64,
     ) -> (f64, f64) {
-        self.add_fragment_with_trailing(fragment, height, space_before, space_after, 0.0)
+        self.add_fragment_with_trailing(fragment, height, space_before, space_after, 0.0, &[])
     }
 
     pub(crate) fn add_fragment_with_trailing(
@@ -1213,6 +1239,7 @@ impl Paginator {
         space_before: f64,
         space_after: f64,
         trailing: f64,
+        lines: &[TypesetRow],
     ) -> (f64, f64) {
         // Read deferred spacing before fitting can advance the state.
         let cur = self.get_current();
@@ -1284,6 +1311,22 @@ impl Paginator {
         if self.pages[page_index].fragments.is_empty() {
             let opening_geometry = opening_geometry.filter(|geometry| !geometry.matches(self, idx));
             self.pages[page_index].opening_fragment_geometry = opening_geometry;
+        }
+        if let Fragment::Paragraph(paragraph) = &fragment
+            && paragraph.width == width
+            && !lines.is_empty()
+        {
+            let page = &mut self.pages[page_index];
+            let mut marks: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    line.left_offset.unwrap_or(0.0) == 0.0
+                        && line.right_offset.unwrap_or(0.0) == 0.0
+                        && line.segments.as_ref().is_none_or(Vec::is_empty)
+                })
+                .collect();
+            exclude_bands(&mut marks, y, lines, &page.float_bands);
+            page.unobstructed_lines.insert(paragraph.line_key(), marks);
         }
         self.pages[page_index].fragments.push(fragment);
         if self.pages[page_index].fragments.len() == 1 {
@@ -1363,7 +1406,7 @@ impl Paginator {
         let pristine = self.pristine_page();
         self.pending_columns = None;
         self.balanced_page = None;
-        self.columns = new_columns;
+        self.columns = new_columns.clamped();
         self.column_width = calculate_column_width(
             self.page_size.w,
             self.margins.left,
@@ -1398,7 +1441,7 @@ impl Paginator {
     /// Queues a column layout for the next page, leaving the band in force to
     /// finish the sheet in progress.
     pub fn queue_columns(&mut self, new_columns: ColumnLayout) {
-        self.pending_columns = Some(new_columns);
+        self.pending_columns = Some(new_columns.clamped());
     }
 
     /// Applies or queues page geometry for subsequently created pages.
@@ -1507,8 +1550,12 @@ impl Paginator {
         if deepest + delta > limit || self.states[idx].pen_y + delta > limit {
             return None;
         }
-        for fragment in &mut self.pages[page_index].fragments {
+        let page = &mut self.pages[page_index];
+        for fragment in &mut page.fragments {
             if fragment.flow_box().is_some_and(|(y, _, _)| y >= first) {
+                if let Fragment::Paragraph(p) = fragment {
+                    page.unobstructed_lines.remove(&p.line_key());
+                }
                 fragment.shift_y(delta);
             }
         }
@@ -1612,9 +1659,7 @@ impl crate::column_balancing::ColumnBalancePaginator for Paginator {
 
     fn has_float_band_in_region(&mut self, top: f64, bottom: f64) -> bool {
         let idx = self.get_current();
-        self.float_bands(idx)
-            .iter()
-            .any(|band| band.top < bottom && band.bottom > top)
+        overlaps_band(self.float_bands(idx), top, bottom)
     }
 
     fn deferred_spacing(&mut self) -> f64 {

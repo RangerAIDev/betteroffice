@@ -1,5 +1,52 @@
 # @betteroffice/vsdx
 
+## 0.3.2
+
+### Patch Changes
+
+- ea42a71: Resolving masters and validating VSDX files no longer crashes on circular group references or very long group chains.
+
+## 0.3.1
+
+### Patch Changes
+
+- 8b767d1: With collaboration on, undoing a move, resize, rotation, shape data edit or connector reroute now reaches the other collaborators, so every peer shows the same diagram. Removals stay refused for formulas from the file, cells under a lock, and locks protecting a cell.
+- f4c3172: Dashed Visio lines now draw as dashes on screen and in browser PNG exports. The dash length follows the line width, as in native PNG exports; it was clamped to three inches, so dashes looked solid.
+- 5041e97: VSDX uses engine glyph outlines by default for registered fonts on screen and in PNG exports. Shaped text shares spacing and positions with wrapping and carets. New public Rust glyph-run items are hidden and internal to the diagram raster crate, not a stable interface.
+- d219026: Browser and native PNG rendering now use font outlines for single-style right-to-left diagram lines when the registered font covers the text.
+- 04913f8: A WOFF2 font face passed to `openDiagram` or `registerFont` now fails with `unsupported font face codec: woff2` instead of a generic font parse error.
+- d9d03c9: Includes a browser worker bundle in the package distribution.
+- Updated dependencies [7b2aee7]
+- Updated dependencies [3a284a9]
+- Updated dependencies [a252262]
+- Updated dependencies [e3868a7]
+- Updated dependencies [ca6d115]
+- Updated dependencies [e452fb5]
+- Updated dependencies [2fe9952]
+- Updated dependencies [71c52b6]
+- Updated dependencies [21815d4]
+- Updated dependencies [e163044]
+- Updated dependencies [662a971]
+  - @betteroffice/fonts@0.6.0
+
+## 0.3.0
+
+### Minor Changes
+
+- ad45f86: Adds opt-in `decodeFontFace` for packed fonts. Format package roots return a promise of `font` and optional `payload` ArrayBuffers; native bindings return byte arrays synchronously. Invalid options and decode errors reject or throw without retrying another decoder.
+- f2b448d: Breaking: `exportPng(pageIndex, scale)` is now `await renderPng({ page: pageIndex }, { scale })`, painted through the canvas. It rejects with `PngExportError` rather than substitute a font, or when no canvas exists. `paintPage` now draws letter spacing and underline.
+
+### Patch Changes
+
+- fa2717d: Every engine now reads decimal numbers back exactly. Drawing groups whose scaled child coordinates have long decimals stay intact on save.
+- 53502c6: Large bundled font faces decode outside the PPTX worker's engine, and registering a font in WebAssembly copies its bytes once, which lowers worker memory for CJK presentations. Rust callers must replace `EditSession::register_measure_font` with `register_owned_measure_font` and pass a `Vec<u8>`.
+- 486e205: The WebAssembly engines are built with a single codegen unit, so the optimizer sees each crate whole and the engines download smaller.
+- 78fc176: Vsdx placeholders now show their reason label, upright at label size, as the PNG rasterizer drew it. Before, the label was set in page units, far too large and off the box.
+- a9ef470: Vsdx placeholders are drawn as a thin dashed outline, in the editor and in exported PNGs, instead of a solid grey block.
+- 4468435: Vsdx text no longer collapses on Linux Chromium. The painter sets real-pixel font sizes with unrounded advances, so a registered face keeps its letters apart.
+- e6d5c52: Package exports now carry a `default` condition next to `import`, so webpack consumers (`next build --webpack`, including editors loaded with `next/dynamic`) resolve every entry instead of failing with "Package path is not exported".
+- f2df1e8: Collaboration updates with invalid UTF-8 text or oversized length prefixes are refused with an error instead of being applied. The macOS app now builds the same yrs as every other target.
+
 ## 0.2.0
 
 ## 0.1.0

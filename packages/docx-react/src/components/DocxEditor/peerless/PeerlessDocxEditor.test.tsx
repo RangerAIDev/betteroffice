@@ -1,6 +1,6 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator';
-import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
-import { createRef, Profiler, startTransition, Suspense, useEffect, useLayoutEffect, useState } from 'react';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { createRef, Profiler, startTransition, StrictMode, Suspense, useEffect, useLayoutEffect, useState } from 'react';
 import * as measurement from '@betteroffice/docx/layout';
 import * as utils from '@betteroffice/docx/utils';
 import * as yrs from '@betteroffice/docx/yrs';
@@ -14,6 +14,8 @@ import type {
   DocxEngineWorkerRequest,
   DocxEngineWorkerResponse,
 } from '@betteroffice/docx/yrs';
+import { spyOnFontFetch } from '../../../../../fonts/src/fontFetch.test-support';
+import type { FontProvider } from '@betteroffice/fonts/options';
 import docxPackage from '../../../../../docx/package.json';
 import { DocxEditor, type DocxEditorProps, type DocxEditorRef, type DocxErrorInfo } from '../../DocxEditor';
 import { defineDocxPlugin } from '../../../plugins/defineDocxPlugin';
@@ -39,15 +41,20 @@ import { createFramePresentation } from './framePresentation';
 import { inputs, proposalHost } from './workerProposalHost.testing';
 import { peerlessPreviewPaint } from './WorkerDocumentPreview';
 import * as clipboard from './clipboard';
+import * as clipboardHtml from '../internals/clipboardHtml';
+import * as pasteText from '../pasteOptions/pasteText';
 import * as reviewLayer from '../../sidebar/TrackedChangesReview';
 import * as sidebarView from '../../UnifiedSidebar';
+import * as workerCommentsHook from './useWorkerComments';
 import type { ReactSidebarItem } from '../../../plugin-api/types';
 import { toast } from 'sonner';
 import { buildReportIssueUrl } from '../../reportIssue';
 import { ToolbarCommandButton } from '../../toolbar/ToolbarCommand';
 import * as toolbarView from '../DocxEditorToolbar';
 import { useEditorChrome } from '../../EditorToolbarContext';
+import { systemAutosaveTimers } from '../../../../../../shared/autosave/autosave';
 import { loadMenuList } from '../../../../../../shared/react-toolbar/menuListLoader';
+import * as focusTracker from '../../../../../../shared/plugin-host/focusTracker';
 
 await loadMenuList();
 
@@ -106,15 +113,37 @@ class FakeWorker {
   initial: DocxCommandInitReply | undefined;
   text = '';
   holdEdits = false;
+  holdSave = false;
   refuseNextEdit = false;
   refused = new Set<number>();
   fontRevision = 0;
   pendingReplies: DocxEngineWorkerResponse[] = [];
+  nextSaveReport?: Extract<DocxEngineWorkerResponse, { ok: true }>['saveReport'];
   outOfMemory = false;
   checkpoints: { state: Uint8Array; epoch: number; version: number; throughSeq: number }[] = [];
+  lastPaste: { version: number; length: number } | null = null;
+  selection: yrs.DocxCommandSelection | null = null;
 
   constructor() {
     workers.push(this);
+  }
+
+  paste(command: { kind: string; payload: unknown }, version: number): 'applied' | 'refused' | null {
+    if (command.kind !== 'pasteFragment' && command.kind !== 'replacePasteFragment') return null;
+    const payload = command.payload as { fragment: yrs.DocxClipboardFragment; merge?: boolean; plain?: boolean };
+    const text = payload.fragment.paragraphs.map(paragraph => paragraph.text).join('\n');
+    const last = this.lastPaste;
+    this.lastPaste = null;
+    if (command.kind === 'pasteFragment') {
+      this.text += text;
+      this.lastPaste = { version: version + 1, length: text.length };
+      return 'applied';
+    }
+    if (!last || last.version !== version) return 'refused';
+    const chosen = `${payload.merge ? '<merge>' : payload.plain ? '<plain>' : '<source>'}${text}`;
+    this.text = this.text.slice(0, this.text.length - last.length) + chosen;
+    this.lastPaste = { version: version + 1, length: chosen.length };
+    return 'applied';
   }
 
   documentVersion() {
@@ -131,7 +160,7 @@ class FakeWorker {
     } else if (message.type === 'checkpoint' && this.initial) {
       const { epoch, version, throughSeq } = this.initial;
       const checkpoint = { state: new TextEncoder().encode(this.text), epoch, version, throughSeq,
-        recoveryState: { selection: null, storedMarks: null, stickyPositions: [], cellSelection: null,
+        recoveryState: { selection: this.selection, storedMarks: null, stickyPositions: [], cellSelection: null,
           proposals: { previewVersion: 0, entries: [] }, selections: [] } };
       this.checkpoints.push(checkpoint);
       response = { id: message.id, ok: true, checkpoint: { ...checkpoint, state: checkpoint.state.slice() } };
@@ -151,7 +180,14 @@ class FakeWorker {
     } else if (message.type === 'fontRequirements') {
       response = { id: message.id, ok: true, requirementsJson: JSON.stringify(fontRequirements) };
     } else if (message.type === 'save') {
-      response = { id: message.id, ok: true, saved: realSurface ? new TextEncoder().encode(this.text).buffer : Uint8Array.of(4, 5).buffer, updates: [], version: 'saved' };
+      response = {
+        id: message.id, ok: true,
+        saved: realSurface ? new TextEncoder().encode(this.text).buffer : Uint8Array.of(4, 5).buffer,
+        updates: [], version: 'saved',
+        ...(this.nextSaveReport ? { saveReport: this.nextSaveReport } : {}),
+      };
+      this.nextSaveReport = undefined;
+      if (this.holdSave) { this.pendingReplies.push(response); return; }
     } else if (message.type === 'documentRead') {
       response = { id: message.id, ok: true, read: { version: 'worker-version', value: message.read.kind === 'clipboardSlice' ? { text: 'Selected text', fragment: null }
         : message.read.kind === 'headings'
@@ -161,6 +197,7 @@ class FakeWorker {
         : message.read.kind === 'searchText' ? { matches: [], carried: -1 }
         : message.read.kind === 'rangeHighlights' || message.read.kind === 'reviewSnapshot' || message.read.kind === 'sidebar' ? null
         : message.read.kind === 'toolbarMetadata' ? { styles: [], fontFamilies: [] }
+        : message.read.kind === 'commentLiveness' ? { live: [] }
         : message.read.kind === 'navigationTarget' ? { loc: { story: 'body', paraId: 'heading', offset: 0 }, position: 1 }
         : message.read.kind === 'listStories' ? { ok: true, version: 'worker-version', stories: [{ story: 'hf:rId3', kind: 'header', root: 'hf:rId3' }] }
         : message.read.kind === 'readStories' ? { ok: true, version: 'worker-version', view: 'accepted', stories: [{ story: 'hf:rId3', ok: true, paragraphs: [] }], truncated: false }
@@ -168,9 +205,10 @@ class FakeWorker {
     } else if (message.type === 'requestFullFrame' && this.initial) {
       response = { id: message.id, ok: true, commandAck: { ...this.initial, frame: { ...commandFrame(this.initial.throughSeq + 1), coversThroughSeq: this.initial.throughSeq } } };
     } else if (message.type === 'commandInit') {
-      const { session, incarnation, epoch, version = 0, throughSeq = 0, readOnly, layoutRevision } = message.request;
+      const { session, incarnation, epoch, version = 0, throughSeq = 0, readOnly, layoutRevision, recoveryState } = message.request;
+      this.selection = recoveryState?.selection ?? null;
       const initial: DocxCommandInitReply = {
-        session, incarnation, epoch, version, throughSeq, outcomes: [], selection: null,
+        session, incarnation, epoch, version, throughSeq, outcomes: [], selection: this.selection,
         editState: {
           readOnly, toolbar: null, effectiveFormatting: null, storedMarks: null, ...this.documentVersion(),
           canUndo: false, canRedo: false, hyperlink: null, tableContext: null,
@@ -193,21 +231,28 @@ class FakeWorker {
       this.refuseNextEdit = false;
       const cancelled = command.afterSeq !== undefined && this.refused.has(command.afterSeq);
       if (refused || cancelled) this.refused.add(command.seq);
+      const pasted = refused || cancelled ? null : this.paste(command, state.version);
+      if (pasted === 'refused') this.refused.add(command.seq);
       const readOnly = !refused && !cancelled && command.kind === 'setReadOnly'
         ? (command.payload as { readOnly: boolean }).readOnly : state.editState.readOnly;
       if (!refused && !cancelled && command.kind === 'insertText') this.text += (command.payload as { text: string }).text;
+      if (pasted === 'applied') {
+        const caret = { story: 'body', paraId: 'a', offset: this.text.length };
+        this.selection = { anchor: caret, focus: caret };
+      }
       const ack = {
         session: state.session, incarnation: state.incarnation, epoch: state.epoch,
-        version: state.version + (!refused && !cancelled && command.kind === 'insertText' ? 1 : 0), throughSeq: command.seq,
+        version: state.version + ((!refused && !cancelled && command.kind === 'insertText') || pasted === 'applied' ? 1 : 0), throughSeq: command.seq,
         outcomes: [{
           seq: command.seq,
-          status: refused ? 'refused' as const : cancelled ? 'cancelled' as const :
-            command.kind === 'insertText' ? 'applied' as const : 'noop' as const,
+          status: refused ? 'refused' as const : cancelled ? 'cancelled' as const : pasted === 'refused' ? 'refused' as const :
+            command.kind === 'insertText' || pasted === 'applied' ? 'applied' as const : 'noop' as const,
           ...(refused ? { reason: readOnlyRefusal ? 'read-only' : 'stale-version' } :
-            cancelled ? { reason: 'dependency-refused' } : {}),
+            cancelled ? { reason: 'dependency-refused' } : pasted === 'refused' ? { reason: 'paste-changed' } : {}),
         }],
         editState: { ...state.editState, readOnly, ...this.documentVersion() },
         ...((command.kind === 'select' || (command.kind === 'navigate' && (command.payload as yrs.DocxCommandPayloads['navigate']).extend)) ? { selection: { anchor: { story: 'body', paraId: 'a', offset: 0 }, focus: { story: 'body', paraId: 'a', offset: 13 } } } : {}),
+        ...(pasted === 'applied' ? { selection: this.selection } : {}),
         ...(realSurface ? { frame: { ...commandFrame(command.seq + 1), coversThroughSeq: command.seq } } : {}),
       };
       this.initial = { ...state, ...ack };
@@ -377,8 +422,9 @@ beforeEach(() => {
   restorers.push(() => coreSession.mockRestore(), () => surface.mockRestore());
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
   for (const restore of restorers.splice(0).reverse()) restore();
   resetEngineChoiceForTests();
 });
@@ -883,6 +929,48 @@ test('unmanaged plugin sidebar items are placed from worker geometry without plu
 const noteComment = (id: number, text: string, extra: object = {}) => ({ id, author: 'Host', date: '2026-02-01T00:00:00Z',
   content: [{ type: 'paragraph' as const, formatting: {}, content: [{ type: 'run' as const, formatting: {}, content: [{ type: 'text' as const, text }] }] }], ...extra });
 
+for (const hide of [{ commentsSidebarOpen: false }, { readOnly: true }]) {
+  test(`orphan cleanup resumes with a drafted comment after ${'readOnly' in hide ? 'switching to read-only' : 'closing the sidebar'}`, async () => {
+    const h = proposalHost();
+    const comments = [noteComment(3, 'Anchored note')];
+    const metadata = hostMetadata();
+    Object.assign(metadata.envelope.document.package.document, { comments });
+    hostJson = JSON.stringify(metadata);
+    let live = [3];
+    const read = yrs.ResidentEngineWorkerClient.prototype.documentRead;
+    const reads = spyOn(yrs.ResidentEngineWorkerClient.prototype, 'documentRead').mockImplementation(function (this: yrs.ResidentEngineWorkerClient, request) {
+      if (request.kind === 'commentLiveness') return Promise.resolve({ version: h.snapshot().version, value: { live, comments } }) as never;
+      return read.call(this, request) as never;
+    });
+    const selection = { anchor: { story: 'body', paraId: 'p', offset: 1 }, focus: { story: 'body', paraId: 'p', offset: 2 } };
+    const useComments = workerCommentsHook.useWorkerComments;
+    let composer!: ReturnType<typeof useComments>;
+    const hook = spyOn(workerCommentsHook, 'useWorkerComments').mockImplementation(options => {
+      composer = useComments({ ...options, selectionAnchor: () => ({ y: 48, right: 0 }),
+        controller: { ...options.controller, beginComment: async () => ({ binding: h.binding, selection }) } });
+      return composer;
+    });
+    restorers.push(() => reads.mockRestore(), () => hook.mockRestore(), () => h.controller.dispose());
+    const deleted = mock(() => {});
+    const changed = mock(() => {});
+    const props = { ...peerlessProps, showToolbar: false, commentsSidebarOpen: true, onCommentDelete: deleted, onCommentsChange: changed };
+    const view = render(<DocxEditor {...props} />);
+    await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+    await act(async () => { surface.mock.calls[0]![0].onReady!(h.binding); });
+    await act(async () => { await composer.beginAddComment(); });
+    expect(composer.adding).toBe(true);
+    live = [];
+    await act(async () => { await h.submit('insertText', { text: 'x' }, {}).ack; });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); });
+    expect(deleted).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    view.rerender(<DocxEditor {...props} {...hide} />);
+    expect(composer.adding).toBe(true);
+    await waitFor(() => expect(deleted).toHaveBeenCalledTimes(1));
+    expect(changed).toHaveBeenCalledWith([]);
+  });
+}
+
 test('comment cards retain fixed positions through an edit until current review geometry arrives', async () => {
   const h = proposalHost({ automatic: false });
   const pages = [{ page: { pageId: '0', pageIndex: 0 },
@@ -1337,6 +1425,77 @@ test('previewFirstPage previews a cut of the source before the whole source open
   expect(Buffer.from(cut.source.bytes!)).toEqual(Buffer.from(whole.source.bytes!));
 });
 
+test('a cut preview leaves the tracked paragraph mark a text item while the whole source names its face', async () => {
+  fontRequirements = [{ key: 'calibri|0|0', family: 'Calibri', bold: false, italic: false }];
+  const bundled = Uint8Array.of(21, 22).buffer;
+  render(<DocxEditor {...peerlessProps} previewFirstPage showToolbar={false} measurementFontProvider={{ resolve: () => async () => bundled }} />);
+  await waitFor(() => expect(requests.some(request => request.type === 'commandInit')).toBe(true));
+  const preview = requests.find(request => request.type === 'previewSource');
+  const init = requests.find(request => request.type === 'commandInit');
+  if (preview?.type !== 'previewSource' || init?.type !== 'commandInit') throw new Error('Worker did not preview');
+  const mark = '@betteroffice/fonts/paragraph-mark';
+  const chains = (extras: string) => JSON.parse(extras).fontChains as Record<string, number[]>;
+  const whole = chains(init.request.extras);
+  expect(Object.keys(chains(preview.preview.extras!))).toEqual(['calibri|0|0']);
+  expect(JSON.parse(preview.preview.layoutInput).measurement.fontChains).not.toHaveProperty(mark);
+  expect(whole[mark]).toEqual(whole['calibri|0|0']!.slice(0, 1));
+});
+
+const PARAGRAPH_MARK = '@betteroffice/fonts/paragraph-mark';
+const calibriRequirement = { key: 'calibri|0|0', family: 'Calibri', bold: false, italic: false };
+const arialRequirement = { key: 'arial|0|0', family: 'Arial', bold: false, italic: false };
+
+function fontEnvironmentChains() {
+  return requests.flatMap(request => request.type === 'edit' && request.command.kind === 'setFontEnvironment'
+    ? [(request.command.payload as yrs.DocxCommandPayloads['setFontEnvironment']).chains] : []);
+}
+
+const fontRequirementQueries = () => requests.filter(request => request.type === 'fontRequirements').length;
+
+async function hintFontRequirements(next: measurement.ResidentFontRequirement[]) {
+  fontRequirements = next;
+  const worker = workers[0]!;
+  const { session, incarnation, epoch } = worker.initial!;
+  const hint = () => act(async () => {
+    worker.onmessage?.({ data: { id: 0, ok: true, fontRequirementsHint: { session, incarnation, epoch } } } as MessageEvent<DocxEngineWorkerResponse>);
+  });
+  const asked = fontRequirementQueries();
+  await hint();
+  await waitFor(() => expect(fontRequirementQueries()).toBe(asked + 1), { timeout: 3000 });
+  await hint();
+  await waitFor(() => expect(fontRequirementQueries()).toBe(asked + 2), { timeout: 3000 });
+}
+
+test('an edit that drops the default family from the requirements sends no font environment and keeps the paragraph mark face', async () => {
+  fontRequirements = [calibriRequirement, arialRequirement];
+  const bundled = Uint8Array.of(21, 22).buffer;
+  render(<DocxEditor {...peerlessProps} measurementFontProvider={{ resolve: () => async () => bundled }} />);
+  await waitFor(() => expect(binding).toBeDefined());
+  const init = requests.find(request => request.type === 'commandInit');
+  if (init?.type !== 'commandInit') throw new Error('command initialization missing');
+  expect(JSON.parse(init.request.extras).fontChains).toHaveProperty(PARAGRAPH_MARK);
+  await hintFontRequirements([arialRequirement]);
+  expect(fontEnvironmentChains()).toHaveLength(0);
+});
+
+test('an edit that brings a picked default family into the requirements sends no font environment beyond the pick', async () => {
+  fontRequirements = [arialRequirement];
+  const bundled = Uint8Array.of(21, 22).buffer;
+  const ref = createRef<DocxEditorRef>();
+  render(<DocxEditor {...peerlessProps} ref={ref} measurementFontProvider={{ resolve: () => async () => bundled }} />);
+  await waitFor(() => expect(binding).toBeDefined());
+  const init = requests.find(request => request.type === 'commandInit');
+  if (init?.type !== 'commandInit') throw new Error('command initialization missing');
+  expect(JSON.parse(init.request.extras).fontChains).not.toHaveProperty(PARAGRAPH_MARK);
+  selectWorkerText();
+  await act(async () => { await ref.current!.commands.execute('fontFamily', { family: 'Calibri' }); });
+  await waitFor(() => expect(fontEnvironmentChains()).toHaveLength(1));
+  expect(fontEnvironmentChains()[0]).toHaveProperty('calibri|0|0');
+  await hintFontRequirements([arialRequirement, calibriRequirement]);
+  expect(fontEnvironmentChains()).toHaveLength(1);
+  expect(fontEnvironmentChains()[0]).not.toHaveProperty(PARAGRAPH_MARK);
+});
+
 test('a declined source cut previews the whole source before the command session', async () => {
   refuseCut = true;
   render(<DocxEditor {...peerlessProps} previewFirstPage showToolbar={false} />);
@@ -1542,6 +1701,37 @@ test('font callbacks follow worker readiness and a reverted provider is reapplie
   await waitFor(() => expect(onFontsLoaded).toHaveBeenCalledTimes(3));
   expect(requests.filter(request => request.type === 'openSource')).toHaveLength(1);
   expect(coreSession).not.toHaveBeenCalled();
+});
+
+test('changing preloadFontScripts refreshes the open worker font environment', async () => {
+  const spec = { slot: 0, fill: true, source: {
+    ref: { format: 1, index: 'slices.json', indexSha256: '0'.repeat(64) },
+    urls: { 'slices.json': 'https://fonts.example/slices.json' },
+  } };
+  const measure = spyOn(measurement, 'createRustMeasureSource').mockImplementation(({ engine, fill }) => {
+    const preload = fill?.includes('cjk-kr') === true;
+    return {
+      setCompat() {}, setEmbeddedFaces() {}, coverageCheck: () => () => true, clear() {},
+      async prepareFontRequirements() {
+        if (preload) engine.registerFont(Uint8Array.of(1, 2));
+        return preload;
+      },
+      measurementConfigForRequirements: () => ({ fontChains: {}, defaults: { fontFamily: 'Calibri', fontSize: 11 },
+        compat: { noLeading: false, doNotExpandShiftReturn: false }, authoritativeShaping: true }),
+      progressiveFonts: async () => preload ? [spec] : [],
+    };
+  });
+  restorers.push(() => measure.mockRestore());
+  const view = render(<DocxEditor {...peerlessProps} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const environments = () => requests.flatMap(request => request.type === 'edit' && request.command.kind === 'setFontEnvironment'
+    ? [(request.command.payload as yrs.DocxCommandPayloads['setFontEnvironment']).progressive] : []);
+  expect(environments()).toEqual([]);
+  view.rerender(<DocxEditor {...peerlessProps} preloadFontScripts={['cjk-kr']} />);
+  await waitFor(() => expect(environments()).toEqual([[spec]]));
+  view.rerender(<DocxEditor {...peerlessProps} />);
+  await waitFor(() => expect(environments()).toEqual([[spec], undefined]));
+  expect(requests.filter(request => request.type === 'commandInit')).toHaveLength(1);
 });
 
 test('a 404 URL font reports a recoverable error after the peerless editor opens', async () => {
@@ -1876,6 +2066,31 @@ test('worker shell save flushes pending edits and calls host callbacks without a
   expect(coreSession).not.toHaveBeenCalled();
 });
 
+test('worker onSave receives an info object with each save', async () => {
+  const ref = createRef<DocxEditorRef>();
+  const onSave = mock<NonNullable<DocxEditorProps['onSave']>>(() => {});
+  const view = render(<DocxEditor {...peerlessProps} ref={ref} onSave={onSave} downloadOnSave={false} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const report: NonNullable<FakeWorker['nextSaveReport']> = {
+    keptUnchanged: { structure: 1, paragraphs: [{
+      part: 'word/document.xml', ordinal: 1, text: 'TargetPlace', scope: 'paragraph', dropped: ['w:smartTag'],
+    }] },
+    structureDropped: [{ part: 'word/header1.xml', dropped: ['w:smartTag'], paragraphs: [] }],
+  };
+  workers.at(-1)!.nextSaveReport = report;
+
+  const saved = await ref.current!.save();
+  expect(saved).toBeInstanceOf(ArrayBuffer);
+  expect(onSave.mock.calls[0] as unknown[]).toEqual([saved, report]);
+
+  await act(async () => { expect(await ref.current!.commands.execute('save', null)).toMatchObject({ ok: true }); });
+  expect(onSave).toHaveBeenCalledTimes(2);
+  expect(onSave.mock.calls[1]).toStrictEqual([expect.any(ArrayBuffer), {
+    keptUnchanged: undefined,
+    structureDropped: undefined,
+  }]);
+});
+
 test.each(['hover', 'focus', 'control', 'meta'])('save intent from %s is sent once per worker session', async (intent) => {
   const ref = createRef<DocxEditorRef>();
   const toolbar = <ToolbarCommandButton id="save" />;
@@ -1918,7 +2133,7 @@ test.each(['hover', 'focus'])('the File menu Save control prepares saving on %s'
   expect(requests.filter(request => request.type === 'prepare-save')).toHaveLength(1);
 });
 
-test('the first accepted edit prepares saving once per worker session', async () => {
+function captureRealBinding() {
   surface.mockRestore();
   realSurface = true;
   const original = sessionHook.usePeerlessEditSession;
@@ -1928,6 +2143,46 @@ test('the first accepted edit prepares saving once per worker session', async ()
     return result;
   });
   restorers.push(() => hook.mockRestore());
+}
+
+test('keeps an undelivered document dirty and autosaves once when onSave returns', async () => {
+  captureRealBinding();
+  const timer = spyOn(systemAutosaveTimers, 'setTimeout').mockReturnValue(undefined);
+  restorers.push(() => timer.mockRestore());
+  const ref = createRef<DocxEditorRef>();
+  const states: string[] = [];
+  const onSave = mock((_bytes: ArrayBuffer) => {});
+  const editor = (online: boolean) => <DocxEditor {...peerlessProps} ref={ref} showToolbar={false}
+    autosave onSave={online ? onSave : undefined} onSaveState={state => states.push(state)} />;
+  const view = render(editor(true));
+  await waitFor(() => expect(ref.current!.commands.getState('save').enabled).toBe(true));
+  const worker = workers[0]!;
+  worker.holdSave = true;
+  await act(async () => {
+    const submitted = binding!.commands.submit({ kind: 'insertText', payload: { text: 'edited' } });
+    if (submitted.status !== 'submitted') throw new Error('edit not submitted');
+    expect((await submitted.ticket.ack).status).toBe('applied');
+  });
+  expect(timer).toHaveBeenCalledTimes(1);
+  await act(async () => { timer.mock.calls[0]![0](); });
+  await waitFor(() => expect(worker.pendingReplies).toHaveLength(1));
+  view.rerender(editor(false));
+  worker.holdSave = false;
+  await act(async () => worker.onmessage?.({ data: worker.pendingReplies.shift()! } as MessageEvent<DocxEngineWorkerResponse>));
+  expect(states).toEqual(['idle', 'dirty', 'saving', 'dirty']);
+  expect(onSave).not.toHaveBeenCalled();
+  expect(timer).toHaveBeenCalledTimes(1);
+
+  view.rerender(editor(true));
+  expect(timer).toHaveBeenCalledTimes(2);
+  await act(async () => { timer.mock.calls[1]![0](); });
+  await waitFor(() => expect(states.slice(-2)).toEqual(['saving', 'saved']));
+  expect(onSave).toHaveBeenCalledTimes(1);
+  expect(new TextDecoder().decode(onSave.mock.calls[0]![0])).toBe('edited');
+});
+
+test('the first accepted edit prepares saving once per worker session', async () => {
+  captureRealBinding();
   const ref = createRef<DocxEditorRef>();
   const onDocumentChange = mock(() => {});
   const view = render(<DocxEditor {...peerlessProps} ref={ref} onDocumentChange={onDocumentChange} showToolbar={false} />);
@@ -2101,7 +2356,12 @@ test('a property-dialog command failure reports a recoverable error and keeps th
   const onError = mock((_error: Error, _info?: DocxErrorInfo) => {});
   const view = render(<DocxEditor {...peerlessProps} ref={ref} onError={onError} />);
   await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
-  const read = spyOn(yrs.ResidentEngineWorkerClient.prototype, 'documentRead').mockRejectedValueOnce(failure);
+  const original = yrs.ResidentEngineWorkerClient.prototype.documentReadAt;
+  const read = spyOn(yrs.ResidentEngineWorkerClient.prototype, 'documentReadAt').mockImplementation(function (
+    this: yrs.ResidentEngineWorkerClient, request: { kind: string; target?: { kind: string } }, token: string) {
+    return request.kind === 'properties' && request.target?.kind === 'watermark'
+      ? Promise.reject(failure) : original.call(this, request as never, token);
+  } as never);
   restorers.push(() => read.mockRestore());
   await act(async () => { expect(await ref.current!.commands.execute('watermark', null)).toMatchObject({ ok: false }); });
   expect(onError.mock.calls).toEqual([[failure, { recoverable: true }]]);
@@ -2421,6 +2681,18 @@ test('a recoverable presentation failure reaches the host without closing the do
   expect(view.queryByText(stall.message)).toBeNull();
 });
 
+test('a collaboration worker crash after open shows the recovery explanation', async () => {
+  surface.mockRestore();
+  realSurface = true;
+  const view = render(<DocxEditor {...peerlessProps} collaboration={{ onReplica() {} }} />);
+  await waitFor(() => expect(view.container.querySelector('.paged-editor__input')).toBeTruthy());
+  act(() => workers[0]!.onerror?.({ message: 'Worker stopped' } as ErrorEvent));
+  const failure = await view.findByRole('alert');
+  expect(failure.textContent).toContain('The editor stopped and could not restore your recent changes. The file itself is not damaged.');
+  expect(failure.textContent).not.toMatch(/The file may be damaged|Couldn't open this document/);
+  expect(workers).toHaveLength(1);
+});
+
 for (const [name, update, message] of [
   ['read-only', { readOnly: true }, 'DOCX read-only transition was rejected'],
   ['render', { showHiddenText: true }, 'DOCX render environment was rejected: stale-version'],
@@ -2439,14 +2711,16 @@ for (const [name, update, message] of [
 }
 
 test('a failed open reaches the host without recoverable metadata', async () => {
+  failWholeOpen = true;
+  surface.mockRestore();
+  realSurface = true;
   const onError = mock((_error: Error, _info?: DocxErrorInfo) => {});
   const view = render(<DocxEditor {...peerlessProps} onError={onError} />);
-  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
-  const failure = new Error('worker failed to open');
-  act(() => { surface.mock.calls.at(-1)![0].sessionOptions.onError!(failure); });
-  expect(onError.mock.calls).toEqual([[failure]]);
-  await waitFor(() => expect(view.getByText(failure.message)).toBeTruthy());
-  expect(view.queryByTestId('docx-worker-paged-editor')).toBeNull();
+  const failure = await view.findByRole('alert');
+  expect(failure.textContent).toContain("Couldn't open this document");
+  expect(failure.textContent).toContain('The file may be damaged');
+  expect(failure.textContent).not.toContain('could not restore your recent changes');
+  expect(onError.mock.calls).toEqual([[expect.objectContaining({ message: expect.stringContaining('Whole source failed to open') })]]);
 });
 
 test('a failed Blob read ends opening and reaches the shell error banner', async () => {
@@ -2774,23 +3048,108 @@ test('hybrid opt-in remounts the editor when toggled', async () => {
   expect(workers).toHaveLength(1);
 });
 
-test('context paste refuses a target changed while clipboard permission is pending', async () => {
+test('context paste follows a peer edit but refuses a document replacement while the clipboard read is pending', async () => {
   const onError = mock(() => {});
   const view = render(<DocxEditor {...peerlessProps} showToolbar={false} onError={onError} />);
   await waitFor(() => expect(binding).toBeDefined());
   const snapshot = binding!.viewStore.getSnapshot();
-  snapshot.workerSelection = { anchor: { story: 'body', paraId: 'a', offset: 0 }, focus: { story: 'body', paraId: 'a', offset: 3 } };
-  let finish!: (text: string) => void;
-  const read = spyOn(navigator.clipboard, 'readText').mockImplementation(() => new Promise<string>((resolve) => { finish = resolve; }));
-  restorers.push(() => read.mockRestore());
+  const worker = workers[0]!;
+  const start = { story: 'body', paraId: 'a', offset: 0 };
+  snapshot.workerSelection = { anchor: start, focus: start };
+  const allowed = spyOn(clipboard, 'isPasteFragmentAllowed').mockReturnValue(true);
+  const read = spyOn(clipboardHtml, 'readClipboardFragment');
+  restorers.push(() => allowed.mockRestore(), () => read.mockRestore());
+  const startPaste = () => {
+    const pending = Promise.withResolvers<yrs.DocxClipboardFragment>();
+    read.mockReturnValueOnce(pending.promise);
+    fireEvent.contextMenu(view.getByTestId('docx-worker-paged-editor'));
+    fireEvent.click(view.getByRole('menuitem', { name: /^Paste$/ }));
+    return (text: string) => act(async () => pending.resolve({ paragraphs: [{ text }] }));
+  };
+  const finish = startPaste();
+  expect(read).toHaveBeenCalledTimes(1);
+  worker.text = 'peer ';
+  const afterPeer = { ...start, offset: worker.text.length };
+  snapshot.version += 1;
+  snapshot.selectionCause = 'remote';
+  snapshot.workerSelection = worker.selection = { anchor: afterPeer, focus: afterPeer };
+  await finish('clipboard text');
+  await waitFor(() => expect(worker.text).toBe('peer clipboard text'));
+  expect(onError).not.toHaveBeenCalled();
+
+  const finishAfterReopen = startPaste();
+  expect(read).toHaveBeenCalledTimes(2);
+  snapshot.identity.epoch += 1;
+  await finishAfterReopen('stale text');
+  expect(requests.filter(request => request.type === 'edit')).toHaveLength(1);
+  expect(worker.text).toBe('peer clipboard text');
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'Document was replaced' }), { recoverable: true });
+  await waitFor(() => expect(view.getByText('The paste could not be completed. Nothing was changed.')).toBeTruthy());
+  expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true');
+});
+
+test('a keyboard paste hands its submission to the paste recorder', async () => {
+  const allowed = spyOn(clipboard, 'isPasteFragmentAllowed').mockImplementation(() => true);
+  restorers.push(() => allowed.mockRestore());
+  const view = render(<DocxEditor {...peerlessProps} showToolbar={false} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const recorded = mock((_fragment: yrs.DocxClipboardFragment, _submission?: unknown) => {});
+  const props = surface.mock.calls.at(-1)![0] as { pasteRecorder?: { current: unknown }; onPasteFragment?: (...args: unknown[]) => boolean };
+  if (props.pasteRecorder) props.pasteRecorder.current = recorded;
+  const bold: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Bold', runs: [{ text: 'Bold', format: { other: { bold: true } } }] }] };
+  let accepted: boolean | undefined;
+  act(() => { accepted = props.onPasteFragment?.(bold, 0); });
+  expect(accepted).toBe(true);
+  await waitFor(() => expect(requests.some(request => request.type === 'edit' && request.command.kind === 'pasteFragment')).toBe(true));
+  expect(recorded).toHaveBeenCalledTimes(1);
+  const [fragment, submission] = recorded.mock.calls[0]!;
+  expect(fragment).toEqual(bold);
+  expect((submission as { status?: unknown } | undefined)?.status).toBe('submitted');
+});
+
+test('replacing a paste checks the replacement fragment and submits only an allowed one', async () => {
+  const allowed = spyOn(clipboard, 'isPasteFragmentAllowed')
+    .mockImplementation((_commands, fragment) => fragment !== undefined && fragment.paragraphs[0]?.text !== 'Refused');
+  restorers.push(() => allowed.mockRestore());
+  const view = render(<DocxEditor {...peerlessProps} showToolbar={false} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const replace = surface.mock.calls.at(-1)![0].onReplacePasteFragment!;
+  const at = { story: 'body', paraId: 'a', offset: 4 };
+  const refused: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Refused', runs: [{ text: 'Refused', format: { other: { bold: true } } }] }] };
+  const kept: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Kept', runs: [{ text: 'Kept', format: { other: { bold: true } } }] }] };
+  const replacements = () => requests.filter(request => request.type === 'edit' && request.command.kind === 'replacePasteFragment');
+  expect(replace(refused, { anchor: at, focus: at })).toBe(false);
+  expect(allowed).toHaveBeenLastCalledWith(expect.anything(), refused);
+  let outcome: unknown = false;
+  await act(async () => { outcome = replace(kept, { anchor: at, focus: at }); });
+  expect(outcome).not.toBe(false);
+  expect(allowed).toHaveBeenLastCalledWith(expect.anything(), kept);
+  await waitFor(() => expect(replacements()).toHaveLength(1));
+  expect(replacements()[0]).toMatchObject({ command: { payload: { fragment: kept, selection: { anchor: at, focus: at } } } });
+});
+
+test('with paste options off a context menu paste of a fragment derives no plain text from it', async () => {
+  const bold: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Bold', runs: [{ text: 'Bold', format: { other: { bold: true } } }] }] };
+  const allowed = spyOn(clipboard, 'isPasteFragmentAllowed').mockImplementation(() => true);
+  const read = spyOn(clipboardHtml, 'readClipboardFragment').mockImplementation(async () => structuredClone(bold));
+  const readText = spyOn(navigator.clipboard, 'readText').mockImplementation(async () => 'Bold');
+  const derived = spyOn(pasteText, 'clipboardFragmentPlainText');
+  restorers.push(() => allowed.mockRestore(), () => read.mockRestore(), () => readText.mockRestore(), () => derived.mockRestore());
+  const view = render(<DocxEditor {...peerlessProps} pasteOptions={false} showToolbar={false} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
   fireEvent.contextMenu(view.getByTestId('docx-worker-paged-editor'));
   fireEvent.click(view.getByRole('menuitem', { name: /^Paste$/ }));
-  await waitFor(() => expect(read).toHaveBeenCalled());
-  snapshot.version += 1;
-  await act(async () => finish('clipboard text'));
-  expect(requests.filter((request) => request.type === 'edit')).toHaveLength(0);
-  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'Context menu target changed' }), { recoverable: true });
-  expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true');
+  await waitFor(() => expect(requests.some(request => request.type === 'edit' && request.command.kind === 'pasteFragment')).toBe(true));
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(derived).not.toHaveBeenCalled();
+});
+
+test('suggesting mode offers no paste options and editing mode offers them', async () => {
+  const view = render(<DocxEditor {...peerlessProps} mode="suggesting" author="Writer" showToolbar={false} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  expect(surface.mock.calls.at(-1)![0].pasteOptions).toBe(false);
+  view.rerender(<DocxEditor {...peerlessProps} mode="editing" author="Writer" showToolbar={false} />);
+  await waitFor(() => expect(surface.mock.calls.at(-1)![0].pasteOptions).not.toBe(false));
 });
 
 test('worker shell reserves the widest scaled page and retains host styling', async () => {
@@ -3292,6 +3651,175 @@ test('the real paged editor recovers the full checkpoint document and fails on a
   expect(view.getByRole('alert')).toBeDefined();
 });
 
+const PASTE_PREFIX = 'kept' + '.'.repeat(126);
+
+async function pasteOptionsSession() {
+  surface.mockRestore();
+  realSurface = true;
+  const allowed = spyOn(clipboard, 'isPasteFragmentAllowed').mockImplementation(() => true);
+  restorers.push(() => allowed.mockRestore());
+  const original = sessionHook.usePeerlessEditSession;
+  const hook = spyOn(sessionHook, 'usePeerlessEditSession').mockImplementation(options => {
+    const result = original(options);
+    if (result.binding) binding = result.binding;
+    return result;
+  });
+  restorers.push(() => hook.mockRestore());
+  await import('../pasteOptions/PasteOptionsControl');
+  const onError = mock((_error: Error) => {});
+  const view = render(<DocxEditor {...peerlessProps} onError={onError} showToolbar={false} />);
+  await waitFor(() => expect(binding).toBeDefined());
+  const first = workers[0]!;
+  for (let index = 0; index < 127; index++) {
+    await act(async () => {
+      const submitted = binding!.commands.submit({ kind: 'insertText', payload: { text: index === 0 ? 'kept' : '.' } });
+      if (submitted.status !== 'submitted') throw new Error('edit not submitted');
+      expect((await submitted.ticket.ack).status).toBe('applied');
+    });
+  }
+  await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+  expect(first.text).toBe(PASTE_PREFIX);
+  expect(first.checkpoints).toHaveLength(0);
+  const textarea = view.container.querySelector<HTMLTextAreaElement>('textarea.paged-editor__input');
+  if (!textarea) throw new Error('worker editor input is missing');
+  const control = () => view.container.querySelector<HTMLElement>('[data-paste-options]');
+  const bold: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Bold', runs: [{ text: 'Bold', format: { other: { bold: true } } }] }] };
+  const html = clipboardHtml.clipboardFragmentHtml(bold);
+  return {
+    first, onError, textarea, control,
+    async paste() {
+      act(() => { fireEvent.paste(textarea, { clipboardData: { getData: (type: string) => type === 'text/html' ? html : 'Bold' } }); });
+      await waitFor(() => expect(first.text).toBe(`${PASTE_PREFIX}Bold`));
+      await waitFor(() => {
+        const snapshot = binding!.viewStore.getSnapshot();
+        expect(snapshot.workerSelection?.focus.offset).toBe(PASTE_PREFIX.length + 4);
+        expect((snapshot.geometry?.coversThroughSeq ?? -1) >= snapshot.throughSeq).toBe(true);
+      });
+      await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+    },
+    showCaret() {
+      act(() => {
+        const snapshot = binding!.viewStore.getSnapshot();
+        const geometry = snapshot.geometry!;
+        binding!.viewStore.installFrameGeometry({ ...geometry, frameEpoch: geometry.frameEpoch + 0.5,
+          coversThroughSeq: snapshot.throughSeq, caret: { x: 10, y: 10, width: 1, height: 12 } });
+      });
+    },
+    async offer() {
+      this.showCaret();
+      await waitFor(() => expect(control() !== null).toBe(true));
+    },
+  };
+}
+
+test('a worker restart while Paste Options are offered removes the control without an error, and typing afterwards is applied', async () => {
+  const editor = await pasteOptionsSession();
+  await editor.paste();
+  await editor.offer();
+  expect(requests.filter(request => request.type === 'checkpoint')).toHaveLength(0);
+  const incarnation = binding!.viewStore.getSnapshot().identity.incarnation;
+  editor.first.outOfMemory = true;
+  await act(async () => { await binding!.session.submit('setReadOnly', { readOnly: false }).ack.catch(() => {}); });
+  expect(workers).toHaveLength(2);
+  await waitFor(() => {
+    const snapshot = binding!.viewStore.getSnapshot();
+    expect(snapshot.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.geometry?.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.version).toBe(128);
+    expect(snapshot.workerSelection?.focus.offset).toBe(PASTE_PREFIX.length + 4);
+  });
+  editor.showCaret();
+  await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+  expect(editor.control() !== null).toBe(false);
+  act(() => {
+    editor.textarea.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'x' }));
+  });
+  await waitFor(() => expect(workers[1]!.text).toBe(`${PASTE_PREFIX}Boldx`));
+  expect(editor.onError).not.toHaveBeenCalled();
+});
+
+test('while a restarted worker is still opening the Paste Options control is gone and no choice reaches the new worker', async () => {
+  const editor = await pasteOptionsSession();
+  await editor.paste();
+  await editor.offer();
+  expect(requests.filter(request => request.type === 'checkpoint')).toHaveLength(0);
+  const incarnation = binding!.viewStore.getSnapshot().identity.incarnation;
+  holdInitial = true;
+  editor.first.outOfMemory = true;
+  let failed: Promise<unknown> = Promise.resolve();
+  act(() => { failed = binding!.session.submit('setReadOnly', { readOnly: false }).ack.catch(() => {}); });
+  await waitFor(() => expect(workers[1]?.pendingReplies.length ?? 0).toBeGreaterThan(0));
+  await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+  expect(editor.control() !== null).toBe(false);
+  const reopened = workers[1]!;
+  await act(async () => {
+    for (const response of reopened.pendingReplies.splice(0)) reopened.onmessage?.({ data: response } as MessageEvent<DocxEngineWorkerResponse>);
+    await failed;
+  });
+  await waitFor(() => {
+    const snapshot = binding!.viewStore.getSnapshot();
+    expect(snapshot.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.geometry?.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.version).toBe(128);
+    expect(snapshot.workerSelection?.focus.offset).toBe(PASTE_PREFIX.length + 4);
+  });
+  expect(requests.filter(request => request.type === 'edit' && request.command.kind === 'replacePasteFragment')).toHaveLength(0);
+  expect(reopened.text).toBe(`${PASTE_PREFIX}Bold`);
+  expect(editor.onError).not.toHaveBeenCalled();
+});
+
+test('after a worker restart a new paste offers Paste Options again and the choice is applied by the replacement worker', async () => {
+  const editor = await pasteOptionsSession();
+  await editor.paste();
+  await editor.offer();
+  expect(requests.filter(request => request.type === 'checkpoint')).toHaveLength(0);
+  const incarnation = binding!.viewStore.getSnapshot().identity.incarnation;
+  act(() => { editor.first.onerror?.({ message: 'Worker crashed' } as ErrorEvent); });
+  await waitFor(() => expect(workers).toHaveLength(2));
+  const reopened = workers[1]!;
+  await waitFor(() => {
+    const snapshot = binding!.viewStore.getSnapshot();
+    expect(snapshot.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.geometry?.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.version).toBe(128);
+    expect(snapshot.workerSelection?.focus.offset).toBe(PASTE_PREFIX.length + 4);
+  });
+  expect(editor.first.terminate).toHaveBeenCalled();
+  expect(binding!.viewStore.getRecovering?.()).toBe(false);
+  editor.showCaret();
+  await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+  expect(editor.control() !== null).toBe(false);
+  expect(reopened.text).toBe(`${PASTE_PREFIX}Bold`);
+  const bold: yrs.DocxClipboardFragment = { paragraphs: [{ text: 'Bold', runs: [{ text: 'Bold', format: { other: { bold: true } } }] }] };
+  const html = clipboardHtml.clipboardFragmentHtml(bold);
+  act(() => { fireEvent.paste(editor.textarea, { clipboardData: { getData: (type: string) => type === 'text/html' ? html : 'Bold' } }); });
+  await waitFor(() => expect(reopened.text).toBe(`${PASTE_PREFIX}BoldBold`));
+  await waitFor(() => {
+    const snapshot = binding!.viewStore.getSnapshot();
+    expect(snapshot.identity.incarnation).toBe(incarnation + 1);
+    expect(snapshot.workerSelection?.focus.offset).toBe(PASTE_PREFIX.length + 8);
+    expect((snapshot.geometry?.coversThroughSeq ?? -1) >= snapshot.throughSeq).toBe(true);
+  });
+  await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+  await editor.offer();
+  const replacements = () => requests.filter(request => request.type === 'edit' && request.command.kind === 'replacePasteFragment');
+  expect(replacements()).toHaveLength(0);
+  act(() => { fireEvent.click(editor.control()!.querySelector('button')!); });
+  const textOnly = () => Array.from(editor.control()?.querySelectorAll('[role="menuitemradio"]') ?? [])
+    .find((item) => item.textContent?.includes('Keep Text Only'));
+  await waitFor(() => expect(textOnly() !== undefined).toBe(true));
+  act(() => { fireEvent.click(textOnly()!); });
+  await waitFor(() => expect(reopened.text).toBe(`${PASTE_PREFIX}Bold<plain>Bold`));
+  const sent = replacements();
+  expect(sent).toHaveLength(1);
+  const command = sent[0]!.type === 'edit' ? sent[0]!.command : null;
+  expect(command?.incarnation).toBe(incarnation + 1);
+  expect((command?.payload as { plain?: boolean }).plain).toBe(true);
+  expect(editor.first.text).toBe(`${PASTE_PREFIX}Bold`);
+  expect(binding!.viewStore.getRecovering?.()).toBe(false);
+  expect(editor.onError).not.toHaveBeenCalled();
+});
+
 test('a recovered worker receives plugin reservations versioned to its own document', async () => {
   surface.mockRestore();
   realSurface = true;
@@ -3383,3 +3911,598 @@ for (const refused of [false, true]) {
     else expect(onError).not.toHaveBeenCalled();
   });
 }
+
+function stubSearchMatch(query: string) {
+  const post = FakeWorker.prototype.postMessage;
+  const spy = spyOn(FakeWorker.prototype, 'postMessage').mockImplementation(function (this: FakeWorker, message) {
+    if (!('id' in message) || message.type !== 'documentRead' || message.read.kind !== 'searchText') return post.call(this, message);
+    requests.push(message);
+    const response = { id: message.id, ok: true, read: { version: 'worker-version', value: {
+      matches: [{ story: 'body', paraId: 'a', start: 0, displayFrom: 1, displayTo: 1 + query.length }], carried: -1 } } };
+    queueMicrotask(() => this.onmessage?.({ data: response } as MessageEvent<DocxEngineWorkerResponse>));
+  });
+  restorers.push(() => spy.mockRestore());
+}
+
+function settled<T>(promise: Promise<T>) {
+  return promise.then(value => value, (error: Error) => error.message);
+}
+
+test('the worker editor searches after a strict mode remount', async () => {
+  stubSearchMatch('Hello');
+  const ref = createRef<DocxEditorRef>();
+  render(<StrictMode><DocxEditor {...peerlessProps} ref={ref} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  let found!: Promise<unknown>;
+  await act(async () => {
+    found = settled(ref.current!.search('Hello'));
+    await found;
+  });
+  await expect(found).resolves.toEqual(expect.objectContaining({ query: 'Hello', total: 1, current: 0 }));
+});
+
+test('the worker editor runs commands after a strict mode remount', async () => {
+  const ref = createRef<DocxEditorRef>();
+  render(<StrictMode><DocxEditor {...peerlessProps} ref={ref} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  let result: unknown;
+  await act(async () => { result = await ref.current!.commands.execute('editingMode', { mode: 'viewing' }); });
+  expect(result).toMatchObject({ ok: true });
+  await waitFor(() => expect(binding!.admission.getSnapshot().readOnly).toBe(true));
+  expect(requests.some(request => request.type === 'edit' && request.command.kind === 'setReadOnly' &&
+    (request.command.payload as { readOnly: boolean }).readOnly)).toBe(true);
+});
+
+test('the worker editor applies typing after a strict mode remount', async () => {
+  surface.mockRestore();
+  realSurface = true;
+  const original = sessionHook.usePeerlessEditSession;
+  const hook = spyOn(sessionHook, 'usePeerlessEditSession').mockImplementation(options => {
+    const result = original(options);
+    if (result.binding) binding = result.binding;
+    return result;
+  });
+  restorers.push(() => hook.mockRestore());
+  const onDocumentChange = mock(() => {});
+  render(<StrictMode><DocxEditor {...peerlessProps} onDocumentChange={onDocumentChange} showToolbar={false} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  await act(async () => {
+    const submitted = binding!.commands.submit({ kind: 'insertText', payload: { text: 'x' } });
+    if (submitted.status !== 'submitted') throw new Error(`edit not submitted: ${JSON.stringify(submitted)}`);
+    expect((await submitted.ticket.ack).status).toBe('applied');
+  });
+  expect(workers.filter(worker => worker.initial).at(-1)!.text).toBe('x');
+  await waitFor(() => expect(onDocumentChange).toHaveBeenCalledTimes(1));
+});
+
+test('the worker editor completes layout after a strict mode remount', async () => {
+  const ref = createRef<DocxEditorRef>();
+  render(<StrictMode><DocxEditor {...peerlessProps} ref={ref} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  const view = binding!.viewStore.getSnapshot();
+  view.geometry = { identity: view.identity, coversThroughSeq: view.throughSeq, frameEpoch: 1, layoutRevision: 1,
+    pages: [], caret: null, selectionRects: [] };
+  let complete!: Promise<number | string>;
+  await act(async () => {
+    complete = settled(ref.current!.whenLayoutComplete({ timeoutMs: 2000 }));
+    await complete;
+  });
+  await expect(complete).resolves.toBe(0);
+});
+
+test('the worker editor keeps a search listener registered before a strict mode remount', async () => {
+  stubSearchMatch('Hello');
+  const listener = mock((_state: unknown) => {});
+  const editor = createRef<DocxEditorRef>() as { current: DocxEditorRef | null };
+  let registered = false;
+  const attach = (instance: DocxEditorRef | null) => {
+    editor.current = instance ?? editor.current;
+    if (instance && !registered) {
+      registered = true;
+      instance.onSearchChange(listener);
+    }
+  };
+  render(<StrictMode><DocxEditor {...peerlessProps} ref={attach} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  expect(registered).toBe(true);
+  let found!: Promise<unknown>;
+  await act(async () => {
+    found = settled(editor.current!.search('Hello'));
+    await found;
+  });
+  expect(listener).toHaveBeenCalledWith(expect.objectContaining({ query: 'Hello', total: 1 }));
+  await expect(found).resolves.toEqual(expect.objectContaining({ total: 1 }));
+});
+
+test('the worker editor keeps change listeners registered before a strict mode remount', async () => {
+  surface.mockRestore();
+  realSurface = true;
+  const original = sessionHook.usePeerlessEditSession;
+  const hook = spyOn(sessionHook, 'usePeerlessEditSession').mockImplementation(options => {
+    const result = original(options);
+    if (result.binding) binding = result.binding;
+    return result;
+  });
+  restorers.push(() => hook.mockRestore());
+  const documentListener = mock((_change: unknown) => {});
+  const selectionListener = mock((_selection: unknown) => {});
+  let registered = false;
+  const attach = (instance: DocxEditorRef | null) => {
+    if (instance && !registered) {
+      registered = true;
+      instance.onDocumentChange(documentListener);
+      instance.onSelectionChange(selectionListener);
+    }
+  };
+  render(<StrictMode><DocxEditor {...peerlessProps} ref={attach} showToolbar={false} /></StrictMode>);
+  await waitFor(() => expect(binding).toBeDefined());
+  expect(registered).toBe(true);
+  await act(async () => {
+    const edit = binding!.commands.submit({ kind: 'insertText', payload: { text: 'x' } });
+    if (edit.status === 'submitted') await edit.ticket.ack;
+    const at = { story: 'body', paraId: 'a', offset: 0 };
+    const select = binding!.commands.submit({ kind: 'select', payload: { selection: { anchor: at, focus: at } } });
+    if (select.status === 'submitted') await select.ticket.ack;
+  });
+  await waitFor(() => expect(documentListener).toHaveBeenCalledWith(expect.objectContaining({ version: expect.any(String) })));
+  await waitFor(() => expect(selectionListener).toHaveBeenCalledWith(expect.objectContaining({ hasSelection: true })));
+});
+
+test('a real unmount of the worker editor releases it within one task', async () => {
+  const ref = createRef<DocxEditorRef>();
+  const view = render(<DocxEditor {...peerlessProps} ref={ref} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const editor = ref.current!;
+  holdInitial = true;
+  let outcome = 'pending';
+  act(() => { editor.loadDocumentBuffer(Uint8Array.of(8, 9)).catch((error: Error) => { outcome = error.message; }); });
+  await waitFor(() => expect(requests.filter(({ type }) => type === 'commandInit')).toHaveLength(2));
+  view.unmount();
+  await Promise.resolve();
+  expect(outcome).toBe('pending');
+  await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
+  expect(outcome).toBe('Editor was closed');
+  await expect(editor.commands.execute('editingMode', { mode: 'viewing' })).resolves
+    .toMatchObject({ ok: false, failure: { code: 'editor-unavailable' } });
+  await waitFor(() => expect(workers.at(-1)!.terminate).toHaveBeenCalled());
+});
+
+test('a plain mount opens the document once', async () => {
+  const view = render(<DocxEditor {...peerlessProps} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 0)); });
+  expect(workers).toHaveLength(1);
+  expect(requests.filter(({ type }) => type === 'openSource')).toHaveLength(1);
+  expect(requests.filter(({ type }) => type === 'commandInit')).toHaveLength(1);
+});
+
+function focusPanelPlugin(id: string) {
+  const seen: { context?: DocxPluginContext<null> } = {};
+  const plugin = defineDocxPlugin<null>({ id, createState: () => null, panel: {
+    title: 'Focus', placement: 'right', render: (props) => { seen.context = props.context; return <button data-testid={`${id}-button`} />; },
+  } });
+  return { plugin, seen };
+}
+
+function attachDocumentInput(root: HTMLElement) {
+  const input = document.createElement('textarea');
+  input.className = 'paged-editor__input';
+  root.append(input);
+  surface.mock.calls.at(-1)![0].inputRef!.current = input;
+  return input;
+}
+
+test('worker plugins see the document input focus apart from focus in other editor UI', async () => {
+  const { plugin, seen } = focusPanelPlugin('input-focus');
+  const view = render(<DocxEditor {...peerlessProps} showToolbar={false} plugins={[plugin]} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const editorSurface = view.getByTestId('docx-worker-paged-editor');
+  editorSurface.setAttribute('data-docx-worker-editor', 'true');
+  const input = attachDocumentInput(editorSurface);
+  const control = document.createElement('button');
+  editorSurface.append(control);
+  await waitFor(() => expect(seen.context).toBeDefined());
+  expect(seen.context!.snapshot.inputFocused).toBe(false);
+  await act(async () => { input.focus(); });
+  await waitFor(() => expect(seen.context!.snapshot).toMatchObject({ focused: true, inputFocused: true }));
+  await act(async () => { control.focus(); });
+  await waitFor(() => expect(seen.context!.snapshot).toMatchObject({ focused: true, inputFocused: false }));
+  await act(async () => { input.focus(); });
+  await waitFor(() => expect(seen.context!.snapshot.inputFocused).toBe(true));
+  await act(async () => { view.getByTestId('input-focus-button').focus(); });
+  await waitFor(() => expect(seen.context!.snapshot).toMatchObject({ focused: false, inputFocused: false }));
+});
+
+test('focusDocument from a worker plugin focuses its editor’s own input and refuses while an editor dialog is open', async () => {
+  const { plugin, seen } = focusPanelPlugin('focus-probe');
+  const view = render(<DocxEditor {...peerlessProps} showToolbar={false} plugins={[plugin]} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const editorSurface = view.getByTestId('docx-worker-paged-editor');
+  const decoy = document.createElement('textarea');
+  decoy.className = 'paged-editor__input';
+  editorSurface.append(decoy);
+  const input = attachDocumentInput(editorSurface);
+  const button = await waitFor(() => view.getByTestId('focus-probe-button'));
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  editorSurface.append(dialog);
+  button.focus();
+  expect(seen.context!.focusDocument()).toMatchObject({ ok: false, failure: { code: 'unsupported-policy' } });
+  expect(document.activeElement).toBe(button);
+  dialog.remove();
+  expect(seen.context!.focusDocument()).toEqual({ ok: true });
+  expect(document.activeElement).toBe(input);
+});
+
+test('a worker editor without plugins tracks no focus and commits nothing when its input takes focus', async () => {
+  const track = spyOn(focusTracker, 'trackFocus');
+  restorers.push(() => track.mockRestore());
+  for (const plugins of [undefined, []]) {
+    let commits = 0;
+    const view = render(<Profiler id="editor" onRender={() => { commits += 1; }}>
+      <DocxEditor {...peerlessProps} showToolbar={false} plugins={plugins} />
+    </Profiler>);
+    await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+    const input = attachDocumentInput(view.getByTestId('docx-worker-paged-editor'));
+    await act(async () => { await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+    const settled = commits;
+    await act(async () => { input.focus(); });
+    await act(async () => { input.blur(); });
+    await act(async () => { await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+    expect(commits).toBe(settled);
+    expect(track).not.toHaveBeenCalled();
+    view.unmount();
+  }
+  const { plugin } = focusPanelPlugin('tracked');
+  const view = render(<DocxEditor {...peerlessProps} showToolbar={false} plugins={[plugin]} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const input = attachDocumentInput(view.getByTestId('docx-worker-paged-editor'));
+  expect(track.mock.calls.some(([roots]) => roots().includes(input))).toBe(true);
+});
+
+test('worker initializes with Word tracked changes and resets the appearance in place', async () => {
+  const view = render(<DocxEditor {...peerlessProps} trackedChanges={{ appearance: 'word' }} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const opened = requests.find((request) => request.type === 'commandInit');
+  if (opened?.type !== 'commandInit') throw new Error('Worker did not initialize');
+  expect(JSON.parse(opened.request.layoutInput).renderEnv.trackedChangeAppearance).toBe('word');
+
+  view.rerender(<DocxEditor {...peerlessProps} />);
+  await waitFor(() => expect(requests.find((request) =>
+    request.type === 'edit' && request.command.kind === 'setRenderEnvironment'
+  )).toMatchObject({ command: { payload: { trackedChangeAppearance: 'default' } } }));
+  expect(requests.filter((request) => request.type === 'openSource')).toHaveLength(1);
+});
+
+test('worker keeps sending the default appearance after a refused reset from Word', async () => {
+  const onError = mock(() => {});
+  const view = render(<DocxEditor {...peerlessProps} onError={onError} />);
+  await waitFor(() => expect(view.getByTestId('docx-worker-paged-editor').dataset.opened).toBe('true'));
+  const opened = requests.find((request) => request.type === 'commandInit');
+  if (opened?.type !== 'commandInit') throw new Error('Worker did not initialize');
+  expect(JSON.parse(opened.request.layoutInput).renderEnv).not.toHaveProperty('trackedChangeAppearance');
+  const appearances = () => requests.flatMap(request => {
+    if (request.type !== 'edit' || request.command.kind !== 'setRenderEnvironment') return [];
+    const payload = request.command.payload as yrs.DocxCommandPayloads['setRenderEnvironment'] &
+      { trackedChangeAppearance?: 'word' | 'default' };
+    return [payload.trackedChangeAppearance];
+  });
+
+  view.rerender(<DocxEditor {...peerlessProps} showHiddenText onError={onError} />);
+  await waitFor(() => expect(appearances()).toEqual([undefined]));
+  view.rerender(<DocxEditor {...peerlessProps} showHiddenText trackedChanges={{ appearance: 'word' }} onError={onError} />);
+  await waitFor(() => expect(appearances()).toEqual([undefined, 'word']));
+  workers[0]!.refuseNextEdit = true;
+  view.rerender(<DocxEditor {...peerlessProps} showHiddenText onError={onError} />);
+  await waitFor(() => expect(onError).toHaveBeenCalledWith(
+    expect.objectContaining({ message: 'DOCX render environment was rejected: stale-version' }), { recoverable: true },
+  ));
+  expect(appearances()).toEqual([undefined, 'word', 'default']);
+  view.rerender(<DocxEditor {...peerlessProps} onError={onError} />);
+  await waitFor(() => expect(appearances()).toEqual([undefined, 'word', 'default', 'default']));
+});
+
+describe('FontOptionsPeerlessDocxEditor', () => {
+  const changeWarning = 'DocxEditor font props changed after the document opened; the change applies at the next open through props.';
+  const openCount = () => requests.filter(request => request.type === 'openSource').length;
+  const commandInitCount = () => requests.filter(request => request.type === 'commandInit').length;
+  const provider = (): FontProvider => ({
+    resolve: mock(() => undefined),
+    resolveFamily: () => undefined,
+    resolveScriptFallback: () => undefined,
+    resolveLastResort: () => async () => Uint8Array.of(1).buffer,
+  });
+  const appBytes = Uint8Array.of(1, 2, 3);
+
+  async function settleFonts() {
+    await act(async () => { await new Promise<void>(resolve => setTimeout(resolve, 50)); });
+  }
+
+  function observeFonts() {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {});
+    const fetch = spyOnFontFetch(async () => new Response(appBytes));
+    const measure = spyOn(measurement, 'createRustMeasureSource').mockImplementation(({ engine }) => {
+      let faces: utils.EmbeddedFontFace[] = [];
+      let chains: Record<string, number[]> = {};
+      return {
+        setCompat() {}, setEmbeddedFaces(_embedded, appFaces = []) { faces = appFaces; },
+        async prepareFontRequirements(requirements) {
+          chains = Object.fromEntries(requirements.map(({ key, family, bold, italic }) => [key, faces
+            .filter(face => face.family === family && (face.weight === 'bold') === bold && (face.style === 'italic') === italic)
+            .map(face => engine.registerFont(new Uint8Array(face.data), { family, bold, italic }))]));
+          return true;
+        },
+        measurementConfigForRequirements: () => ({ fontChains: chains, defaults: { fontFamily: 'Calibri', fontSize: 11 },
+          compat: { noLeading: false, doNotExpandShiftReturn: false }, authoritativeShaping: true }),
+        coverageCheck: () => () => true, clear() {},
+      };
+    });
+    const environments: yrs.DocxCommandPayloads['setFontEnvironment'][] = [];
+    const post = FakeWorker.prototype.postMessage;
+    const worker = spyOn(FakeWorker.prototype, 'postMessage').mockImplementation(function (this: FakeWorker, message) {
+      if ('id' in message && message.type === 'edit' && message.command.kind === 'setFontEnvironment') {
+        environments.push(structuredClone(message.command.payload as yrs.DocxCommandPayloads['setFontEnvironment']));
+      }
+      post.call(this, message);
+    });
+    restorers.push(() => warn.mockRestore(), () => fetch.mockRestore(), () => measure.mockRestore(), () => worker.mockRestore());
+    return { warn, fetch, measure, environments };
+  }
+
+  afterEach(async () => {
+    const { resetFontOptionsForTests } = await import('@betteroffice/fonts/options');
+    resetFontOptionsForTests();
+  });
+
+  test('50 parent renders with inline font definitions and providers keep a single open', async () => {
+    const { configureFonts } = await import('@betteroffice/fonts/options');
+    configureFonts({ fontLoading: 'preload' });
+    const { environments, fetch, measure } = observeFonts();
+    const providers: FontProvider[] = [];
+    function Parent({ revision }: { revision: number }) {
+      const inlineProvider = provider();
+      providers.push(inlineProvider);
+      return <DocxEditor {...peerlessProps} documentName={String(revision)}
+        fontSource={inlineProvider} fonts={[{ family: 'App Sans', src: '/app.ttf' }]} />;
+    }
+
+    const view = render(<Parent revision={0} />);
+    await waitFor(() => expect(environments).toHaveLength(1));
+    for (let revision = 1; revision <= 50; revision++) view.rerender(<Parent revision={revision} />);
+    await settleFonts();
+    expect(openCount()).toBe(1);
+    expect(commandInitCount()).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(environments).toHaveLength(1);
+    const selected = measure.mock.calls[0]?.[0].bundled;
+    expect(selected).toBeFunction();
+    expect(measure.mock.calls.every(([{ bundled }]) => bundled === selected)).toBe(true);
+    const prepared = await (selected as unknown as () => Promise<FontProvider>)();
+    prepared.resolve('Unconfigured Family', false, false);
+    expect(providers[0]!.resolve).toHaveBeenCalledTimes(1);
+    expect(providers.at(-1)!.resolve).not.toHaveBeenCalled();
+  });
+
+  test('a suspended fontSource transition leaves the first open in flight', async () => {
+    const { PeerlessDocxEditor: FontOptionsPeerlessDocxEditor } = await import('./FontOptionsPeerlessDocxEditor');
+    const { measure, warn } = observeFonts();
+    holdInitial = true;
+    const original = provider();
+    const replacement = provider();
+    const pending = new Promise<never>(() => {});
+    const suspended = mock(() => {});
+    let changeSource!: () => void;
+
+    function Suspend({ changing }: { changing: boolean }) {
+      if (changing) { suspended(); throw pending; }
+      return null;
+    }
+    function Parent() {
+      const [changing, setChanging] = useState(false);
+      changeSource = () => startTransition(() => setChanging(true));
+      return <Suspense fallback={<span>Suspended</span>}>
+        <FontOptionsPeerlessDocxEditor {...peerlessProps} fontSource={changing ? replacement : original} />
+        <Suspend changing={changing} />
+      </Suspense>;
+    }
+
+    render(<Parent />);
+    await waitFor(() => expect(workers[0]?.pendingReplies).toHaveLength(1));
+    expect(binding).toBeUndefined();
+    await act(async () => { changeSource(); });
+    await waitFor(() => expect(suspended).toHaveBeenCalled());
+    await act(async () => workers[0]!.onmessage?.({ data: workers[0]!.pendingReplies.shift()! } as MessageEvent<DocxEngineWorkerResponse>));
+    await waitFor(() => expect(binding).toBeDefined());
+    expect(openCount()).toBe(1);
+    expect(commandInitCount()).toBe(1);
+    expect(measure.mock.calls.length).toBeGreaterThan(0);
+    for (const [{ bundled }] of measure.mock.calls) bundled?.resolve('App Sans', false, false);
+    expect(original.resolve).toHaveBeenCalledTimes(measure.mock.calls.length);
+    expect(replacement.resolve).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test('changing fontSource after open warns once and keeps the selected provider', async () => {
+    const { fetch, measure, warn } = observeFonts();
+    const original = provider();
+    const replacement = provider();
+    const fonts = [{ family: 'App Sans', src: new URL('https://fonts.example/app.ttf') }];
+    const view = render(<DocxEditor {...peerlessProps} fontSource={original} fonts={fonts} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(binding).toBeDefined());
+    view.rerender(<DocxEditor {...peerlessProps} fontSource={replacement} fonts={fonts} />);
+    await act(async () => {});
+    expect(warn.mock.calls).toEqual([[changeWarning]]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toBe(String(fonts[0]!.src));
+    expect(measure.mock.calls.length).toBeGreaterThan(0);
+    for (const [{ bundled }] of measure.mock.calls) bundled?.resolve('App Sans', false, false);
+    expect(original.resolve).toHaveBeenCalledTimes(measure.mock.calls.length);
+    expect(replacement.resolve).not.toHaveBeenCalled();
+    expect(openCount()).toBe(1);
+    expect(commandInitCount()).toBe(1);
+  });
+
+  test('a deprecated font provider used alone refreshes the open document', async () => {
+    const { environments, measure, warn } = observeFonts();
+    const view = render(<DocxEditor {...peerlessProps} />);
+    await waitFor(() => expect(binding).toBeDefined());
+    await act(async () => {});
+    const before = environments.length;
+    const measurementFontProvider = { resolve: () => undefined };
+    view.rerender(<DocxEditor {...peerlessProps} measurementFontProvider={measurementFontProvider} />);
+    await waitFor(() => expect(environments).toHaveLength(before + 1));
+    expect(measure.mock.calls.at(-1)?.[0].bundled).toBe(measurementFontProvider);
+    expect(warn).not.toHaveBeenCalled();
+    expect(openCount()).toBe(1);
+  });
+
+  test('deprecated font props combined with a new font prop are read when a document opens', async () => {
+    const { environments, measure, warn } = observeFonts();
+    const first = { resolve: () => undefined };
+    const next = { resolve: () => undefined };
+    const view = render(<DocxEditor {...peerlessProps} fontLoading="on-demand" measurementFontProvider={first} preloadFontScripts={['arabic']} />);
+    await waitFor(() => expect(binding).toBeDefined());
+    await act(async () => {});
+    const before = environments.length;
+    view.rerender(<DocxEditor {...peerlessProps} fontLoading="on-demand" measurementFontProvider={next} preloadFontScripts={['hebrew']} />);
+    await act(async () => {});
+    expect(environments).toHaveLength(before);
+    expect(measure.mock.calls.every(([options]) => options.bundled === first)).toBe(true);
+    expect(openCount()).toBe(1);
+
+    view.rerender(<DocxEditor documentBuffer={Uint8Array.of(4, 5, 6)} fontLoading="on-demand" measurementFontProvider={next} preloadFontScripts={['hebrew']} />);
+    await waitFor(() => expect(measure.mock.calls.at(-1)?.[0].bundled).toBe(next));
+    expect(openCount()).toBe(2);
+    expect(warn.mock.calls.flat()).not.toContain(changeWarning);
+  });
+
+  test('a provider from configureFonts and string weights both work at open', async () => {
+    const { configureFonts } = await import('@betteroffice/fonts/options');
+    const { environments, measure } = observeFonts();
+    const configured = provider();
+    configureFonts({ fontSource: configured });
+    const onError = mock(() => {});
+    render(<DocxEditor {...peerlessProps} onError={onError} fonts={[{ family: 'App Sans', src: '/bold.ttf', weight: '700' }]} />);
+    await waitFor(() => expect(environments.at(-1)?.faces).toMatchObject([{ weight: 'bold', style: 'normal' }]));
+    expect(measure.mock.calls.at(-1)?.[0].bundled).toBe(configured);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  test('configureFonts changes apply on the next open without warning or remounting', async () => {
+    const { configureFonts } = await import('@betteroffice/fonts/options');
+    const { environments, fetch, warn } = observeFonts();
+    const ref = createRef<DocxEditorRef>();
+    const view = render(<DocxEditor {...peerlessProps} ref={ref} />);
+    await waitFor(() => expect(binding).toBeDefined());
+    const editor = ref.current;
+    configureFonts({ fonts: [{ family: 'App Sans', src: '/configured.ttf' }] });
+    view.rerender(<DocxEditor {...peerlessProps} ref={ref} documentName="Renamed" />);
+    view.rerender(<DocxEditor {...peerlessProps} ref={ref} documentName="Renamed again" />);
+    await act(async () => {});
+    expect(openCount()).toBe(1);
+    expect(fetch).not.toHaveBeenCalled();
+
+    const nextDocument = Uint8Array.of(4, 5, 6);
+    view.rerender(<DocxEditor documentBuffer={nextDocument} ref={ref} />);
+    await waitFor(() => expect(environments.at(-1)?.faces[0]?.family).toBe('App Sans'));
+    expect(openCount()).toBe(2);
+    expect(commandInitCount()).toBe(2);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/configured.ttf']);
+    expect(ref.current).toBe(editor);
+    configureFonts({ fonts: [{ family: 'Other Sans', src: '/other.ttf' }] });
+    view.rerender(<DocxEditor documentBuffer={nextDocument} ref={ref} documentName="Renamed again" />);
+    await act(async () => {});
+    expect(openCount()).toBe(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test('successive fontLoading changes warn once without any new request', async () => {
+    const { fetch, warn } = observeFonts();
+    const fonts = [{ family: 'App Sans', src: '/app.ttf' }];
+    const view = render(<DocxEditor {...peerlessProps} fontLoading="on-demand" fonts={fonts} />);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(binding).toBeDefined());
+    view.rerender(<DocxEditor {...peerlessProps} fontLoading="preload" fonts={fonts} />);
+    expect(warn.mock.calls).toEqual([[changeWarning]]);
+    view.rerender(<DocxEditor {...peerlessProps} fonts={fonts} />);
+    await act(async () => {});
+    expect(warn.mock.calls).toEqual([[changeWarning]]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(openCount()).toBe(1);
+  });
+
+  test('legacy string-weight fonts refresh live without warning when supplied alone', async () => {
+    const { environments, fetch, warn } = observeFonts();
+    const view = render(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', src: '/regular.ttf', weight: '400' }]} />);
+    await waitFor(() => expect(environments[0]?.faces).toMatchObject([{ weight: 'normal', style: 'normal' }]));
+    view.rerender(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', src: '/bold.ttf', weight: '700' }]} />);
+    await waitFor(() => expect(environments[1]?.faces).toMatchObject([{ weight: 'bold', style: 'normal' }]));
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/regular.ttf', '/bold.ttf']);
+    expect(warn).not.toHaveBeenCalled();
+    expect(openCount()).toBe(1);
+  });
+
+  test('data-only fonts supply copied bytes without a fetch when supplied alone', async () => {
+    const { environments, fetch, warn } = observeFonts();
+    const data = Uint8Array.of(0, 1, 2, 3, 0).subarray(1, 4);
+    render(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', data, weight: 'bold', style: 'italic' }]} />);
+    await waitFor(() => expect(environments[0]?.faces).toEqual([
+      { family: 'App Sans', data: appBytes, weight: 'bold', style: 'italic' },
+    ]));
+    expect(environments[0]!.chains['app sans|1|1']).toEqual([0]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(openCount()).toBe(1);
+  });
+
+  test('fonts alone refresh for a new buffer and ignore a new inline array with the same buffer', async () => {
+    const { environments, fetch, warn } = observeFonts();
+    const data = appBytes.slice().buffer;
+    const view = render(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', data }]} />);
+    await waitFor(() => expect(environments).toHaveLength(1));
+
+    view.rerender(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', data }]} />);
+    await settleFonts();
+    expect(environments).toHaveLength(1);
+
+    view.rerender(<DocxEditor {...peerlessProps} fonts={[{ family: 'App Sans', data: data.slice(0) }]} />);
+    await waitFor(() => expect(environments).toHaveLength(2));
+    expect(environments[1]?.faces).toMatchObject([{ family: 'App Sans', data: appBytes }]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(openCount()).toBe(1);
+  });
+
+  test('Google fonts report UnsupportedSource through onError and the editor still opens', async () => {
+    const { FontOptionsError } = await import('@betteroffice/fonts/options');
+    observeFonts();
+    const onError = mock((_error: Error, _info?: DocxErrorInfo) => {});
+    render(<DocxEditor {...peerlessProps} fontSource="google" onError={onError} />);
+    await waitFor(() => expect(binding).toBeDefined());
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(FontOptionsError);
+    expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: 'UnsupportedSource' });
+    expect(onError.mock.calls[0]?.[1]).toEqual({ recoverable: true });
+    expect(openCount()).toBe(1);
+  });
+
+  test('invalid options fail the open through onError and a new source can open', async () => {
+    const { FontOptionsError } = await import('@betteroffice/fonts/options');
+    observeFonts();
+    const onError = mock((_error: Error) => {});
+    const view = render(<DocxEditor {...peerlessProps} fontSource={{ bundled: { profile: 'lean' } }} onError={onError} />);
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(FontOptionsError);
+    expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: 'UnsupportedProfile' });
+    expect(openCount()).toBe(0);
+    view.rerender(<DocxEditor {...peerlessProps} fontSource="bundled" onError={onError} />);
+    await act(async () => {});
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(openCount()).toBe(0);
+    view.rerender(<DocxEditor documentBuffer={Uint8Array.of(2, 3, 4)} fontSource="bundled" onError={onError} />);
+    await waitFor(() => expect(binding).toBeDefined());
+    expect(openCount()).toBe(1);
+  });
+});

@@ -5,7 +5,8 @@ import { isCellHasNoStoryRefusal } from './cellRefusal';
 import { resolveReservations, validReservationsPayload, type DocxResolvedReservations } from './reservations';
 import { readParsedToolbarMetadata, readResidentToolbarMetadata, type DocxToolbarMetadata } from './residentToolbarMetadata';
 import { readResidentRangeHighlights } from './residentRangeHighlights';
-import { readResidentReviewSnapshot, readReviewTarget } from './residentReview';
+import { releaseResidentDisplayListQueries, residentDisplayListQueries } from './residentDisplayListQueries';
+import { readResidentCommentLiveness, readResidentReviewComments, readResidentReviewSnapshot, readReviewTarget } from './residentReview';
 import { createResidentCollaboration, readResidentCollaborationState, readResidentPresence } from './residentCollaboration';
 import { stateVectorClock } from '../collaboration/protocol';
 import { LAYOUT_META_VERSION, type LayoutMetaV1, type RetainedLayoutMeta } from './layoutMeta';
@@ -13,13 +14,14 @@ import { isCommandOutcomeUnknownError } from '../../../../shared/office-session/
 import { isTransferResult, type TransferResult } from '../../../../shared/office-session/protocol';
 import { SessionFailure } from '../../../../shared/office-session/types';
 import { buildCommandFrame, exactFrameBuffer, packResidentFrame } from './residentCommandFrame';
-import { createResidentCommandHost } from './residentCommandHost';
+import { createResidentCommandHost, isSelectionStepCommand } from './residentCommandHost';
 import { createResidentDocxCommandHooks } from './residentCommandActions';
 import { readDocxSelectionFocus, releaseResidentSelectionReads } from './residentCommandSelection';
 import { currentSelectionRange, readCommandStickyPosition } from './residentCommandAnchors';
 import { projectCommandEchoContext } from './residentCommandViewProjection';
 import { EchoGlyphSources, type EchoGlyphEngine } from './residentEchoGlyphSource';
 import { echoBackgroundPage, stageCommandPresentation } from './residentCommandPresentation';
+import { StagedEchoPages } from './residentStagedEcho';
 import { registerCommandFonts } from './residentCommandFonts';
 import { residentSourceMetadata, validateResidentSource, type DocxSourceOpenRequest, type DocxSourcePreviewOptions } from './residentSource';
 import { decodeDocxHostJson } from './yrsSessionFacade';
@@ -33,6 +35,7 @@ import type {
   DocxCommandEnvelope,
   DocxCommandFramePayload,
   DocxCommandPageIdentity,
+  DocxCommandReply,
   DocxCommandSelection,
   DocxFrameReservations,
   DocxNavigationIntent,
@@ -47,6 +50,7 @@ import type {
   DocxWorkerCommandEngine,
 } from './residentCommandProtocol';
 import type { CollaborationCursor } from '../collaboration/types';
+import type { Comment } from '../types/content';
 import type { YrsLoc, YrsRegionLayoutProgress, YrsRenderEnv, YrsResidentCaretRect, YrsResidentWorkerSnapshot } from './index';
 import { createDisplayListQueries, onDisplayListQuerySourceFailure } from '../layout/render/displayListQueries';
 import { canvasPageStack } from '../layout/render/canvasPageMetrics';
@@ -59,7 +63,9 @@ import { decodePackedFontFace, preloadEditWasm, preloadEditWasmFrom } from './wa
 import { shipsWasmAsset } from '../wasm/assetEdit';
 import { engineKind } from '../wasm/engineEdit';
 import { copyDecodedFace, fontBytes } from '../../../../shared/office-session/fontDecoder';
-import { glyphsByFont, ResidentProgressiveFonts, type ProgressiveFontSpec } from './residentProgressiveFonts';
+import {
+  glyphsByFont, ResidentProgressiveFonts, type ProgressiveFontSpec, type SharedOutlineFaces,
+} from './residentProgressiveFonts';
 import {
   createProposalRegistry,
   proposalRevisionPreview,
@@ -71,6 +77,7 @@ import {
   computeAnchorTargetGeometry,
   computeProposalGeometryMirror,
   hiddenRanges,
+  resolveAnchorTarget,
   resolveNavigationTarget,
 } from './proposalGeometry';
 import { findBodyMatches } from './findMatches';
@@ -85,7 +92,7 @@ import { readCommentInsertionRange } from './residentCommentProjection';
 import { partMetadata } from './residentParts';
 import { readControlHandles } from './residentControls';
 import { readResidentProperties } from './residentProperties';
-import { readResidentFrameGeometry, readResidentCellSelectionRects, resetResidentObjectHandles } from './residentObjectGeometry';
+import { readResidentFrameGeometry, readResidentCellSelectionRects, resetResidentObjectHandles, selectsImage } from './residentObjectGeometry';
 import { cellSelectionHeadPosition, readCellSelection, rootOf, shownStory } from './residentCommandTableSelection';
 import {
   resolveBookmarkPosition,
@@ -116,7 +123,7 @@ import {
   retainedFramePageById,
   type RetainedFrame,
 } from '../layout/render/frameDelta';
-import { GlyphCache } from '../layout/render/glyphCache';
+import { GlyphCache } from '../../../../shared/glyphCache';
 import { wasmModuleMemories } from '../wasm/loadWasmAsset';
 import { saveWarmupPolicy, type SaveWarmupPolicy } from './saveWarmupPolicy';
 import {
@@ -197,6 +204,8 @@ let commandFrameChanges: {
     frameEpoch: number; docEpoch: number; layoutEpoch: number; documentVersion: string;
     layoutRevision: number; layoutInput: string; extras: string; pixelRatio: number;
     provisional: boolean; parts: ReturnType<ResidentEngineSession['partGeometry']>;
+    /** Main holds object geometry for this frame; `selectedImage` when a picture in it is selected. */
+    objects: boolean; selectedImage: boolean;
   };
   selectionContext?: boolean;
   /** The document changed outside a command and its layout has not followed yet. */
@@ -222,6 +231,19 @@ function reportQueryParseFailure(frame: RetainedFrame, version: string, error: u
   console.error('[docx] display-list query parse failure', {
     error: error instanceof Error ? error.message : String(error), queryParseFailures: ++queryParseFailures,
   });
+}
+
+function buildPreviewLayoutInput(
+  source: string, layoutWithRegions: boolean, preview: ReturnType<typeof proposalRevisionPreview>,
+): string {
+  const input = JSON.parse(source);
+  const owner = layoutWithRegions ? input : input.workerOwned;
+  if (preview !== undefined || owner.renderEnv?.revisionPreview !== undefined) {
+    owner.renderEnv = { ...owner.renderEnv };
+    if (preview) owner.renderEnv.revisionPreview = preview;
+    else delete owner.renderEnv.revisionPreview;
+  }
+  return JSON.stringify(input);
 }
 
 function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
@@ -261,19 +283,22 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
     clearProvisionalFinalPages();
     selectionLayout = undefined;
   };
+  let previewInput: { key: readonly [source: string, layoutWithRegions: boolean, preview: string]; input: string } | undefined;
   const layoutWithPreview = () => {
     laidOutReservations = appliedReservations;
-    const input = JSON.parse(init.layoutWithRegions ? init.layoutInput : layoutInput);
-    const owner = init.layoutWithRegions ? input : input.workerOwned;
+    const { layoutWithRegions } = init;
+    const source = layoutWithRegions ? init.layoutInput : layoutInput;
     const snapshot = registry.snapshot();
     const preview = proposalRevisionPreview(snapshot);
-    if (preview !== undefined || owner.renderEnv?.revisionPreview !== undefined) {
-      owner.renderEnv = { ...owner.renderEnv };
-      if (preview) owner.renderEnv.revisionPreview = preview;
-      else delete owner.renderEnv.revisionPreview;
+    const previewKey = preview === undefined ? '' : JSON.stringify(preview);
+    if (previewInput?.key[0] !== source || previewInput.key[1] !== layoutWithRegions || previewInput.key[2] !== previewKey) {
+      previewInput = {
+        key: [source, layoutWithRegions, previewKey],
+        input: buildPreviewLayoutInput(source, layoutWithRegions, preview),
+      };
     }
-    if (init.layoutWithRegions) engine.layoutDocumentWithRegionsAfterEdit(JSON.stringify(input));
-    else engine.layoutDocumentJson(JSON.stringify(input));
+    if (layoutWithRegions) engine.layoutDocumentWithRegionsAfterEdit(previewInput.input);
+    else engine.layoutDocumentJson(previewInput.input);
     layoutPreviewVersion = snapshot.previewVersion;
     if (commandFrameChanges) {
       commandFrameChanges.layoutPreviewVersion = layoutPreviewVersion;
@@ -546,13 +571,16 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
     }),
   } : {}) };
   const applyCommand = hooks.apply;
-  const showsHiddenText = () => JSON.parse(init.layoutInput).renderEnv?.showHiddenText === true;
+  const shownTextSettings = () => {
+    const env = JSON.parse(init.layoutInput).renderEnv;
+    return [env?.showHiddenText === true, env?.trackedChangeAppearance === 'word'].join(',');
+  };
   hooks.apply = async (prepared, context) => {
     const { kind, payload } = prepared.command;
-    const hiddenBefore = kind === 'setRenderEnvironment' ? showsHiddenText() : undefined;
+    const shownBefore = kind === 'setRenderEnvironment' ? shownTextSettings() : undefined;
     const result = await applyCommand(prepared, context);
     if (!fontRequirementsHinted && ((result.status === 'applied' && commandMayNeedNewFonts(kind, payload)) ||
-      (hiddenBefore !== undefined && result.status !== 'refused' && showsHiddenText() !== hiddenBefore))) {
+      (shownBefore !== undefined && result.status !== 'refused' && shownTextSettings() !== shownBefore))) {
       fontRequirementsHinted = true;
       reply({ id: 0, ok: true, fontRequirementsHint: { session: init.session, incarnation: init.incarnation, epoch: init.epoch } });
     }
@@ -617,6 +645,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
     }
   };
   let revision = 0;
+  const stagedEcho = new StagedEchoPages();
   const host = createResidentCommandHost({
     init,
     registry: { handlers: {}, policies: {} },
@@ -630,7 +659,8 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
           layout: { frame: retainedFrame, layoutRevision },
           glyphs: echoGlyphState.sources.provider(offscreenDpr * offscreenZoom, true),
         });
-        return projected?.glyphs ? projected : undefined;
+        return projected?.glyphs
+          ? stagedEcho.reuse(projected, retainedFrame, layoutRevision, offscreenDpr * offscreenZoom) : undefined;
       },
       deferFrame(ack) { deferredSelectionFrames.add(ack); },
     },
@@ -801,6 +831,9 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
         const relaid = layoutDirty;
         if (relaid) extras = frameExtras();
         layoutDirty = false;
+        const selectionStep = selectionOnly ||
+          (!!selectionContext && !full && !relaid && !updates.length && !pages.length && !viewport);
+        let enteredPages: readonly number[] = [];
         const preceding: Uint8Array[] = selectionOnly ? selectionFrames : [];
         let reuseGeometry = selectionOnly;
         const geometryPages = new Set<number>();
@@ -884,10 +917,9 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
             }
             const caretPosition = position ?? displayPositionIndex(engine).positionOf(focus, 'body');
             if (caretPosition !== null) {
-              const version = engine.proposalEngine.version();
               const trailingCaretOnPage = (pageIndex: number) => {
                 const rect = focus.offset === length && caretPosition > 0
-                  ? queriesFor(retainedFrame!, version).rangeRectsOnPages?.(caretPosition - 1, caretPosition, pageIndex, pageIndex).at(-1)
+                  ? residentDisplayListQueries(engine, retainedFrame!.displayList).rangeRectsOnPages?.(caretPosition - 1, caretPosition, pageIndex, pageIndex).at(-1)
                   : undefined;
                 return rect && rect.height > 0 ? { ...rect, x: rect.x + rect.width, width: 0 } : null;
               };
@@ -898,7 +930,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
                 trackBuilt(finalized.delta);
                 probed = true;
               };
-              let caret = queriesFor(retainedFrame, version).caretRect(caretPosition);
+              let caret = residentDisplayListQueries(engine, retainedFrame.displayList).caretRect(caretPosition);
               if (!caret || caret.height <= 0 || retainedFrame.pages[caret.pageIndex]?.page.unbuilt) {
                 for (const [pageId, pageIndex] of builtPages!) {
                   const page = retainedFrame.pages[pageIndex];
@@ -916,7 +948,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
                 if (caret && retainedFrame.pages[caret.pageIndex]?.page.unbuilt) candidates.add(caret.pageIndex);
                 for (const index of candidates) {
                   await install(engine.buildDisplayPagesFrame([index], retainedFrame!.frameEpoch));
-                  caret = queriesFor(retainedFrame!, version).caretRect(caretPosition);
+                  caret = residentDisplayListQueries(engine, retainedFrame!.displayList).caretRect(caretPosition);
                   if (!caret || caret.height <= 0 || retainedFrame!.pages[caret.pageIndex]?.page.unbuilt) {
                     caret = trailingCaretOnPage(index) ?? caret;
                   }
@@ -943,6 +975,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
           if (caretPage !== undefined) keep.add(caretPage);
           for (let index = start; index < Math.min(end, retainedFrame.pages.length); index += 1) keep.add(index);
           const entering = [...keep].filter((index) => retainedFrame!.pages[index]?.page.unbuilt);
+          enteredPages = entering;
           if (entering.length) {
             first ??= finalized.delta;
             preceding.push(finalized.bytes);
@@ -984,8 +1017,12 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
         if (viewport && !scaleOnlyViewport) {
           for (let index = viewport.start; index < Math.min(viewport.end, layout.frame.pages.length); index += 1) requestedPages.add(index);
         }
-        if ((frameWindow || viewport) && caretPage !== undefined && !scaleOnlyViewport) requestedPages.add(caretPage);
-        if (!glyphCache) glyphCache = new GlyphCache({ provider: (fontId, glyphId) => engine.outlineGlyphJson(fontId, glyphId) });
+        const caretPageId = caretPage === undefined ? undefined : layout.frame.pages[caretPage]?.pageId.toString();
+        if ((frameWindow || viewport) && caretPage !== undefined && !scaleOnlyViewport && (!selectionStep || probed ||
+          enteredPages.includes(caretPage) || (caretPageId !== undefined && pendingOffscreenPageIds.has(caretPageId)))) {
+          requestedPages.add(caretPage);
+        }
+        if (!glyphCache) glyphCache = new GlyphCache({ provider: (fontId, glyphId, syntheticBold) => engine.outlineGlyphJson(fontId, glyphId, syntheticBold) });
         const pixelRatio = offscreenDpr * offscreenZoom;
         const echoRaster = changes.echoRaster;
         if (echoRaster && echoRaster.pixelRatio !== pixelRatio) pendingOffscreenPageIds.add(echoRaster.pageId);
@@ -994,10 +1031,14 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
           engine: engine as DocxWorkerCommandEngine, selection: hooks.selection(), layout,
           glyphs: echoGlyphs.provider(pixelRatio),
         });
-        if (selectionContext && projectedEcho?.glyphs) requestedPages.add(projectedEcho.page.pageIndex);
-        const echoContext = projectedEcho?.glyphs && (full || requestedPages.has(projectedEcho.page.pageIndex) ||
+        const heldEcho = projectedEcho?.glyphs && !full && !requestedPages.has(projectedEcho.page.pageIndex) &&
+          !pendingOffscreenPageIds.has(projectedEcho.page.pageId)
+          ? stagedEcho.reuse(projectedEcho, layout.frame, layoutRevision, pixelRatio) : undefined;
+        if (selectionContext && projectedEcho?.glyphs && !heldEcho) requestedPages.add(projectedEcho.page.pageIndex);
+        const stagedEchoContext = projectedEcho?.glyphs && (full || requestedPages.has(projectedEcho.page.pageIndex) ||
           pendingOffscreenPageIds.has(projectedEcho.page.pageId))
           ? projectedEcho : undefined;
+        const echoContext = stagedEchoContext ?? heldEcho;
         const echoGlyphSets = echoGlyphs.unsent(echoContext);
         const images = new Map<string, ImageBitmap>();
         const failedImages = new Set<string>();
@@ -1052,7 +1093,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
           return [{ pageId, pageIndex: retained.pageIndex }];
         });
         const presentation = await stageCommandPresentation({
-          layout, pixelRatio, echoContext,
+          layout, pixelRatio, echoContext: stagedEchoContext,
           pages: stagedPages,
           async rasterizePage(page) {
             const retained = retainedPageByKey(layout.frame, page.pageId);
@@ -1073,6 +1114,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
             return buffer.transferToImageBitmap();
           },
         }).finally(() => { for (const image of images.values()) image.close(); });
+        stagedEcho.record(presentation.value, layout.frame, layoutRevision, pixelRatio, stagedEchoContext, full);
         if (echoContext) changes.echoRaster = { pageId: echoContext.page.pageId, pixelRatio };
         else if (stagedPages.some((page) => page.pageId === echoRaster?.pageId)) changes.echoRaster = undefined;
         for (const page of stagedPages) pendingOffscreenPageIds.delete(page.pageId);
@@ -1091,6 +1133,11 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
             ...retainedFrame!, pages: [...geometryPages].map(index => retainedFrame!.pages[index]!),
           })].sort((a, b) => a.pageIndex - b.pageIndex);
         }
+        const readOnly = hooks.editState().readOnly;
+        const geometryKept = selectionOnly && reuseGeometry && !geometryPages.size && !shown.layoutProvisional && !readOnly &&
+          publishedGeometry!.objects && !publishedGeometry!.selectedImage && !selectsImage(engine, selected);
+        const geometry = geometryKept || readOnly || shown.layoutProvisional ? undefined
+          : await readResidentFrameGeometry(engine, retainedFrame!, selected, layoutRevision);
         const built = buildCommandFrame({
           frame: finalized.bytes,
           metadata: first
@@ -1103,8 +1150,7 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
             ? readDocxSelectionFocus(engine, selected, layout) ?? undefined : undefined,
           ...(fonts.snapshot ? { fontEnvironment: fonts.snapshot } : {}),
           parts,
-          geometry: hooks.editState().readOnly || shown.layoutProvisional ? undefined
-            : await readResidentFrameGeometry(engine, retainedFrame!, hooks.selection(), layoutRevision),
+          ...(geometry ? { geometry } : {}), ...(geometryKept ? { geometryKept: true as const } : {}),
           ...shown, echoContext, ...(echoGlyphSets.length ? { echoGlyphSets } : {}), stagedPresentation: presentation.value,
           ...(laidOutReservations ? { reservations: laidOutReservations } : {}),
         });
@@ -1114,6 +1160,8 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
           frameEpoch: retainedFrame!.frameEpoch, docEpoch: retainedFrame!.docEpoch, layoutEpoch: retainedFrame!.layoutEpoch,
           documentVersion, layoutRevision, layoutInput: init.layoutInput, extras, pixelRatio,
           provisional: prefix !== null, parts,
+          objects: geometryKept || geometry !== undefined,
+          selectedImage: !geometryKept && !!geometry?.objects.some((object) => object.kind === 'image' && object.selected === true),
         };
         changes.reviewFrame = { frameEpoch: retainedFrame!.frameEpoch, previewVersion: framePreviewVersion };
         pendingUpdates = [];
@@ -1123,17 +1171,22 @@ function bindResidentCommands(init: DocxCommandInitRequest): DocxCommandHost {
     },
   });
   commandInit = init;
-  commandQueries = queriesFor;
+  commandQueries = (frame) => residentDisplayListQueries(engine, frame.displayList);
   commandShownText = () => {
     const input = JSON.parse(init.layoutWithRegions ? init.layoutInput : layoutInput);
     const renderEnv = (init.layoutWithRegions ? input : input.workerOwned).renderEnv ?? {};
-    return { showHiddenText: renderEnv.showHiddenText, revisionPreview: proposalRevisionPreview(registry.snapshot()) };
+    return {
+      showHiddenText: renderEnv.showHiddenText,
+      trackedChangeAppearance: renderEnv.trackedChangeAppearance,
+      revisionPreview: proposalRevisionPreview(registry.snapshot()),
+    };
   };
   releaseCommandHost = () => {
     commandQueries = null;
     commandShownText = null;
     selectionQueries?.queries.dispose();
     selectionQueries = undefined;
+    releaseResidentDisplayListQueries(engine);
     releaseResidentSelectionReads(engine);
   };
   commandHost = host;
@@ -1238,14 +1291,37 @@ function postCommandFrame(
       ...(frame.payload.pageFrames ? { pageFrames: [...frame.payload.pageFrames, frame.payload.frame] } : {}),
       commandFrame: { session: init.session, incarnation: init.incarnation, epoch: init.epoch, frame },
     }, [...transfer, ...(isTransferResult(result) ? result.transfer : [])]);
-  }).catch((error: unknown) => {
+  }).catch((error: unknown) => commandFrameFailed(id, host, error));
+}
+
+/** Answers `id` with the ack in `result` and the next command frame on it, in one message. */
+function replyCommandWithFrame(id: number, result: DocxCommandReply): void {
+  const host = requireCommandHost();
+  const ack = isTransferResult(result) ? result.value : result;
+  void host.frame().then((rendered) => {
     if (commandHost !== host) {
       replyFailure(id, new SessionFailure('disposed', 'Worker command document was replaced'));
       return;
     }
-    reply({ id, ok: false, terminal: true, error: error instanceof Error ? error.message : String(error),
-      failureCode: error instanceof SessionFailure ? error.code : 'message' });
-  });
+    const frame = isTransferResult(rendered) ? rendered.value : rendered;
+    const { echoContext: _early, ...withoutContext } = ack;
+    reply({ id, ok: true, commandAck: { ...(frame.payload.echoContext ? withoutContext : ack), frame } },
+      [...(isTransferResult(result) ? result.transfer : []), ...(isTransferResult(rendered) ? rendered.transfer : [])]);
+  }).catch((error: unknown) => commandFrameFailed(id, host, error));
+}
+
+function commandFrameFailed(id: number, host: DocxCommandHost, error: unknown): void {
+  if (commandHost !== host) {
+    replyFailure(id, new SessionFailure('disposed', 'Worker command document was replaced'));
+    return;
+  }
+  if (isEngineTrap(error)) {
+    trapped(id, error as Error);
+    return;
+  }
+  if (isCommandOutcomeUnknownError(error) && isEngineTrap(error.cause)) commandEnginePoisoned = true;
+  reply({ id, ok: false, terminal: true, error: error instanceof Error ? error.message : String(error),
+    failureCode: error instanceof SessionFailure ? error.code : 'message' });
 }
 let positionIndex: { session: ResidentEngineSession; index: DisplayPositionIndex } | null = null;
 
@@ -1281,7 +1357,8 @@ let requestedRequirements: { owner: ResidentEngineSession; layoutInput: string }
 /** Whether the host heard, since its last font requirements request, that an edit may need new fonts. */
 let fontRequirementsHinted = false;
 /** The command session's hidden-text setting and proposal preview, which decide which text its layout shows. */
-let commandShownText: (() => { showHiddenText?: unknown; revisionPreview?: unknown }) | null = null;
+type ShownTextSettings = { showHiddenText?: unknown; trackedChangeAppearance?: unknown; revisionPreview?: unknown };
+let commandShownText: (() => ShownTextSettings) | null = null;
 const REQUIREMENTS_CACHE_INPUTS = 8;
 /** Set while the session holds the document `open` seeded, with the heap limit it used. */
 let openedDocument: { heapLimitBytes?: number } | null = null;
@@ -1308,10 +1385,25 @@ const SAVE_WARMUP_IDLE_MS = 300;
 const SAVE_WARMUP_INPUT_IDLE_MS = 600;
 const SAVE_SEED_MAX_PARAGRAPHS = 4096;
 const SAVE_SEED_MAX_INFLATED_BYTES = 16 * 1024 * 1024;
-const SAVE_SEED_SLICE_BYTES = 16 * 1024;
-const SAVE_SEED_MIN_SLICE_BYTES = 2 * 1024;
-const SAVE_SEED_MAX_SLICE_BYTES = 1024 * 1024;
+export const SAVE_SEED_SLICE_BYTES = 16 * 1024;
+export const SAVE_SEED_MIN_SLICE_BYTES = 2 * 1024;
+export const SAVE_SEED_MAX_SLICE_BYTES = 1024 * 1024;
 const SAVE_SEED_SLICE_TARGET_MS = 10;
+export const SAVE_SEED_MAX_GROWTH = 2;
+
+/**
+ * The budget of the next save seed prime slice: `targetMs` at the rate the last slice charged
+ * its cost, at most `maxGrowth` times `current`, between the floor and the cap; a slice that
+ * charged nothing keeps `current`.
+ */
+export function nextPrimeByteBudget(
+  current: number, charged: number, elapsedMs: number, targetMs: number, maxGrowth: number,
+): number {
+  if (charged <= 0) return current;
+  const measured = Math.round((targetMs * charged) / Math.max(elapsedMs, 1));
+  return Math.min(SAVE_SEED_MAX_SLICE_BYTES, Math.max(SAVE_SEED_MIN_SLICE_BYTES,
+    Math.min(measured, current * maxGrowth)));
+}
 /** Toolbar metadata of the parsed document a source open seeded, read once. */
 let openedParsedToolbar: (() => DocxToolbarMetadata) | null = null;
 let sourcePreviewing = false;
@@ -1319,6 +1411,18 @@ let editorSaves: ResidentSaveRecord = { full: false };
 let saveSeedStatesPrimed = false;
 class SaveUnavailableError extends Error {}
 class SourceCutKeptError extends Error {}
+
+function documentComments<T extends Comment[] | undefined>(
+  session: ResidentEngineSession,
+  comments: T,
+  commentsSource?: 'host',
+) {
+  const projection = commandHost ? session.commentProjection(commentsSource !== 'host') : null;
+  return {
+    comments: commentsSource === 'host' ? comments : projection?.comments ?? comments,
+    commentIds: projection?.sessionIds,
+  };
+}
 class InvalidSelectionError extends Error {}
 let openedVersion: string | null | undefined;
 /** A change before the whole document's first frame leaves no frame as opened. */
@@ -1354,6 +1458,7 @@ let retainedFrame: RetainedFrame | null = null;
 let glyphCache: GlyphCache | null = null;
 let echoGlyphState: EchoGlyphState | null = null;
 let progressiveFonts: ResidentProgressiveFonts | null = null;
+const sharedOutlineFaces: SharedOutlineFaces = new Map();
 /** Set while `commandInit` builds and sends its reply: whole-face requests wait until the host knows the session. */
 let holdWholeFaceRequests = false;
 let heldWholeFaceRequest: { session: string; incarnation: number; epoch: number } | null = null;
@@ -1399,6 +1504,7 @@ let paintedCaretKey: string | null = null;
 let caretStage: OffscreenCanvas | null = null;
 const intactBackBuffers = new Set<string>();
 let trap: Error | null = null;
+let commandEnginePoisoned = false;
 let projectionFailure: SessionFailure | null = null;
 // A bootstrap laid out only the body's first pages: the request to finish
 // it, then the finished layout until `completeLayout` hands it over.
@@ -1468,7 +1574,12 @@ function reportProgress(): void {
 }
 Object.assign(globalThis, { __betterofficeEngineProgress: reportProgress });
 
+const WORKER_STARTED = Symbol.for('betteroffice.docx.worker.started');
+
 export function startWorker(workerScope: DedicatedWorkerGlobalScope): void {
+  const flags = workerScope as unknown as Record<symbol, unknown>;
+  if (flags[WORKER_STARTED]) return;
+  flags[WORKER_STARTED] = true;
   scope = workerScope;
   scope.onmessage = (
     event: MessageEvent<DocxEngineWorkerRequest | DocxEngineWorkerHostModule>
@@ -1582,6 +1693,7 @@ function isUserInputCommand(kind: string): boolean {
     kind === 'setParagraphAttrs' || kind === 'applyParagraphStyle' || kind === 'formatSelection' || kind === 'toggleStrike' ||
     kind === 'toggleList' || kind === 'changeIndent' || kind === 'insertImage' || kind === 'insertTable' ||
     kind === 'pasteFragment' ||
+    kind === 'replacePasteFragment' ||
     kind === 'insertPageBreak' || kind === 'insertSectionBreak' ||
     kind === 'setTableBorders' || kind === 'setTableProperties';
 }
@@ -1625,25 +1737,27 @@ function replyDropped(response: DocxEngineWorkerResponse & { ok: true }): void {
 function replyFailure(id: number, error: unknown): void {
   // Once trapped, every failure is the trap's, answered once per request.
   const failure = trap ?? error;
-  if (!trap && projectionFailure) {
+  if (isEngineTrap(failure)) {
+    trapped(id, failure as Error);
+    return;
+  }
+  const unknownOutcome = isCommandOutcomeUnknownError(failure);
+  if (unknownOutcome && isEngineTrap(failure.cause)) commandEnginePoisoned = true;
+  if (projectionFailure) {
     reply({ id, ok: false, terminal: true, error: projectionFailure.message, failureCode: projectionFailure.code });
     return;
   }
-  if (isCommandOutcomeUnknownError(failure) || failure instanceof SessionFailure) {
-    const message = collaboration && isCommandOutcomeUnknownError(failure)
+  if (unknownOutcome || failure instanceof SessionFailure) {
+    const message = collaboration && unknownOutcome
       ? `Command ${failure.refusal.seq} has an unknown outcome` : failure.message;
     reply({
       id, ok: false, error: message,
       commandError: {
         name: failure.name, message,
-        ...(isCommandOutcomeUnknownError(failure) ? { refusal: failure.refusal } : {}),
+        ...(unknownOutcome ? { refusal: failure.refusal } : {}),
       },
       ...(failure instanceof SessionFailure ? { failureCode: failure.code } : {}),
     });
-    return;
-  }
-  if (isEngineTrap(failure)) {
-    trapped(id, failure as Error);
     return;
   }
   reply({
@@ -1777,13 +1891,19 @@ async function handle(request: ScheduledRequest): Promise<void> {
   }
   if (request.type === 'edit') {
     if (!commandLayout) await completeProvisionalLayout();
-    noteDocumentChange();
-    fontRequirements = null;
-    completedLayout = null;
+    if (!isSelectionStepCommand(request.command.kind)) {
+      noteDocumentChange();
+      fontRequirements = null;
+      completedLayout = null;
+    }
     const result = await requireCommandHost().handler(undefined, request.command);
-    replyCommand(request.id, 'commandAck', result);
     const ack = isTransferResult(result) ? result.value : result;
-    if (deferredSelectionFrames.delete(ack)) postCommandFrame(0);
+    if (!deferredSelectionFrames.delete(ack)) replyCommand(request.id, 'commandAck', result);
+    else if (scheduler.pending().foreground === 0) replyCommandWithFrame(request.id, result);
+    else {
+      replyCommand(request.id, 'commandAck', result);
+      postCommandFrame(0);
+    }
     return;
   }
   if (request.type === 'checkpoint') {
@@ -2074,9 +2194,9 @@ async function handle(request: ScheduledRequest): Promise<void> {
     const before = session.proposalEngine.version();
     try {
       await preloadSaveWasm();
-      const projection = commandHost ? session.commentProjection(request.commentsSource !== 'host') : null;
-      editorSaves.commentIds = projection?.sessionIds;
-      const comments = request.commentsSource === 'host' ? request.comments : projection?.comments ?? request.comments;
+      const { comments: projected, commentIds } = documentComments(session, request.comments, request.commentsSource);
+      const comments = projected ?? request.comments;
+      editorSaves.commentIds = commentIds;
       const saved = openedParsed ? await session.saveDocument(request.host, comments, editorSaves) : await session.save(
         new Uint8Array(openedSource!.bytes),
         openedSource!.hostJson,
@@ -2091,7 +2211,11 @@ async function handle(request: ScheduledRequest): Promise<void> {
         ? [exactBuffer(session.encodeStateAsUpdate(request.stateVector))]
         : [];
       const stateVector = exactBuffer(session.encodeStateVector());
-      const answer = { saved: bytes, updates, stateVector, version: session.proposalEngine.version() };
+      const { keptUnchanged, structureDropped } = editorSaves;
+      const answer = {
+        saved: bytes, updates, stateVector, version: session.proposalEngine.version(),
+        ...(keptUnchanged || structureDropped ? { saveReport: { keptUnchanged, structureDropped } } : {}),
+      };
       if (commandHost && answer.version !== before) {
         // Identities the save assigned change the document as a remote update would; the answer waits for their frame.
         noteDocumentChange();
@@ -2293,7 +2417,7 @@ async function handle(request: ScheduledRequest): Promise<void> {
           mediaDataUrl: (source: string) => resident.mediaDataUrl(source),
         };
         const { anchor, focus } = request.read.selection;
-        const cells = session.cellSelection();
+        const cells = request.read.cells === undefined ? session.cellSelection() : request.read.cells;
         const multiCell = !!cells && (cells.anchor.story !== cells.head.story ||
           cells.anchor.tableIndex !== cells.head.tableIndex ||
           cells.anchor.row !== cells.head.row || cells.anchor.column !== cells.head.column);
@@ -2342,7 +2466,7 @@ async function handle(request: ScheduledRequest): Promise<void> {
         value = readResidentProperties(session, request.read.target);
         break;
       case 'sectionProperties':
-        value = session.sectionProperties();
+        value = session.sectionProperties(request.read.paragraphs);
         break;
       case 'exportStructuredWithPages': {
         if (commandLayout?.complete()) postCommandFrame(0);
@@ -2404,9 +2528,27 @@ async function handle(request: ScheduledRequest): Promise<void> {
           results: request.read.anchors.map((anchor) => engine.resolveParagraphAnchor(anchor)),
         };
         break;
+      case 'document': {
+        if (previewing || (!openedSource && !openedParsed)) throw new Error('The document worker holds no full document');
+        await preloadSaveWasm();
+        const { host, comments, commentsSource } = request.read;
+        value = await session.readDocument(editorSaves, openedSource, { host, ...documentComments(session, comments, commentsSource) });
+        break;
+      }
       case 'readParagraphs':
         value = engine.readParagraphs(request.read.request);
         break;
+      case 'commentLiveness':
+        value = readResidentCommentLiveness(session, request.read.includeComments);
+        break;
+      case 'readRevisions':
+      case 'readReview': {
+        const owned = new Set(proposals?.snapshot().proposals.flatMap((proposal) => proposal.revisionIds));
+        const revisions = session.geometryReader.listRevisions()
+          .filter((revision) => !owned.has(revision.revisionId));
+        value = request.read.kind === 'readReview' ? { revisions, comments: readResidentReviewComments(session) } : revisions;
+        break;
+      }
       case 'listStories':
         value = session.listStories();
         break;
@@ -2437,6 +2579,13 @@ async function handle(request: ScheduledRequest): Promise<void> {
       case 'reviewTarget':
         value = readReviewTarget(session, request.read.target);
         break;
+      case 'textRangeTarget': {
+        const reader = session.geometryReader;
+        const version = reader.version();
+        const resolved = resolveAnchorTarget(reader, { kind: 'range', version, range: request.read.range }, version);
+        value = resolved.ok ? { start: resolved.ranges[0]!.start, end: resolved.ranges.at(-1)!.end } : null;
+        break;
+      }
       case 'anchorTargets': {
         const reader = session.geometryReader;
         value = computeAnchorTargetGeometry(reader, request.read.targets, () =>
@@ -3077,10 +3226,10 @@ function forgetRequirementsCache(): void {
 }
 
 /** `layoutInput` laid out with the given hidden-text setting and proposal preview, as the command session lays out. */
-function withShownText(layoutInput: string, shown: { showHiddenText?: unknown; revisionPreview?: unknown }): string {
+function withShownText(layoutInput: string, shown: ShownTextSettings): string {
   const input = JSON.parse(layoutInput) as { renderEnv?: Record<string, unknown> };
   const renderEnv = { ...input.renderEnv };
-  for (const key of ['showHiddenText', 'revisionPreview'] as const) {
+  for (const key of ['showHiddenText', 'trackedChangeAppearance', 'revisionPreview'] as const) {
     if (shown[key] === undefined) delete renderEnv[key];
     else renderEnv[key] = shown[key];
   }
@@ -3277,13 +3426,30 @@ function openProgressiveFonts(
 ): ResidentProgressiveFonts | null {
   const owner = session;
   const slots = commandFontSlots;
-  if (!owner || !slots || !specs?.length) return null;
+  if (!owner || !slots || !specs?.length) {
+    sharedOutlineFaces.clear();
+    return null;
+  }
   const fonts = new ResidentProgressiveFonts(
     specs, slots.ids, slots.substituteOf,
     { updateFontOutlines: (fontId, bytes) => owner.updateFontOutlines(fontId, bytes) },
-    async (encoded, maxOutput) => copyDecodedFace(decodePackedFontFace(new Uint8Array(encoded), 'zstd', undefined, maxOutput)).font,
+    async (encoded, maxOutput) => {
+      if (trap) throw trap;
+      try {
+        return copyDecodedFace(decodePackedFontFace(new Uint8Array(encoded), 'zstd', undefined, maxOutput)).font;
+      } catch (error) {
+        if (isEngineTrap(error)) trapped(0, error as Error);
+        throw error;
+      }
+    },
+    undefined, undefined, sharedOutlineFaces,
   );
   if (fonts.size === 0) return null;
+  fonts.onFilled((owners) => {
+    if (session !== owner || progressiveFonts !== fonts) return;
+    glyphCache?.invalidateFonts(fonts.fontIdsOf(new Set(owners)));
+    echoGlyphState = null;
+  });
   fonts.onLateInstall(() => {
     if (session !== owner || progressiveFonts !== fonts) return;
     glyphCache = null;
@@ -3296,6 +3462,9 @@ function openProgressiveFonts(
       if (session !== owner || progressiveFonts !== fonts) return;
       requestWholeFaces(identity);
     });
+    fonts.onTrapped((error) => trapped(0, error));
+    // A preview is about to be replaced; only an editing session fills its faces.
+    fonts.scheduleFill();
   }
   return fonts;
 }
@@ -3545,6 +3714,7 @@ function destroySession(keepSurfaces = false): void {
   scheduler.cancel((task) => task.kind === 'saveSeedPrime');
   saveWarmupOwner = null;
   collaboration?.dispose(); collaboration = null;
+  commandEnginePoisoned = false;
   supersedeBackgroundPageBuild();
   fontRequirements = null;
   forgetRequirementsCache();
@@ -3556,6 +3726,7 @@ function destroySession(keepSurfaces = false): void {
   proposals = null;
   releaseCommandHost?.();
   releaseCommandHost = null;
+  if (session) releaseResidentDisplayListQueries(session);
   session?.destroy();
   closeHostImages();
   lastProposalMirrorVersion = null;
@@ -3593,6 +3764,7 @@ function destroySession(keepSurfaces = false): void {
   completedLayout = null;
   retainedFrame = null;
   glyphCache = null;
+  sharedOutlineFaces.clear();
   setProgressiveFonts(null);
   commandFontSlots = null;
   offscreenBackBuffers.clear();
@@ -3917,9 +4089,9 @@ async function replayOffscreen(
   }
   if (!glyphCache && session) {
     glyphCache = new GlyphCache({
-      provider: (fontId, glyphId) => {
+      provider: (fontId, glyphId, syntheticBold) => {
         try {
-          return session!.outlineGlyphJson(fontId, glyphId);
+          return session!.outlineGlyphJson(fontId, glyphId, syntheticBold);
         } catch (error) {
           // The raster paints on with browser text, so running out of memory is answered here.
           if (isEngineTrap(error) && outOfMemoryBytes(error as Error, wasmModuleMemories()) > 0) {
@@ -4067,7 +4239,7 @@ function preloadSaveWasm(): Promise<void> {
 
 function canPreloadSaveWasm(): boolean {
   return !!session && !previewing && !sourcePreviewing && commandInit?.readOnly !== true &&
-    (!!openedSource || openedParsed) && !trap && !projectionFailure;
+    (!!openedSource || openedParsed) && !trap && !commandEnginePoisoned && !projectionFailure;
 }
 
 /**
@@ -4095,9 +4267,8 @@ function primeSaveSeedStatesOnce(): void {
       const started = performance.now();
       const state = owner.primeSaveSeedStatesSlice(SAVE_SEED_MAX_PARAGRAPHS, SAVE_SEED_MAX_INFLATED_BYTES, maxBytes);
       const elapsed = performance.now() - started;
-      const target = Math.min(budgetMs, SAVE_SEED_SLICE_TARGET_MS);
-      maxBytes = Math.min(SAVE_SEED_MAX_SLICE_BYTES, Math.max(SAVE_SEED_MIN_SLICE_BYTES,
-        Math.round((maxBytes * target) / Math.max(1, elapsed))));
+      maxBytes = nextPrimeByteBudget(maxBytes, owner.primeLastSliceCost(), elapsed,
+        Math.min(budgetMs, SAVE_SEED_SLICE_TARGET_MS), SAVE_SEED_MAX_GROWTH);
       return state === 1 ? 'yield' : 'done';
     },
   });
@@ -4225,9 +4396,19 @@ function reply(
   // A trap the raster painted past fails the request that would succeed, and
   // every request waiting on it, through the paths that answer failures.
   if (trap && response.ok) throw trap;
-  const drained = collaboration?.drain();
+  if (!response.ok && response.failureCode === 'trap') commandEnginePoisoned = true;
+  const canReadEngine = trap === null && !commandEnginePoisoned;
+  let drained;
+  try {
+    drained = collaboration?.drain(canReadEngine);
+  } catch (error) {
+    if (trap || !isEngineTrap(error)) throw error;
+    trapped(response.id, error as Error);
+    return;
+  }
   const { transfer: piped = [], ...collabUpdates } = drained ?? {};
+  const memories = memory ?? (canReadEngine ? wasmModuleMemories() : undefined);
   scope.postMessage({ ...response, ...(drained ? { collabUpdates: { ...collabUpdates,
     ...(commandInit ? { session: commandInit.session, incarnation: commandInit.incarnation, epoch: commandInit.epoch } : {}) } } : {}),
-    memory: memory ?? wasmModuleMemories() }, [...transfer, ...(drained?.updates ?? []), ...piped]);
+    ...(memories && { memory: memories }) }, [...transfer, ...(drained?.updates ?? []), ...piped]);
 }

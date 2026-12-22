@@ -76,10 +76,14 @@ export interface DocxClipboardFragment {
   paragraphs: DocxClipboardParagraph[];
 }
 
-/** @internal What a copy writes: plain text plus a fragment, null when the selection exceeds the fragment limits. */
+/**
+ * @internal What a copy writes: plain text plus a fragment, null when the selection exceeds the fragment limits.
+ * `leftOut` names the selected embed kinds the slice drops or keeps only as text.
+ */
 export interface DocxClipboardSlice {
   text: string;
   fragment: DocxClipboardFragment | null;
+  leftOut?: string[];
 }
 
 /** @internal */
@@ -99,6 +103,30 @@ export function clipboardParagraphUnits(paragraph: DocxClipboardParagraph): Arra
   if (!inlines) return runs;
   let next = 0;
   return inlines.map(inline => 'image' in inline ? inline : runs[next++]!);
+}
+
+/** @internal Above this many formatted runs a paste inserts its text without run formatting. */
+export const MAX_PASTE_FORMATTED_RUNS = 300;
+
+/** @internal How many formatted runs the paragraphs of a fragment carry. */
+export function clipboardFragmentRunCount(fragment: DocxClipboardFragment): number {
+  return fragment.paragraphs.reduce((total, paragraph) => total + (paragraph.runs?.length ?? 0), 0);
+}
+
+function withinFormattedRunLimit(fragment: DocxClipboardFragment): DocxClipboardFragment {
+  if (clipboardFragmentRunCount(fragment) <= MAX_PASTE_FORMATTED_RUNS) return fragment;
+  return {
+    paragraphs: fragment.paragraphs.map(({ runs: _runs, inlines, ...paragraph }) => {
+      if (!inlines) return paragraph;
+      const joined: DocxClipboardInline[] = [];
+      for (const inline of inlines) {
+        const last = joined.at(-1);
+        if ('text' in inline && last && 'text' in last) joined[joined.length - 1] = { text: last.text + inline.text };
+        else joined.push(inline);
+      }
+      return { ...paragraph, inlines: joined };
+    }),
+  };
 }
 
 const MAX_FRAGMENT_CELLS = 10_000;
@@ -160,11 +188,13 @@ const RUN_ATTRIBUTE_SHAPES: Readonly<Record<string, RunAttributeShape>> = {
   fontFamily: { ascii: fontName, hAnsi: fontName, eastAsia: fontName, cs: fontName },
   characterSpacing: { spacing: integer(-31680, 31680), position: integer(-3168, 3168), scale: integer(1, 600), kerning: integer(0, 3276) },
   typography: {
-    ligatures: oneOf('none', 'standard', 'contextual', 'historical', 'discretionary',
-      'standardContextual', 'standardHistorical', 'contextualHistorical', 'standardDiscretionary',
-      'contextualDiscretionary', 'historicalDiscretionary', 'standardContextualHistorical',
-      'standardContextualDiscretionary', 'standardHistoricalDiscretionary',
-      'contextualHistoricalDiscretionary', 'all'),
+    ligatures: oneOf('none', 'standard', 'contextual', 'historical', 'discretional',
+      'standardContextual', 'standardHistorical', 'contextualHistorical', 'standardDiscretional',
+      'contextualDiscretional', 'historicalDiscretional', 'standardContextualHistorical',
+      'standardContextualDiscretional', 'standardHistoricalDiscretional',
+      'contextualHistoricalDiscretional', 'all', 'discretionary', 'standardDiscretionary',
+      'contextualDiscretionary', 'historicalDiscretionary', 'standardContextualDiscretionary',
+      'standardHistoricalDiscretionary', 'contextualHistoricalDiscretionary'),
     contextualAlternates: value => typeof value === 'boolean',
   },
   emphasisMark: { type: oneOf('dot', 'comma', 'circle', 'underDot') },
@@ -220,10 +250,11 @@ function directRunAttributes(
   return direct;
 }
 
-function clipboardRun(
+/** @internal A clipboard run with portable formatting and a validated link. */
+export function clipboardRun(
   text: string,
   attributes: Record<string, unknown>,
-  themeColors: Readonly<Record<string, string>> | undefined,
+  themeColors?: Readonly<Record<string, string>>,
 ): DocxClipboardRun {
   const link = record(attributes.hyperlink);
   const href = typeof link?.href === 'string' && validHref(link.href) ? link.href : undefined;
@@ -234,6 +265,12 @@ function clipboardRun(
     ...(href ? { href } : {}),
     ...(tooltip ? { tooltip } : {}),
   };
+}
+
+/** @internal */
+export function clipboardHighlightName(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  return HIGHLIGHT_NAMES.find(value => value.toLowerCase() === lower);
 }
 
 function validHref(value: unknown): value is string {
@@ -537,7 +574,9 @@ function rawRows(payload: { rows?: unknown }): Array<{ cells?: unknown; trPr?: u
   return payload.rows as Array<{ cells?: unknown; trPr?: unknown }>;
 }
 
-function cellContent(reader: ClipboardTableReader, story: string, onUnsupported?: () => void): DocxFragmentSegment[] {
+type LeftOutReport = (kind: string, unsupported: boolean) => void;
+
+function cellContent(reader: ClipboardTableReader, story: string, onLeftOut?: LeftOutReport): DocxFragmentSegment[] {
   const content: DocxFragmentSegment[] = [];
   for (const segment of reader.storySegments(story)) {
     if (segment.kind === 'text') {
@@ -548,6 +587,7 @@ function cellContent(reader: ClipboardTableReader, story: string, onUnsupported?
         ...(Object.keys(segment.attributes).length > 0 ? { attributes: { ...segment.attributes } } : {}),
       });
     } else if (segment.kind === 'pilcrow') {
+      if (onLeftOut && recordsColumnBreak(segment.properties)) onLeftOut('columnBreak', false);
       content.push({
         kind: 'pilcrow',
         ...(Object.keys(segment.properties).length > 0 ? { properties: { ...segment.properties } } : {}),
@@ -563,11 +603,11 @@ function cellContent(reader: ClipboardTableReader, story: string, onUnsupported?
       requireAvailableTable(segment.payload);
       content.push({
         kind: 'table',
-        table: fragmentFromPayload(reader, segment.payload, undefined, onUnsupported),
+        table: fragmentFromPayload(reader, segment.payload, undefined, onLeftOut),
         ...(Object.keys(segment.attributes).length > 0 ? { attributes: { ...segment.attributes } } : {}),
       });
     } else {
-      for (const part of embedTextSegments(reader, segment, onUnsupported)) content.push(part);
+      for (const part of embedTextSegments(reader, segment, onLeftOut)) content.push(part);
     }
   }
   return content;
@@ -576,12 +616,12 @@ function cellContent(reader: ClipboardTableReader, story: string, onUnsupported?
 function embedTextSegments(
   reader: ClipboardTableReader,
   segment: Extract<YrsStorySegment, { kind: 'embed' }>,
-  onUnsupported?: () => void,
+  onLeftOut?: LeftOutReport,
 ): DocxFragmentSegment[] {
   const out: DocxFragmentSegment[] = [];
   requireAvailableEmbedTables(reader, segment.embedKind, segment.payload);
   const text = embedPlainText(reader, segment.embedKind, segment.payload);
-  if (onUnsupported && !clipboardTextEmbed(reader, segment.embedKind, segment.payload, text)) onUnsupported();
+  if (onLeftOut) reportLeftOut(reader, segment.embedKind, segment.payload, text, onLeftOut);
   const parts = text.split('\n');
   const attributes = Object.keys(segment.attributes).length > 0 ? { ...segment.attributes } : undefined;
   parts.forEach((text, index) => {
@@ -640,6 +680,42 @@ function clipboardTextEmbed(reader: ClipboardTableReader, kind: string, payload:
   }
 }
 
+const TEXT_ONLY_EMBEDS = new Set(['math', 'sdt', 'blockSdt']);
+
+function reportLeftOut(reader: ClipboardTableReader, kind: string, payload: Record<string, unknown>, text: string, onLeftOut: LeftOutReport): void {
+  const carried = clipboardTextEmbed(reader, kind, payload, text);
+  if (!carried || TEXT_ONLY_EMBEDS.has(kind)) onLeftOut(kind, !carried);
+}
+
+/**
+ * Whether the paragraph recorded a column break between its runs. The recorded offsets go stale
+ * as the paragraph is edited, so the break is taken to sit anywhere in it.
+ */
+function recordsColumnBreak(properties: Record<string, unknown>): boolean {
+  const boundaries = properties._originalRunBoundaries;
+  return Array.isArray(boundaries) && boundaries.some(value => {
+    const breaks = record(value)?.breaks;
+    return Array.isArray(breaks) && breaks.some(entry => record(entry)?.type === 'column');
+  });
+}
+
+const BLOCK_EMBEDS = new Set(['table', 'blockSdt', 'pageBreak', 'columnBreak']);
+
+const UNCARRIED_PICTURE_SELECTION = 'Picture selection contains unsupported clipboard objects: ';
+
+/**
+ * The kinds a picture selection's slice read names as uncarried when it throws, so a cut can be
+ * refused after the error crossed the worker boundary as a message; null for any other error.
+ * @internal
+ */
+export function clipboardLeftOutInError(error: unknown): string[] | null {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const at = message.indexOf(UNCARRIED_PICTURE_SELECTION);
+  if (at < 0) return null;
+  const kinds = message.slice(at + UNCARRIED_PICTURE_SELECTION.length).split(', ').filter(Boolean);
+  return kinds.length > 0 ? kinds : null;
+}
+
 function shadingOf(tcPr: Record<string, unknown>): string | undefined {
   const color = typeof tcPr.backgroundColor === 'string' ? tcPr.backgroundColor.replace(/^#+/, '') : null;
   return color && /^[0-9a-f]{6}$/iu.test(color) ? color : undefined;
@@ -649,7 +725,7 @@ function fragmentFromPayload(
   reader: ClipboardTableReader,
   payload: { tblPr?: unknown; grid?: unknown; rows?: unknown },
   rect?: ClipboardTableRect,
-  onUnsupported?: () => void,
+  onLeftOut?: LeftOutReport,
 ): DocxTableFragment {
   const rows = rawRows(payload);
   const tablePayload: TablePayload = { rows: rows as TablePayload['rows'] };
@@ -722,7 +798,7 @@ function fragmentFromPayload(
             rowspan: anchor.rowspan,
             colspan: anchor.colspan,
           },
-          content: cellContent(reader, anchor.story, onUnsupported),
+          content: cellContent(reader, anchor.story, onLeftOut),
           ...(shading !== undefined ? { shading } : {}),
         };
       }),
@@ -785,19 +861,11 @@ export function readClipboardSlice(
       right: Math.max(anchor.column, head.column),
     };
     const text = payload ? tablePlainText(reader, payload, range).join('\n') : '';
-    return {
-      text,
-      fragment: payload
-        ? {
-            paragraphs: [
-              {
-                tables: [fragmentFromPayload(reader, payload, range)],
-                text: '',
-              },
-            ],
-          }
-        : null,
-    };
+    const cellsLeftOut = new Set<string>();
+    const fragment = payload
+      ? { paragraphs: [{ tables: [fragmentFromPayload(reader, payload, range, kind => { cellsLeftOut.add(kind); })], text: '' }] }
+      : null;
+    return { text, fragment, ...(cellsLeftOut.size > 0 ? { leftOut: [...cellsLeftOut] } : {}) };
   }
   const from = Math.min(target.from, target.to);
   const to = Math.max(target.from, target.to);
@@ -831,10 +899,28 @@ export function readClipboardSlice(
       appendText(part, attributes);
     }
   };
+  const leftOut = new Set<string>();
+  const leaveOut: LeftOutReport = (kind, unsupported) => {
+    leftOut.add(kind);
+    if (unsupported) sawUnrepresentableEmbed = true;
+  };
   let offset = 0;
+  let paragraphStart = 0;
+  let ended: { start: number; pilcrow: number } | null = null;
   for (const segment of reader.storySegments(target.story)) {
     const start = offset;
     offset += segment.kind === 'text' ? segment.text.length : 1;
+    if (segment.kind === 'pilcrow') {
+      if (from < to && from <= start && to > paragraphStart && recordsColumnBreak(segment.properties)) leftOut.add('columnBreak');
+      ended = { start: paragraphStart, pilcrow: start };
+      paragraphStart = offset;
+    } else if (segment.kind === 'embed' && BLOCK_EMBEDS.has(segment.embedKind)) {
+      if (ended && segment.embedKind === 'columnBreak' && from < to && from <= ended.pilcrow && to > ended.start) leftOut.add('columnBreak');
+      if (segment.embedKind !== 'pageBreak' && segment.embedKind !== 'columnBreak') ended = null;
+      paragraphStart = offset;
+    } else {
+      ended = null;
+    }
     if (offset <= from || start >= to) continue;
     if (segment.kind === 'text') {
       appendText(segment.text.slice(Math.max(from, start) - start, Math.min(to, offset) - start), segment.attributes);
@@ -844,7 +930,7 @@ export function readClipboardSlice(
     } else if (segment.embedKind === 'table') {
       requireAvailableTable(segment.payload);
       if (current.inlines.length > 0) push();
-      current.tables.push(fragmentFromPayload(reader, segment.payload, undefined, () => { sawUnrepresentableEmbed = true; }));
+      current.tables.push(fragmentFromPayload(reader, segment.payload, undefined, leaveOut));
       sawRichContent = true;
     } else if (segment.embedKind === 'image') {
       const image = independentImage(segment.payload);
@@ -861,43 +947,61 @@ export function readClipboardSlice(
     } else {
       requireAvailableEmbedTables(reader, segment.embedKind, segment.payload);
       const plain = embedPlainText(reader, segment.embedKind, segment.payload);
-      if (!clipboardTextEmbed(reader, segment.embedKind, segment.payload, plain)) sawUnrepresentableEmbed = true;
+      reportLeftOut(reader, segment.embedKind, segment.payload, plain, leaveOut);
       appendPlainText(plain, segment.attributes);
     }
   }
   if (sawBoundary || current.tables.length > 0 || current.inlines.length > 0) push();
+  const report = leftOut.size > 0 ? { leftOut: [...leftOut] } : {};
   const fragment = sawRichContent || paragraphs.some(paragraph => paragraph.text !== '') ? { paragraphs } : null;
-  if (!fragment) return { text, fragment };
+  if (!fragment) return { text, fragment, ...report };
   if (clipboardFragmentHasPictures(fragment)) {
-    if (sawUnrepresentableEmbed) throw new Error('Picture selection contains unsupported clipboard objects');
+    if (sawUnrepresentableEmbed) throw new Error(`${UNCARRIED_PICTURE_SELECTION}${[...leftOut].join(', ')}`);
     if (!validClipboardFragment(fragment)) throw new Error('Clipboard fragment exceeds the supported size or shape');
-    return { text, fragment };
+    return { text, fragment, ...report };
   }
   const runsFit = validClipboardFragment({ paragraphs: paragraphs.map(({ text: paragraphText, runs }) => ({ text: paragraphText, ...(runs ? { runs } : {}) })) });
-  if (runsFit) return { text, fragment };
-  if (!sawRichContent) return { text, fragment: null };
-  return { text, fragment: { paragraphs: paragraphs.map(({ runs: _runs, ...paragraph }) => paragraph) } };
+  if (runsFit) return { text, fragment, ...report };
+  if (!sawRichContent) return { text, fragment: null, ...report };
+  return { text, fragment: { paragraphs: paragraphs.map(({ runs: _runs, ...paragraph }) => paragraph) }, ...report };
 }
 
-function formatInsertedRun(engine: ClipboardPasteEngine, range: YrsStoryRange, run: DocxClipboardRun): void {
-  const { other, ...typed } = run.format ?? {};
-  if (other) engine.clearFormatting(range);
-  if (Object.keys(typed).length > 0 || Object.keys(other ?? {}).length > 0) engine.formatRange(range, run.format!);
+const INHERITED_MARKS = ['bold', 'italic', 'underline', 'strike'] as const;
+
+function formatInsertedRun(
+  engine: ClipboardPasteEngine,
+  range: YrsStoryRange,
+  run: DocxClipboardRun,
+  inheritedMarks: ReadonlySet<string> | null = null,
+): void {
+  if (inheritedMarks) {
+    const delta: Record<string, unknown> = {};
+    for (const key of inheritedMarks) delta[key] = run.format?.other?.[key] ?? null;
+    if (inheritedMarks.size > 0) engine.formatRange(range, delta as YrsInlineFormatDelta);
+  } else {
+    const { other, ...typed } = run.format ?? {};
+    if (other) engine.clearFormatting(range);
+    if (Object.keys(typed).length > 0 || Object.keys(other ?? {}).length > 0) engine.formatRange(range, run.format!);
+  }
   if (run.href) engine.setHyperlink(range, { href: run.href, ...(run.tooltip ? { tooltip: run.tooltip } : {}) });
 }
 
 /**
  * Pastes a fragment over a story range, returning the caret. Deletes a
  * non-collapsed range first, then replays each paragraph: splits for
- * paragraphs after the first, inserts tables, then text.
+ * paragraphs after the first, inserts tables, then text. With
+ * `keepInherited`, pasted runs keep the formatting at the paste point and
+ * set only their own bold, italic, underline and strikethrough.
  * @internal
  */
 export function applyClipboardFragment(
   engine: ClipboardPasteEngine,
   range: YrsStoryRange,
-  fragment: DocxClipboardFragment,
+  source: DocxClipboardFragment,
   suggesting?: YrsAuthor,
+  keepInherited = false,
 ): YrsLoc {
+  const fragment = withinFormattedRunLimit(source);
   for (const paragraph of fragment.paragraphs) {
     for (const table of paragraph.tables ?? []) engine.validateTableFragment(table);
     for (const inline of paragraph.inlines ?? []) {
@@ -918,6 +1022,10 @@ export function applyClipboardFragment(
       offset: removed.range.start.offset,
     };
   }
+  const inheritedMarks = keepInherited
+    ? new Set(INHERITED_MARKS.filter(key => fragment.paragraphs.some(paragraph =>
+      (paragraph.runs ?? []).some(run => run.format?.other?.[key] !== undefined))))
+    : null;
   fragment.paragraphs.forEach((paragraph, index) => {
     if (index > 0) {
       const split = engine.splitParagraph(caret, suggesting);
@@ -932,7 +1040,7 @@ export function applyClipboardFragment(
         : engine.insertText(caret, unit.text, suggesting);
       if (!inserted.range) throw new Error('Clipboard insertion receipt lacks range');
       caret = { story: inserted.range.story, ...inserted.range.end };
-      if ('text' in unit) formatInsertedRun(engine, inserted.range, unit);
+      if ('text' in unit && (!inheritedMarks || paragraph.runs)) formatInsertedRun(engine, inserted.range, unit, inheritedMarks);
     }
   });
   return caret;

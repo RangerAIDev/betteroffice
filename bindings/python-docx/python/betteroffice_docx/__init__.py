@@ -7,19 +7,27 @@ from typing import Any, TypedDict, Iterator, Mapping, Sequence, Union
 
 from ._betteroffice_docx import (
     decode_font_face,
+    font_substitute,
     DisplayList,
+    DroppedParagraph,
+    DroppedStructure,
     Edit,
     EditError,
     ExportError,
     HeaderFooter,
+    KeptParagraph,
+    KeptUnchanged,
     Layout,
     LayoutError,
     MAX_PIXMAP_DIM,
     MAX_PIXMAP_PIXELS,
     Paragraph,
     ParseError,
+    PdfExport,
+    PdfWarning,
     Png,
     RenderError,
+    SaveReport,
     Section,
     Structure,
     Table,
@@ -39,13 +47,18 @@ class PngTarget(TypedDict):
 __all__ = [
     "PngTarget",
     "decode_font_face",
+    "font_substitute",
     "DisplayList",
     "Document",
     "DocxError",
+    "DroppedParagraph",
+    "DroppedStructure",
     "Edit",
     "EditError",
     "ExportError",
     "HeaderFooter",
+    "KeptParagraph",
+    "KeptUnchanged",
     "Layout",
     "LayoutError",
     "MAX_PIXMAP_DIM",
@@ -53,8 +66,11 @@ __all__ = [
     "Paragraph",
     "ParagraphKey",
     "ParseError",
+    "PdfExport",
+    "PdfWarning",
     "Png",
     "RenderError",
+    "SaveReport",
     "Section",
     "Structure",
     "TWIPS_PER_INCH",
@@ -193,6 +209,14 @@ class Document:
         """Alias of ``replace_text``."""
         return self._inner.replace_paragraph_text(para_id, text)
 
+    def replace_text_at(self, index: int, text: str) -> Edit:
+        """Replace paragraph ``index``'s text; IndexError out of range, TypeError for a non-int."""
+        return self._inner.replace_text_at(index, text)
+
+    def replace_paragraph_text_at(self, index: int, text: str) -> Edit:
+        """Alias of ``replace_text_at``."""
+        return self._inner.replace_paragraph_text_at(index, text)
+
     def export_structured(
         self,
         *,
@@ -316,6 +340,21 @@ class Document:
     def render_png(self, target: PngTarget, *, scale: float = 1.0) -> Png:
         return self._inner.render_png(target, scale=scale)
 
+    def export_pdf(
+        self,
+        *,
+        pages: Sequence[int] | None = None,
+        title: str | None = None,
+        author: str | None = None,
+        max_bytes: int | None = None,
+    ) -> PdfExport:
+        return self._inner.export_pdf(
+            pages=None if pages is None else list(pages),
+            title=title,
+            author=author,
+            max_bytes=max_bytes,
+        )
+
     def render_display_list_png(self, display_list: DisplayList, page: int = 0) -> Png:
         """Rasterize one display-list page to deterministic PNG bytes."""
         return self._inner.render_display_list_png(display_list, page)
@@ -329,6 +368,18 @@ class Document:
     ) -> bytes:
         """Serialize back to DOCX bytes, edits included."""
         return self._inner.save(
+            now=now, update_modified_date=update_modified_date, modified_by=modified_by
+        )
+
+    def save_report(
+        self,
+        *,
+        now: "str | None" = None,
+        update_modified_date: bool = False,
+        modified_by: "str | None" = None,
+    ) -> SaveReport:
+        """``save``'s bytes with what the save kept as source bytes or dropped."""
+        return self._inner.save_report(
             now=now, update_modified_date=update_modified_date, modified_by=modified_by
         )
 

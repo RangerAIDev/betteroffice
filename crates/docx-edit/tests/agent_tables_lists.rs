@@ -3,10 +3,10 @@
 mod fixture;
 
 use docx_edit::{
-    CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory, EditOperation, EditRefusal,
-    EditRequest, EditSource, EditStep, EditTextView, EditingDoc, ListInput, ListKind,
-    ParagraphInput, ParagraphTarget, RawOp, ReadParagraphsRequest, SegmentContent, TableAction,
-    TableCellInput, TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
+    BatchListKind as ListKind, CellLoc, EditApplication, EditCtx, EditFailureCode, EditHistory,
+    EditOperation, EditRefusal, EditRequest, EditSource, EditStep, EditTextView, EditingDoc,
+    ListInput, ParagraphInput, ParagraphTarget, RawOp, ReadParagraphsRequest, SegmentContent,
+    TableAction, TableCellInput, TableRange, TargetEdge, TextRun, UndoSession, seed_from_docx,
 };
 
 const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;

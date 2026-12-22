@@ -359,6 +359,25 @@ fn rounding_is_half_away_from_zero() {
     assert_eq!(fv(-2.5, "0"), "-3");
     assert_eq!(fv(0.125, "0.00"), "0.13");
     assert_eq!(fv(2.674, "0.00"), "2.67");
+    assert_eq!(fv(1.005, "0.00"), "1.01");
+    assert_eq!(fv(-1.005, "0.00"), "-1.01");
+    assert_eq!(fv(2.675, "0.00"), "2.68");
+    assert_eq!(fv(3.5e-4, "0.00%"), "0.04%");
+    assert_eq!(fv(3.5e-4, "#,##0.00%"), "0.04%");
+    assert_eq!(fv(123456789012.345, "0.00"), "123456789012.35");
+    assert_eq!(fv(1e15 + 0.75, "0"), "1000000000000000");
+}
+
+#[test]
+fn every_section_rounds_at_fifteen_significant_digits() {
+    assert_eq!(fv(9007199254740993.0, "0"), "9007199254740990");
+    assert_eq!(fv(1.005, "0.00E+00"), "1.01E+00");
+    assert_eq!(fv(9.995, "0.00"), "10.00");
+    assert_eq!(fv(1e-20, "0.00"), "0.00");
+    assert_eq!(fv(1.005, "#.##"), "1.01");
+    let half = fv(1000000000000009.5, "0 ?/2");
+    assert_eq!(half, fv(1000000000000010.0, "0 ?/2"));
+    assert!(!half.contains("1/2"));
 }
 
 #[test]
@@ -421,6 +440,34 @@ fn elapsed_time_beyond_a_day() {
 fn fractional_seconds() {
     assert_eq!(fv(time_serial(1.5), "ss.0"), "01.5");
     assert_eq!(fv(time_serial(1.25), "ss.00"), "01.25");
+}
+
+#[test]
+fn fractional_seconds_past_milliseconds_render_zeros() {
+    assert_eq!(fv(time_serial(1.2346), "ss.000"), "01.235");
+    assert_eq!(fv(time_serial(1.2346), "ss.0000"), "01.2350");
+    for zeros in [39, 128] {
+        let digits = "0".repeat(zeros);
+        let tail = "0".repeat(zeros - 1);
+        assert_eq!(
+            fv(time_serial(1.5), &format!("ss.{digits}")),
+            format!("01.5{tail}")
+        );
+        assert_eq!(
+            fv(time_serial(90.5), &format!("[ss].{digits}")),
+            format!("90.5{tail}")
+        );
+    }
+    let huge = i64::MAX as f64 - 262_144.0;
+    for code in [
+        "ss.000",
+        "ss.000000000000000000",
+        "[h]:mm:ss.0",
+        "yyyy-mm-dd",
+    ] {
+        assert_eq!(fv(huge, code), "#######");
+        assert_eq!(fv04(huge, code), "#######");
+    }
 }
 
 #[test]

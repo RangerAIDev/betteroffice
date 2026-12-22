@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::rc::Rc;
 
 use serde_json::{Value, json};
 
@@ -7,7 +8,7 @@ use crate::paragraph_patch::{
 };
 use crate::serializer::xml_writer::escape_xml;
 
-use super::lower::{Cell, Lowered, Node, WORD, Xml};
+use super::lower::{Cell, Lowered, Node, Xml};
 use super::{
     Failure, apply_bytes, apply_deltas, attr_deltas, flatten, insert_into_root, properties,
     unit_attrs,
@@ -17,11 +18,11 @@ struct Insert {
     node: usize,
     at: u32,
     units: Vec<UnitV1>,
-    properties: String,
+    properties: Rc<str>,
 }
 
 struct Token {
-    properties: String,
+    properties: Rc<str>,
     raw: String,
     text: String,
     inserted: bool,
@@ -106,7 +107,7 @@ pub(super) fn write(
         .iter()
         .map(|cell| Some(cell.unit.clone()))
         .collect();
-    let mut formatting: Vec<Option<String>> = vec![None; retained.len()];
+    let mut formatting: Vec<Option<Rc<str>>> = vec![None; retained.len()];
     let mut symbols: Vec<Option<String>> = vec![None; retained.len()];
     let restyle = patch
         .para_deltas
@@ -194,12 +195,10 @@ pub(super) fn write(
                         } else {
                             written
                         };
-                        entry.insert(written)
+                        entry.insert((written != original).then(|| Rc::from(written)))
                     }
                 };
-                if properties.as_str() != run_properties(source, lowered, cell.run) {
-                    formatting[at] = Some(properties.clone());
-                }
+                formatting[at] = properties.clone();
                 *super::unit_attrs_mut(retained[at].as_mut().unwrap()) = attrs;
             }
         }
@@ -345,7 +344,7 @@ pub(super) fn write(
                             text: insert.text.clone(),
                             attrs: insert.attrs.clone(),
                         }]),
-                        properties,
+                        properties: Rc::from(properties),
                     });
                 }
                 changed_runs.insert(donor.run);
@@ -369,6 +368,14 @@ pub(super) fn write(
         if formatting[at].is_some() || symbols[at].is_some() {
             changed_runs.insert(cell.run);
         }
+    }
+    if changed_runs
+        .iter()
+        .any(|run| lowered.field_text_runs.contains(run))
+    {
+        return Err(Failure::structure(
+            "field: edit changes a run holding field result text",
+        ));
     }
     let mut result_units = Vec::new();
     for (at, cell) in lowered.cells.iter().enumerate() {
@@ -406,7 +413,7 @@ pub(super) fn write(
     }
     let mut output = apply_bytes(source, coalesce_edits(source, lowered, &writes, &text_runs))?;
     if let Some(edit) = empty_insert {
-        output = write_empty(source, lowered, edit, current)?;
+        output = write_empty(source, lowered, edit, patch)?;
     }
     Ok((output, result_units))
 }
@@ -473,13 +480,7 @@ fn fragments(
             let mut key = String::new();
             let mut cursor = node.open.start;
             for attribute in &node.attributes {
-                let Some((prefix, local)) = attribute.name.split_once(':') else {
-                    continue;
-                };
-                if prefix != "w"
-                    || !local.starts_with("rsid")
-                    || xml.root_namespaces.get(prefix).map(String::as_str) != Some(WORD)
-                {
+                if !attribute.run_revision {
                     continue;
                 }
                 key.push_str(&wrapped[cursor..attribute.token.start]);
@@ -628,7 +629,7 @@ fn choose_donor<'a>(
 struct CellWrites<'a> {
     by_node: &'a BTreeMap<usize, Vec<usize>>,
     retained: &'a [Option<UnitV1>],
-    formatting: &'a [Option<String>],
+    formatting: &'a [Option<Rc<str>>],
     symbols: &'a [Option<String>],
 }
 
@@ -647,7 +648,6 @@ fn write_run(
     } = writes;
     let source_run = &lowered.runs[run];
     let node = &lowered.xml.nodes[source_run.node];
-    let original = run_properties(source, lowered, run);
     if source_run.from < source_run.to
         && node.children.iter().all(|&child| {
             #[cfg(test)]
@@ -669,7 +669,8 @@ fn write_run(
     {
         return Ok(String::new());
     }
-    let mut fragments: Vec<(String, String)> = Vec::new();
+    let original: Rc<str> = Rc::from(run_properties(source, lowered, run));
+    let mut fragments: Vec<(Rc<str>, String)> = Vec::new();
     let mut cursor = node.open.end;
     let mut leading = String::new();
     for &child in &node.children {
@@ -706,7 +707,7 @@ fn write_run(
                 };
                 tokens.push(Token {
                     element: None,
-                    properties: formatting[*at].as_deref().unwrap_or(original).to_owned(),
+                    properties: formatting[*at].as_ref().unwrap_or(&original).clone(),
                     raw: symbols[*at]
                         .clone()
                         .unwrap_or_else(|| source[cell.raw.clone()].to_owned()),
@@ -726,13 +727,13 @@ fn write_run(
         if child_node.word("t") {
             if tokens.is_empty() {
                 let element = text_element(source, child_node, "", "")?;
-                append(&mut fragments, original, &format!("{gap}{element}"));
+                append(&mut fragments, &original, &format!("{gap}{element}"));
             } else {
-                let mut groups: Vec<(String, String, String, Option<&'static str>)> = Vec::new();
+                let mut groups: Vec<(Rc<str>, String, String, Option<&'static str>)> = Vec::new();
                 for token in tokens {
                     if let Some((properties, raw, text, None)) = groups.last_mut()
                         && token.element.is_none()
-                        && *properties == token.properties
+                        && match_properties(properties, &token.properties)
                     {
                         raw.push_str(&token.raw);
                         text.push_str(&token.text);
@@ -758,15 +759,15 @@ fn write_run(
         } else if cells.is_empty() {
             append(
                 &mut fragments,
-                original,
+                &original,
                 &format!("{gap}{}", &source[child_node.span.clone()]),
             );
         } else {
-            let mut groups: Vec<(String, String, String, bool, Option<&'static str>)> = Vec::new();
+            let mut groups: Vec<(Rc<str>, String, String, bool, Option<&'static str>)> = Vec::new();
             for token in tokens {
                 if let Some((properties, raw, text, inserted, None)) = groups.last_mut()
                     && token.element.is_none()
-                    && *properties == token.properties
+                    && match_properties(properties, &token.properties)
                     && *inserted == token.inserted
                 {
                     raw.push_str(&token.raw);
@@ -782,7 +783,7 @@ fn write_run(
                 }
             }
             if groups.is_empty() {
-                append(&mut fragments, original, gap);
+                append(&mut fragments, &original, gap);
             }
             for (index, (properties, raw, text, inserted, special)) in
                 groups.into_iter().enumerate()
@@ -803,7 +804,7 @@ fn write_run(
         &source[cursor..node.close.start]
     };
     if fragments.is_empty() {
-        fragments.push((original.to_owned(), String::new()));
+        fragments.push((original, String::new()));
     }
     fragments.last_mut().unwrap().1.push_str(trailing);
     let properties_identified = || {
@@ -848,8 +849,9 @@ fn write_empty(
     source: &str,
     lowered: &Lowered,
     edit: &TextEditV1,
-    current: bool,
+    patch: &ParagraphPatchV1,
 ) -> Result<String, Failure> {
+    let current = patch.inheritance.is_current();
     let empty: Vec<_> = lowered
         .runs
         .iter()
@@ -877,15 +879,65 @@ fn write_empty(
         .or_else(|| ppr_rpr.map(|at| &source[lowered.xml.nodes[at].span.clone()]))
         .unwrap_or("");
     let defaults = direct_mark_attrs(original)?;
+    let paragraph_defaults = patch.para_inherit.get("defaultTextFormatting");
+    let donor_sets = |flag: &str, twin: &str| {
+        ppr_rpr
+            .into_iter()
+            .chain(empty.first().and_then(|(_, run)| run.properties))
+            .flat_map(|at| &lowered.xml.nodes[at].children)
+            .any(|&at| {
+                let node = &lowered.xml.nodes[at];
+                node.word("rStyle") || node.word(flag) || node.word(twin)
+            })
+    };
+    let mark = patch.seed.properties.get("defaultTextFormatting");
+    let twin_policy = |key: &str, direct: bool| {
+        let base = paragraph_defaults.and_then(|v| v.get(key));
+        if base == Some(&Value::Bool(false)) {
+            return (false, false);
+        }
+        let plain_on = match mark.and_then(|v| v.get(key)).and_then(Value::as_bool) {
+            Some(on) => on,
+            None if mark.and_then(|v| v.get("styleId")).is_some() => current && base.is_none(),
+            None => !defaults.contains_key("runStyle"),
+        };
+        let try_direct = direct && plain_on && defaults.get(key) != Some(&Value::Bool(false));
+        (!direct, try_direct)
+    };
+    let (reset_bold, try_bold) = twin_policy("bold", donor_sets("b", "bCs"));
+    let (reset_italic, try_italic) = twin_policy("italic", donor_sets("i", "iCs"));
     let mut content = String::new();
     for insert in &edit.insert {
         let mut effective = insert.inherit.clone();
         for (key, direct) in &defaults {
             overlay_default(effective.entry(key.clone()).or_insert(Value::Null), direct);
         }
-        let deltas = attr_deltas(&effective, &insert.attrs);
-        let properties =
+        let mut deltas = attr_deltas(&effective, &insert.attrs);
+        let inherits = |key: &str| insert.inherit.get(key) == Some(&Value::Bool(true));
+        let turns_off =
+            |key: &str| inherits(key) && insert.attrs.get(key) != Some(&Value::Bool(true));
+        let keep_twin = |key: &str, twin: &str, reset: bool| {
+            insert.attrs.contains_key(twin) || (reset && turns_off(key) && inherits(twin))
+        };
+        deltas.retain(|delta| match delta.path.first().map(String::as_str) {
+            Some("boldCs") => keep_twin("bold", "boldCs", reset_bold),
+            Some("italicCs") => keep_twin("italic", "italicCs", reset_italic),
+            _ => true,
+        });
+        let mut properties =
             properties::run_properties(original, &deltas, &insert.inherit, &insert.attrs, current)?;
+        for (key, twin, child, try_reset) in [
+            ("bold", "boldCs", "bCs", try_bold),
+            ("italic", "italicCs", "iCs", try_italic),
+        ] {
+            if try_reset
+                && !insert.attrs.contains_key(twin)
+                && turns_off(key)
+                && let Some(updated) = properties::turn_off_twin(&properties, child, inherits(twin))
+            {
+                properties = updated;
+            }
+        }
         let run = if let Some((_, run)) = empty.first() {
             let node = &lowered.xml.nodes[run.node];
             let children: Vec<_> = node
@@ -1023,13 +1075,24 @@ fn insert_tokens(insert: &Insert) -> Result<Vec<Token>, Failure> {
     Ok(tokens)
 }
 
-fn append(fragments: &mut Vec<(String, String)>, properties: &str, content: &str) {
+fn match_properties(previous: &mut Rc<str>, next: &Rc<str>) -> bool {
+    if Rc::ptr_eq(previous, next) {
+        return true;
+    }
+    if *previous != *next {
+        return false;
+    }
+    previous.clone_from(next);
+    true
+}
+
+fn append(fragments: &mut Vec<(Rc<str>, String)>, properties: &Rc<str>, content: &str) {
     if let Some((previous, text)) = fragments.last_mut()
-        && previous == properties
+        && match_properties(previous, properties)
     {
         text.push_str(content);
     } else {
-        fragments.push((properties.to_owned(), content.to_owned()));
+        fragments.push((properties.clone(), content.to_owned()));
     }
 }
 
@@ -1090,7 +1153,26 @@ fn text_element(source: &str, node: &Node, raw: &str, text: &str) -> Result<Stri
     } else {
         source[node.close.clone()].to_owned()
     };
-    Ok(format!("{opener}{raw}{close}"))
+    if !raw.contains("]]>") {
+        return Ok(format!("{opener}{raw}{close}"));
+    }
+    let mut output = opener;
+    let mut rest = raw;
+    while let Some(at) = rest.find('<') {
+        output.push_str(&rest[..at].replace("]]>", "]]&gt;"));
+        let markup = &rest[at..];
+        let mut reader = quick_xml::Reader::from_str(markup);
+        let end = match reader.read_event() {
+            Ok(_) => reader.buffer_position() as usize,
+            Err(_) => markup.len(),
+        };
+        let (kept, tail) = markup.split_at(end);
+        output.push_str(kept);
+        rest = tail;
+    }
+    output.push_str(&rest.replace("]]>", "]]&gt;"));
+    output.push_str(&close);
+    Ok(output)
 }
 
 fn direct_mark_attrs(source: &str) -> Result<Attrs, Failure> {
@@ -1187,7 +1269,7 @@ fn direct_mark_attrs(source: &str) -> Result<Attrs, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PatchContext;
+    use super::super::{PatchContext, lower::WORD};
     use super::*;
     use crate::paragraph_patch::{
         AttrDeltaV1, InheritanceV1, InsertedTextV1, RunEditV1, SeedV1, SlotV1, result_sha256,
@@ -1217,6 +1299,18 @@ mod tests {
         edits: &[(u32, u32, &str, Value)],
         run_edits: Vec<RunEditV1>,
     ) -> String {
+        match try_replace_with_run_edits(source, seed, edits, run_edits) {
+            Ok(written) => written,
+            Err(_) => panic!("writing failed"),
+        }
+    }
+
+    fn try_replace_with_run_edits(
+        source: &str,
+        seed: Vec<UnitV1>,
+        edits: &[(u32, u32, &str, Value)],
+        run_edits: Vec<RunEditV1>,
+    ) -> Result<String, (PatchErrorCode, String)> {
         let patch = ParagraphPatchV1 {
             ordinal: 0,
             session_key: "source:0".to_owned(),
@@ -1253,15 +1347,41 @@ mod tests {
             false,
         ) {
             Ok(lowered) => lowered,
-            Err(_) => panic!("lowering failed"),
+            Err(failure) => return Err((failure.code, failure.detail)),
         };
         for (cell, unit) in lowered.cells.iter_mut().zip(flatten(&seed)) {
             cell.unit = unit;
         }
-        match write(source, &lowered, &patch) {
-            Ok(written) => written.0,
-            Err(_) => panic!("writing failed"),
-        }
+        write(source, &lowered, &patch)
+            .map(|written| written.0)
+            .map_err(|failure| (failure.code, failure.detail))
+    }
+
+    #[test]
+    fn writer_declines_an_edit_to_a_run_holding_field_result_text() {
+        let source = "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>12</w:t><w:fldChar w:fldCharType=\"end\"/><w:t>abc</w:t></w:r></w:p>";
+        let payload = json!({
+            "fieldType": "PAGE", "instruction": "PAGE", "displayText": "12",
+            "fieldKind": "complex", "modelKind": "field"
+        });
+        let field = UnitV1::Atom {
+            atom_kind: "field".to_owned(),
+            payload: serde_json::from_value(payload).unwrap(),
+            attrs: Attrs::new(),
+        };
+        let result = try_replace_with_run_edits(
+            source,
+            vec![field, text("abc", json!({}))],
+            &[(1, 2, "A", json!({}))],
+            Vec::new(),
+        );
+        assert_eq!(
+            result,
+            Err((
+                PatchErrorCode::UnsupportedStructure,
+                "field: edit changes a run holding field result text".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -1455,6 +1575,145 @@ mod tests {
             );
             assert_eq!(output.matches("<w:r ").count(), 2);
             assert!(output.contains(middle));
+        }
+    }
+
+    fn direction_source(open: &str, close: &str) -> String {
+        format!(
+            "<w:p>{}{open}{}{}{close}{}</w:p>",
+            run("1", "Before ", ""),
+            run("2", "two", ""),
+            run("3", " runs", ""),
+            run("4", " after", "")
+        )
+    }
+
+    fn shown(xml: &str) -> String {
+        let mut text = String::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find('<') {
+            let Some(end) = rest[start..].find('>') else {
+                break;
+            };
+            let tag = &rest[start + 1..start + end];
+            rest = &rest[start + end + 1..];
+            let name = tag.split([' ', '/']).next().unwrap_or_default();
+            if matches!(name, "w:t" | "w:delText") && !tag.ends_with('/') {
+                text.push_str(&rest[..rest.find('<').unwrap_or(rest.len())]);
+            }
+        }
+        text
+    }
+
+    fn region<'a>(xml: &'a str, open: &str, close: &str) -> &'a str {
+        let start = xml.find(open).map_or(xml.len(), |at| at + open.len());
+        let rest = &xml[start..];
+        rest.find(close).map_or("", |end| &rest[..end])
+    }
+
+    fn rewritten(paragraph: &str) -> String {
+        let limits = crate::xml::ParseLimits::default();
+        let mut budget = crate::xml::ParseBudget::new(&limits);
+        let document =
+            crate::xml::parse_xml(paragraph.as_bytes(), "word/document.xml", &mut budget).unwrap();
+        let mut ids = crate::paragraph::HexIdAllocator::from_sha256(&"0".repeat(64)).unwrap();
+        let paragraph = crate::paragraph::parse_paragraph(
+            document.root().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "word/document.xml",
+            &mut budget,
+            &mut ids,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        let determinism = crate::serializer::s10::SerializerDeterminism {
+            seed: "0".repeat(64),
+            now: "2000-01-01T00:00:00.000Z".to_owned(),
+        };
+        let mut context = crate::serializer::context::SerializerContext::new(&determinism).unwrap();
+        crate::serializer::paragraph::serialize_paragraph(&paragraph, &mut context).unwrap()
+    }
+
+    #[test]
+    fn text_edits_inside_a_direction_scope_keep_the_wrapper_bytes() {
+        for (open, close) in [
+            (r#"<w:dir w:val="rtl">"#, "</w:dir>"),
+            (r#"<w:bdo w:val="rtl">"#, "</w:bdo>"),
+            (
+                r#"<w:bdo w:val="ltr"><w:dir w:val="rtl">"#,
+                "</w:dir></w:bdo>",
+            ),
+            (
+                r#"<w:hyperlink w:anchor="kept"><w:dir w:val="rtl">"#,
+                "</w:dir></w:hyperlink>",
+            ),
+        ] {
+            let written = try_replace_with_run_edits(
+                &direction_source(open, close),
+                vec![text("Before two runs after", json!({}))],
+                &[(8, 9, "W", json!({}))],
+                Vec::new(),
+            );
+            assert!(written.is_ok(), "{open}: {written:?}");
+            let output = written.unwrap();
+            assert_eq!(output.matches(open).count(), 1, "{output}");
+            assert_eq!(output.matches(close).count(), 1, "{output}");
+            assert_eq!(shown(&output), "Before tWo runs after", "{output}");
+            let inner = shown(region(&output, open, close));
+            assert_eq!(inner, "tWo runs", "{output}");
+        }
+    }
+
+    #[test]
+    fn edits_across_a_direction_scope_edge_keep_the_scope_and_every_text() {
+        let (open, close) = (r#"<w:dir w:val="rtl">"#, "</w:dir>");
+        for (from, to, value, parts, edited) in [
+            (
+                5,
+                9,
+                "Y",
+                ["BeforY", "o", " runs", " after"],
+                "BeforYo runs after",
+            ),
+            (
+                12,
+                17,
+                "-",
+                ["Before ", "two", " r-", "fter"],
+                "Before two r-fter",
+            ),
+        ] {
+            let written = try_replace_with_run_edits(
+                &direction_source(open, close),
+                vec![text("Before two runs after", json!({}))],
+                &[(from, to, value, json!({}))],
+                Vec::new(),
+            );
+            assert_eq!(
+                written,
+                Err((
+                    PatchErrorCode::UnsupportedStructure,
+                    "hyperlink: text edit crosses a wrapper".to_owned()
+                )),
+                "{value}"
+            );
+            let output = rewritten(&format!(
+                "<w:p xmlns:w=\"{WORD}\">{}{open}{}{}{close}{}</w:p>",
+                run("1", parts[0], ""),
+                run("2", parts[1], ""),
+                run("3", parts[2], ""),
+                run("4", parts[3], "")
+            ));
+            assert_eq!(shown(&output), edited, "{output}");
+            assert_eq!(output.matches(open).count(), 1, "{output}");
+            let inner = shown(region(&output, open, close));
+            assert_eq!(inner, parts[1..3].concat(), "{output}");
         }
     }
 

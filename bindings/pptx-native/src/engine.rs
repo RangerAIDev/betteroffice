@@ -13,6 +13,10 @@ use napi::{Env, Error, Result, Status};
 use napi_derive::napi;
 use pptx_engine::{Document, EngineError, ErrorKind, Host, Renderer};
 
+use crate::host_font;
+
+const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+
 #[napi(catch_unwind, js_name = "font_preflight")]
 pub fn font_preflight(env: Env, bytes: Uint8Array, active_slide: u32) -> Result<String> {
     ooxml_font_preflight::pptx_font_preflight(&bytes, active_slide as usize)
@@ -93,6 +97,16 @@ pub struct DecodedFontFace {
     pub payload: Option<Uint8Array>,
 }
 
+#[napi(object)]
+pub struct ShapeRectPreviewRequest {
+    pub slide_id: String,
+    pub shape_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Decodes one font pack face using this engine's linked decoder.
 #[napi(
     catch_unwind,
@@ -139,6 +153,14 @@ struct EngineCall {
 
 impl EngineCall {
     fn new(env: Env) -> Self {
+        Self::enter(env)
+    }
+
+    fn release(env: Env) -> Self {
+        Self::enter(env)
+    }
+
+    fn enter(env: Env) -> Self {
         Self {
             env,
             previous_object: CURRENT_OBJECT.replace(std::ptr::null()),
@@ -322,6 +344,10 @@ impl PptxDocument {
 
     fn document_mut(&mut self, env: Env) -> Result<&mut Document> {
         enter_object(&self.failure, env)?;
+        self.inner_mut(env)
+    }
+
+    fn inner_mut(&mut self, env: Env) -> Result<&mut Document> {
         self.inner
             .as_mut()
             .ok_or_else(|| throw_error(&env, "PptxDocument was freed"))
@@ -379,7 +405,7 @@ impl PptxDocument {
 impl PptxDocument {
     #[napi(catch_unwind)]
     pub fn free(&mut self, env: Env) {
-        let _call = EngineCall::new(env);
+        let _call = EngineCall::release(env);
         self.inner = None;
     }
 
@@ -741,8 +767,8 @@ impl PptxDocument {
 
     #[napi(catch_unwind)]
     pub fn clear_update_observation(&mut self, env: Env) -> Result<()> {
-        let _call = EngineCall::new(env);
-        self.document_mut(env)?.clear_update_observation();
+        let _call = EngineCall::release(env);
+        self.inner_mut(env)?.clear_update_observation();
         Ok(())
     }
 
@@ -993,6 +1019,14 @@ impl PptxDocument {
     }
 
     #[napi(catch_unwind)]
+    pub fn add_line_json(&self, env: Env, args: String) -> Result<String> {
+        let _call = EngineCall::new(env);
+        self.document(env)?
+            .add_line_json(&args)
+            .map_err(|error| map_error(env, error))
+    }
+
+    #[napi(catch_unwind)]
     pub fn add_picture_json(&self, env: Env, args: String) -> Result<String> {
         let _call = EngineCall::new(env);
         self.document(env)?
@@ -1186,7 +1220,7 @@ impl PptxRenderer {
 
     #[napi(catch_unwind)]
     pub fn free(&mut self, env: Env) {
-        let _call = EngineCall::new(env);
+        let _call = EngineCall::release(env);
         self.inner = None;
     }
 
@@ -1201,9 +1235,9 @@ impl PptxRenderer {
     ) -> Result<u32> {
         let _call = EngineCall::new(env);
         let renderer = self.renderer_mut(env)?;
-        let bytes = bytes.to_vec();
+        let bytes = host_font::decode(&bytes, MAX_FONT_BYTES);
         renderer
-            .register_font(&family, bold, italic, bytes)
+            .register_font(&family, bold, italic, bytes.into_owned())
             .map_err(|error| map_error(env, error))
     }
 
@@ -1218,9 +1252,9 @@ impl PptxRenderer {
     ) -> Result<u32> {
         let _call = EngineCall::new(env);
         let renderer = self.renderer_mut(env)?;
-        let bytes = bytes.to_vec();
+        let bytes = host_font::decode(&bytes, MAX_FONT_BYTES);
         renderer
-            .register_fallback_font(&family, bold, italic, bytes)
+            .register_fallback_font(&family, bold, italic, bytes.into_owned())
             .map_err(|error| map_error(env, error))
     }
 
@@ -1488,6 +1522,47 @@ impl PptxRenderer {
         let document = document.document(env)?;
         renderer
             .layout_proposal_diff_slide_json(document.session(), &id, slide_index)
+            .map_err(|error| map_error(env, error))
+    }
+
+    #[napi(catch_unwind, js_name = "previewShapeRectJson")]
+    pub fn preview_shape_rect_json(
+        &self,
+        env: Env,
+        document: &PptxDocument,
+        request: ShapeRectPreviewRequest,
+    ) -> Result<String> {
+        let coordinate = |value: f64| {
+            if value.is_finite()
+                && value.fract() == 0.0
+                && value >= i64::MIN as f64
+                && value <= i64::MAX as f64
+            {
+                Ok(value as i64)
+            } else {
+                Err(throw_error(
+                    &env,
+                    "shape rectangle coordinates must be integers",
+                ))
+            }
+        };
+        let rect = pptx_edit::ShapeRect {
+            x: coordinate(request.x)?,
+            y: coordinate(request.y)?,
+            width: coordinate(request.width)?,
+            height: coordinate(request.height)?,
+        };
+        let _call = EngineCall::new(env);
+        let renderer = self.renderer(env)?;
+        let _document_call = EngineCall::new(env);
+        let document = document.document(env)?;
+        renderer
+            .preview_shape_rect_json(
+                document.session(),
+                &request.slide_id,
+                &request.shape_id,
+                rect,
+            )
             .map_err(|error| map_error(env, error))
     }
 }

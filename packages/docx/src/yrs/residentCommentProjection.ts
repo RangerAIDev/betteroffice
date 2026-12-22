@@ -12,6 +12,7 @@ export interface ResidentCommentProjection {
   comments: Comment[];
   ids: Record<string, number>;
   sessionIds: Map<number, string>;
+  bodyOf(id: number): unknown;
 }
 
 function commentContent(body: unknown, fallback: Comment['content']): Comment['content'] {
@@ -35,7 +36,10 @@ export function savedCommentIds(sourceIds: readonly number[], native: readonly P
     if (saved !== undefined) { ids.set(comment.id, saved); continue; }
     let id = /^\d+$/u.test(comment.id) ? Number(comment.id) : Number.NaN;
     if (!Number.isSafeInteger(id) || used.has(id)) {
-      while (used.has(next)) next += 1;
+      while (used.has(next)) {
+        if (!(next + 1 > next)) throw new RangeError('The document holds a comment id too large to extend; no new comment id can follow it');
+        next += 1;
+      }
       id = next;
     }
     used.add(id);
@@ -86,7 +90,10 @@ export function projectResidentComments(engine: ResidentEngineSession, aliases: 
     if (!sourceIds.has(id)) comments.push({ id, author: comment.author, date: comment.date || undefined,
       content: commentContent(comment.body, []), done: comment.done, parentId: parentOf(comment) });
   }
-  return { comments, ids, sessionIds: new Map(native.map(comment => [numbers.get(comment.id)!, comment.id])) };
+  return {
+    comments, ids, sessionIds: new Map(native.map(comment => [numbers.get(comment.id)!, comment.id])),
+    bodyOf: id => held.get(id)?.body,
+  };
 }
 
 interface CommentInsertionRefusal {

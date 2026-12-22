@@ -1,3 +1,4 @@
+import { commentLiveness } from '../../../../shared/office-session/docxReview';
 import { readRetainedLayoutMeta } from './layoutMeta';
 import { PeerMetadataError } from './peerMetadata';
 import { decodeEncodedSelection } from './encodedSelection';
@@ -12,12 +13,14 @@ import type {
   YrsResolvedCommentAnchor,
   YrsRevisionInfo,
   YrsSelection,
+  YrsSelectionContext,
   YrsSelectionText,
   YrsSession,
   YrsStorySegment,
   YrsStoryRange,
   YrsTextMatch,
   YrsLoc,
+  YrsInlineFormatDelta,
 } from './index';
 import type {
   CollaborationTextInsertion,
@@ -53,7 +56,7 @@ import { DirtyProjectionStories } from './dirtyProjectionStories';
 import { resolveHostJsonCommentMedia } from './hostMedia';
 import { editSessionUpdateEvents } from './updateEvents';
 import { createEditSession, preloadEditWasm, setEditWasmHeapLimit } from './wasm/index';
-import { decodeDocxHostJson, forgetMaterializedSource, seedDocxCommentMetadata, wrapSession } from './yrsSessionFacade';
+import { decodeDocxHostJson, forgetMaterializedSource, seedDocxCommentMetadata, wrapOpenedEditSession, wrapSession } from './yrsSessionFacade';
 import { documentToYrs } from './documentToYrs';
 import { residentSvgSources, tokenizeResidentDocument } from './residentSource';
 import { partMetadata, withPartMetadata, readPartGeometry, type ResidentPartMetadata, type ResidentPartGeometry } from './residentParts';
@@ -61,9 +64,9 @@ import type { RetainedFrame } from '../layout/render/frameDelta';
 import type { DisplayListHitRegion, DisplayListRect } from '../layout/render/displayListQueries';
 import type { ResidentControlTarget, ResidentControlPosition } from './residentControls';
 import { withPackageMetadata, type ResidentPackageMetadata } from './residentProperties';
-import { getDocumentWatermark } from '../docx/watermarkApi';
+import { getDocumentWatermark, getHeaderWatermarks } from '../docx/watermarkApi';
 import { resolvedFinalSectionProperties, updateFinalSectionProperties } from '../editor/finalSection';
-import { readSectionSnapshot, residentSectionPropertiesAt, sectionMarkKey, withSectionIds, withSectionNames, withSectionSnapshot, type DocxSectionMargins, type ResidentSectionSnapshot } from './residentSections';
+import { nativeTabStops, readSectionSnapshot, residentSectionPropertiesAt, sectionMarkKey, withSectionIds, withSectionNames, withSectionSnapshot, type DocxSectionMargins, type ResidentSectionParagraphs, type ResidentSectionSnapshot } from './residentSections';
 import { pageBreakTarget, splitSection } from './sectionBreak';
 
 /** @internal */
@@ -178,6 +181,15 @@ export type ResidentEngineSession = Pick<
 > & {
   /** Moves an inline embed in one transaction. Internal: concurrent moves would duplicate it, so collaboration never reaches it. */
   moveEmbed(at: YrsLoc, to: YrsLoc): YrsReplaceReceipt;
+  /**
+   * Internal: the worker's input-method typing path, not for hosts.
+   * Types `text` over `range` (inserts it at a collapsed one) with the cursor formatting `delta`
+   * as one edit, leaving what `replaceRange` or `insertText` and then `formatRange` of the typed
+   * text with `delta` would. `null`, changing nothing, where it cannot (an edit spanning
+   * paragraphs, one whose paragraph resident input is not ready, a delta that sets nothing or is
+   * refused): the caller then types and formats as two edits.
+   */
+  typeWithCaretMarks?(range: YrsStoryRange, text: string, delta: YrsInlineFormatDelta): YrsReplaceReceipt | null;
   setUndoInputTime(span: readonly [first: number, last: number] | null): void;
   splitSection(at: YrsLoc, properties: SectionProperties, start: NonNullable<SectionProperties['sectionStart']>): YrsLoc;
   /**
@@ -198,7 +210,8 @@ export type ResidentEngineSession = Pick<
   clearCellSelection(): YrsLoc | null;
   /**
    * @internal A key that changes whenever an embed, a table's rows, cells or cell stories, or
-   * the set of stories changes, and with every document instance, seed or loaded state.
+   * the set of stories changes, and with every document instance, seed or loaded state. Text
+   * deleted inside one paragraph leaves it as it was.
    */
   cellStructureKey?(): string;
   controlTargets(): ResidentControlTarget[];
@@ -212,18 +225,33 @@ export type ResidentEngineSession = Pick<
   /** The `w:next` style a paragraph break at `at` gives the new paragraph, or null to keep the split's own. */
   nextParagraphStyle(at: YrsLoc): string | null;
   setPropertyDocument(document: Document): boolean;
-  sectionProperties(): ResidentSectionSnapshot;
+  /** Every section, with the tab stops of `paragraphs`, or of every paragraph when omitted. */
+  sectionProperties(paragraphs?: ResidentSectionParagraphs): ResidentSectionSnapshot;
   setSectionMargins(section: string, margins: DocxSectionMargins): boolean;
   updateComment(id: string, patch: DocxCommentPatch): void;
   commentProjection(fresh?: boolean): ResidentCommentProjection | null;
   /** Seeds the opened package's comment metadata, unless the session joined from a peer's state. */
   initializeComments(recovery?: ResidentCommentRecoveryState): void;
   commentRecoveryState?(): ResidentCommentRecoveryState;
+  /** The list a paragraph goes on for Bullets or Numbering; an engine without it refuses the list toggle. */
+  ensureListDefinition?: YrsSession['ensureListDefinition'];
+  /** Whether the style a paragraph has now numbers it; without it the flag stored at load decides. */
+  paragraphStyleNumbers?: YrsSession['paragraphStyleNumbers'];
   mediaDataUrl(token: string): string | null;
   /** The pictures whose display copy is SVG, which a worker cannot decode. */
   svgMedia?(): DocxSvgMedia[];
-  /** @internal Typing echo model of one font at one shaping size; see `echo_glyph_set_json`. */
-  echoGlyphSetJson(fontId: number, size: number, kern: boolean, alphabet: string): string;
+  /**
+   * @internal Typing echo model of one font at one shaping size, shaped with `language`; see
+   * `echo_glyph_set_json`. With `known`, its pairs are only those with a character of
+   * `alphabet` from `known` on, for a caller holding the pairs of the first `known`.
+   */
+  echoGlyphSetJson(fontId: number, size: number, kern: boolean, alphabet: string, language?: string, known?: number): string;
+  /**
+   * @internal The faces the typing echo needs for the line `[lineStart, lineEnd)` of the paragraph
+   * whose text run holds display position `position`; see `echo_faces_json`. Undefined before a
+   * region pass or where no text run holds `position`.
+   */
+  echoFacesJson?(position: number, alphabet: string, lineStart: number, lineEnd: number): string | undefined;
   /** @internal */
   proposalEngine: DocxProposalSession & Pick<YrsSession, 'validateEdits'>;
   /** @internal */
@@ -264,11 +292,18 @@ export type ResidentEngineSession = Pick<
   decodeFont(bytes: Uint8Array): Uint8Array;
   takeBaseLatinMiss?(): boolean;
   openDocument(document: Document, options: { generation?: string; mediaTokens?: boolean; initialUpdate?: Uint8Array }): void;
+  readDocument(record: ResidentSaveRecord, source: { bytes: ArrayBuffer; hostJson: string } | null, projection: {
+    host?: Document;
+    comments?: Comment[];
+    commentIds?: ReadonlyMap<number, string>;
+  }): Promise<Document>;
   saveDocument(host: Document | undefined, comments: Comment[], record: ResidentSaveRecord): Promise<ArrayBuffer>;
   /** Caches save seed states while unchanged, within a paragraph and inflated package budget. */
   primeSaveSeedStates(maxParagraphs: number, maxInflatedBytes: number): boolean;
   /** One slice of {@link primeSaveSeedStates} digesting about `maxBytes` bytes: 0 known, 1 more to do, 2 declined. */
   primeSaveSeedStatesSlice(maxParagraphs: number, maxInflatedBytes: number, maxBytes: number): number;
+  /** What the last {@link primeSaveSeedStatesSlice} call charged against its `maxBytes`. */
+  primeLastSliceCost(): number;
   /** Opens a display-only preview with a block limit and optional paragraph budget; null when refused. */
   openDocxPreview(bytes: Uint8Array, blocks: number, paragraphBudget?: number): string | null;
   /** The whole document state as one yrs v1 update. */
@@ -321,6 +356,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
   const seededSectionMarks = new Map<string, string>();
   let sectionNames = { host: new Map<string, string>(), resident: new Map<string, string>() };
   let sectionLayout: { revision: string; sections: ResidentSectionSnapshot['sections'] } | null = null;
+  let sectionSnapshot: { revision: string; sections: ResidentSectionSnapshot['sections'] } | null = null;
   const parsedMedia = new Map<string, string>();
   /** SVG pictures of a parsed document opened without media tokens, named by data URL. */
   let parsedSvg: string[] = [];
@@ -365,7 +401,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     return Object.keys(margins).length ? withSectionSnapshot(document, readSectionSnapshot(resident, document, margins, seededSectionMarks)) : document;
   };
   const mergeRemote = <T>(apply: () => T): T => {
-    sectionLayout = null;
+    sectionLayout = sectionSnapshot = null;
     const before = session.resident_section_revision().split(':')[1];
     const result = apply();
     if (session.resident_section_revision().split(':')[1] !== before) sectionsTouched = true;
@@ -384,7 +420,8 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     const contents = [...(document.package.footnotes ?? []).map(note => ({ id: note.id, noteKind: 'footnote', height: 0 })),
       ...(document.package.endnotes ?? []).map(note => ({ id: note.id, noteKind: 'endnote', height: 0 }))];
     const watermark = getDocumentWatermark(document);
-    return JSON.stringify({ ...request, regions: { ...request.regions, sections, watermark,
+    const headerWatermarks = getHeaderWatermarks(document);
+    return JSON.stringify({ ...request, regions: { ...request.regions, sections, watermark, headerWatermarks,
       headersFooters: request.regions?.headersFooters ? { ...request.regions.headersFooters, watermark } : undefined }, notes: { ...request.notes, contents },
       ...(request.workerOwned ? { workerHeadersFooters: { ...request.workerHeadersFooters, variants } } : {}) });
   };
@@ -414,8 +451,23 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     resident.setParagraphAttrs({ story: 'body', start: at, end: at }, { other: { sectPr, sectionBreakType: sectPr.sectionStart ?? null } });
     return session.version() !== version;
   };
-  const sectionProperties = (): ResidentSectionSnapshot => {
-    return readSectionSnapshot(resident, partDocument(), JSON.parse(session.section_margins_json()), seededSectionMarks, sectionsTouched);
+  const sectionProperties = (paragraphs?: ResidentSectionParagraphs): ResidentSectionSnapshot => {
+    const document = partDocument();
+    const margins = JSON.parse(session.section_margins_json()) as Record<string, DocxSectionMargins>;
+    if (!paragraphs) return readSectionSnapshot(resident, document, margins, seededSectionMarks, sectionsTouched);
+    const revision = JSON.stringify([session.resident_section_revision(), sectionsTouched, [...seededSectionMarks],
+      document.package.document.sections?.map(section => [section.id, section.properties]),
+      document.package.document.finalSectionProperties, margins]);
+    if (sectionSnapshot?.revision !== revision) sectionSnapshot = { revision,
+      sections: readSectionSnapshot(resident, document, margins, seededSectionMarks, sectionsTouched, []).sections };
+    const live = new Set(paragraphs.length > 0 ? geometryReader.storyIds() : []);
+    return { version: resident.proposalEngine.version(), sections: sectionSnapshot.sections,
+      paragraphs: paragraphs.flatMap(({ story, paraId }) => {
+        if (!live.has(story)) return [];
+        let context: YrsSelectionContext;
+        try { context = JSON.parse(session.selection_context(story, paraId, 0, paraId, 0)); } catch { return []; }
+        return context.paraId === paraId ? [{ story, paraId, tabs: nativeTabStops(context.paragraphProperties.tabs) }] : [];
+      }) };
   };
   session.set_local_lowering(true);
   const listeners = new Set<
@@ -434,6 +486,21 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
   const geometryOutlines = new Map<string, { version: string; outline: YrsPositionOutline | null }>();
   const storyRevisions = new Map<string, number>();
   const projectionStories = new DirtyProjectionStories();
+  const sourceProjectionHost = (host: Document | undefined) => {
+    let projectedHost = partsTouched || session.part_metadata_json() !== '{}'
+      ? withPartMetadata(host ?? partDocument(), partMetadata(partDocument())) : host;
+    if (marginsTouched || sectionsTouched || session.section_margins_json() !== '{}') projectedHost = withSectionSnapshot(projectedHost ?? partDocument(), sectionProperties([]));
+    return projectedHost;
+  };
+  const projectParsedDocument = async (facade: YrsSession, base: Document, host: Document | undefined, commentIds?: ReadonlyMap<number, string>) => {
+    const { mergeDocxHostMetadata } = await import('./editorSave');
+    const { noteYrsStoriesDirty, yrsToDocument } = await import('./yrsToDocument');
+    const pending = projectionStories.capture();
+    const changed = storiesChangedSince(parsedStoryRevision);
+    noteYrsStoriesDirty(facade, [...pending.stories, ...changed.stories]);
+    const document = yrsToDocument(facade, mergeDocxHostMetadata(base, host ?? partDocument()), { commentIds });
+    return { document, pending, revision: changed.revision };
+  };
   let nativeStoryRevision = 0;
   let storyRevision = 0;
 
@@ -661,13 +728,13 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       ensureUndo();
       const split = splitSection(resident, session, at, () => properties, start);
       sectionsTouched = true;
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       if (!split.closed) {
         const document = partDocument();
         const body = updateFinalSectionProperties(document.package.document, final => ({ ...final, sectionStart: start }));
         session.set_part_metadata(JSON.stringify(partMetadata({ ...document, package: { ...document.package, document: body } })), '[]');
         partsTouched = true;
-        sectionLayout = null;
+        sectionLayout = sectionSnapshot = null;
       }
       return split.at;
     },
@@ -695,16 +762,16 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     setSectionMargins: (section, margins) => {
       ensureUndo();
       const changed = session.set_section_margins(section, JSON.stringify(margins));
-      if (changed) { marginsTouched = true; sectionLayout = null; projectionStories.add('body'); }
+      if (changed) { marginsTouched = true; sectionLayout = sectionSnapshot = null; projectionStories.add('body'); }
       return changed;
     },
     propertyDocument: hostDocument,
     setPropertyDocument: input => {
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       const document = withSectionNames(input, sectionNames.resident);
       const margins = JSON.parse(session.section_margins_json()) as Record<string, DocxSectionMargins>;
       let changed = false;
-      for (const section of sectionProperties().sections.slice(0, -1)) {
+      for (const section of sectionProperties([]).sections.slice(0, -1)) {
         const desired = document.package.document.sections?.find(entry => entry.id === section.section)?.properties;
         if (desired && JSON.stringify(section.properties) !== JSON.stringify(desired)) changed = setSectionMark(section.section, desired) || changed;
       }
@@ -729,7 +796,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     partGeometry: frame => readPartGeometry(resident, frame),
     partStory: (id) => `hf:${(JSON.parse(session.header_footer_aliases_json()) as Record<string, string>)[id] ?? id}`,
     setPartDocument: (input, removeStories = []) => {
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       ensureUndo();
       const document = withSectionNames(input, sectionNames.resident);
       let changed = false;
@@ -831,7 +898,11 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       const payload = session.table_payload(story, index);
       return payload === undefined ? null : JSON.parse(payload);
     },
-    cellStructureKey: () => `${session.version().split('-')[0]}:${session.resident_section_revision().split(':')[0]}`,
+    cellStructureKey: () => {
+      // `structure:sections:tables`; an engine without the table revision keys by structure.
+      const [structure, , tables] = session.resident_section_revision().split(':');
+      return `${session.version().split('-')[0]}:${tables === undefined ? `s${structure}` : `t${tables}`}`;
+    },
     setHyperlink: (range, hyperlink, suggesting) => applyCommandMutation(range.story, () =>
       session.set_hyperlink(...rangeArgs(range), JSON.stringify(hyperlink), suggesting?.name, suggesting?.date)),
     setImageGeometryAt: (at, geometry) => applyCommandMutation(at.story, () =>
@@ -861,10 +932,15 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     insertText: (at, text, author) => applyCommandMutation(at.story, () => JSON.parse(author
       ? session.insert_text(at.story, at.paraId, at.offset, text, author.name, author.date)
       : session.edit_text_resident(at.story, at.paraId, at.offset, at.paraId, at.offset, text))),
+    typeWithCaretMarks: (range, text, delta) => applyFormatting(range.story, () => {
+      const receipt = session.edit_text_resident_marked(...rangeArgs(range), text, JSON.stringify(delta));
+      return receipt === undefined ? null : JSON.parse(receipt) as YrsReplaceReceipt;
+    }),
     insertLineBreak: (at, author) => applyCommandMutation(at.story, () =>
       JSON.parse(session.insert_line_break(at.story, at.paraId, at.offset, author?.name, author?.date))),
-    replaceRange: (range, text, author) => applyCommandMutation(range.story, () =>
-      JSON.parse(session.replace_range(...rangeArgs(range), text, author?.name, author?.date))),
+    replaceRange: (range, text, author) => applyCommandMutation(range.story, () => JSON.parse(author || !text
+      ? session.replace_range(...rangeArgs(range), text, author?.name, author?.date)
+      : session.edit_text_resident(...rangeArgs(range), text))),
     deleteRange: (range, author) => applyCommandMutation(range.story, () => JSON.parse(author
       ? session.delete_range(...rangeArgs(range), author.name, author.date)
       : session.edit_text_resident(...rangeArgs(range), undefined))),
@@ -879,6 +955,10 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       JSON.parse(session.clear_formatting(...rangeArgs(range), suggesting?.name, suggesting?.date))),
     setParagraphAttrs: (range, attrs, author) => applyCommandMutation(range.story, () =>
       session.set_paragraph_attrs(...rangeArgs(range), JSON.stringify(attrs), author?.name, author?.date)),
+    ensureListDefinition: (story, paraId, kind, lead) => applyCommandMutation(story, () =>
+      JSON.parse(lead === undefined ? session.ensure_list_definition(story, paraId, kind)
+        : session.ensure_list_definition_after(story, paraId, kind, lead))),
+    paragraphStyleNumbers: (story, paraId) => session.paragraph_style_numbers?.(story, paraId),
     applyParagraphStyle: (range, styleId, author) => applyCommandMutation(range.story, () =>
       session.apply_paragraph_style(...rangeArgs(range), styleId, author?.name, author?.date)),
     addComment: (ranges, author, date, body) => {
@@ -905,6 +985,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     },
     acceptChange: target => { ensureUndo(); return JSON.parse(session.accept_change(JSON.stringify(target))); },
     rejectChange: target => { ensureUndo(); return JSON.parse(session.reject_change(JSON.stringify(target))); },
+    ...commentLiveness(session),
     resolveComment: (commentId) =>
       JSON.parse(session.resolve_comment(commentId)) as YrsResolvedCommentAnchor[],
     paragraphSegments: (story, indices) =>
@@ -990,27 +1071,42 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       partsTouched = false;
       marginsTouched = false;
       sectionsTouched = false;
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       markProjectionStories(session.story_ids());
       parsedStoryRevision = syncStoryRevisions();
     },
     primeSaveSeedStates: (maxParagraphs, maxInflatedBytes) => session.prime_save_seed_states(maxParagraphs, maxInflatedBytes),
     primeSaveSeedStatesSlice: (maxParagraphs, maxInflatedBytes, maxBytes) =>
       session.prime_save_seed_states_slice(maxParagraphs, maxInflatedBytes, maxBytes),
+    primeLastSliceCost: () => session.prime_last_slice_cost(),
+    readDocument: async (record, source, { host, comments, commentIds }) => {
+      const withComments = (metadata: Document): Document => {
+        const pkg = metadata.package;
+        if (!comments || (!comments.length && pkg.document.comments === undefined)) return metadata;
+        return { ...metadata, package: { ...pkg, document: { ...pkg.document, comments } } };
+      };
+      if (!source) {
+        if (!parsedFacade || !partBase) throw new Error('The document worker holds no parsed document');
+        return (await projectParsedDocument(parsedFacade, record.base ?? partBase, withComments(host ?? partDocument()), commentIds)).document;
+      }
+      const { mergeDocxHostMetadata } = await import('./editorSave');
+      const { yrsToDocument } = await import('./yrsToDocument');
+      const opened = wrapOpenedEditSession(session, clientId, new Uint8Array(source.bytes), source.hostJson);
+      const base = record.base ?? opened.session.materializeDocx();
+      if (!base?.originalBuffer) throw new Error('The document worker holds no opened package');
+      const metadata = sourceProjectionHost(host) ?? opened.host.document;
+      return yrsToDocument(opened.session, mergeDocxHostMetadata(base, withComments(metadata)), { commentIds });
+    },
     saveDocument: async (host, comments, record) => {
       if (!parsedFacade || !partBase) throw new Error('The document worker holds no parsed document');
-      const { saveEditorDocument, mergeDocxHostMetadata } = await import('./editorSave');
-      const { noteYrsStoriesDirty, yrsToDocument } = await import('./yrsToDocument');
-      const pending = projectionStories.capture();
-      // The native stamps name each nested story a remote update, undo or redo changed.
-      const changed = storiesChangedSince(parsedStoryRevision);
-      noteYrsStoriesDirty(parsedFacade, [...pending.stories, ...changed.stories]);
-      const document = yrsToDocument(parsedFacade, mergeDocxHostMetadata(record.base ?? partBase, host ?? partDocument()));
-      const saved = await saveEditorDocument(parsedFacade, document, comments, record);
+      const { saveEditorDocument } = await import('./editorSave');
+      const facade = parsedFacade;
+      const { document, pending, revision } = await projectParsedDocument(facade, record.base ?? partBase, host);
+      const saved = await saveEditorDocument(facade, document, comments, record);
       document.originalBuffer = saved;
       record.base = document;
       pending.clear();
-      parsedStoryRevision = changed.revision;
+      parsedStoryRevision = revision;
       return saved;
     },
     openDocx: (bytes, digest, generation, seedStories = true) => {
@@ -1031,7 +1127,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       partsTouched = false;
       marginsTouched = false;
       sectionsTouched = false;
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       return json;
     },
     openDocxPreview: (bytes, blocks, paragraphBudget) => {
@@ -1089,11 +1185,8 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
     save: async (source, hostJson, host, comments, record, stories, yieldSave) => {
       const { saveResidentDocument } = await import('./residentSave');
       if (yieldSave) await yieldSave();
-      let projectedHost = partsTouched || session.part_metadata_json() !== '{}'
-        ? withPartMetadata(host ?? partDocument(), partMetadata(partDocument())) : host;
-      if (marginsTouched || sectionsTouched || session.section_margins_json() !== '{}') projectedHost = withSectionSnapshot(projectedHost ?? partDocument(), sectionProperties());
       return saveResidentDocument(
-        session, clientId, source, hostJson, projectedHost, comments, record, projectionStories, stories, yieldSave
+        session, clientId, source, hostJson, sourceProjectionHost(host), comments, record, projectionStories, stories, yieldSave
       );
     },
     markProjectionStories,
@@ -1171,6 +1264,7 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
         projectionStories.add(story);
       } finally {
         if (session.version() !== version) {
+          sectionSnapshot = null;
           projectionStories.add(story);
           syncStoryRevisions();
           storyRevision += 1;
@@ -1188,13 +1282,16 @@ function residentEngineSession(clientId: number): ResidentEngineSession {
       const profile = JSON.parse(session.apply_input_profile_json()) as YrsEngineApplyProfile;
       return { frame, profile };
     },
-    outlineGlyphJson: (fontId, glyphId) => session.outline_glyph_json(fontId, glyphId),
-    echoGlyphSetJson: (fontId, size, kern, alphabet) => session.echo_glyph_set_json(fontId, size, kern, alphabet),
+    outlineGlyphJson: (fontId, glyphId, syntheticBold) =>
+      session.outline_glyph_json(fontId, glyphId, syntheticBold),
+    echoGlyphSetJson: (fontId, size, kern, alphabet, language, known) =>
+      session.echo_glyph_set_json(fontId, size, kern, alphabet, language, known),
+    echoFacesJson: (position, alphabet, lineStart, lineEnd) => session.echo_faces_json(position, alphabet, lineStart, lineEnd),
     loadMediaSources: (json) => session.load_media_sources(json),
     loadNoteSeparators: (state) => session.load_note_separators(state),
     loadState: (update) => {
       geometryStories.clear();
-      sectionLayout = null;
+      sectionLayout = sectionSnapshot = null;
       session.load(update);
     },
     applyUpdate: (update) => mergeRemote(() => JSON.parse(session.apply_update_with_inference(update)) as CollaborationTextInsertion | null),
