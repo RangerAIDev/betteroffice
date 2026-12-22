@@ -61,15 +61,18 @@ export const FilterButtons = memo(function FilterButtons({ grid, filter, zoom, o
   const openRef = useRef(open);
   openRef.current = open;
   const pressedOpen = useRef<number | null>(null);
-  const [shown, setShown] = useState<{ col: number; colors: readonly string[] } | null>(null);
+  const [shown, setShown] = useState<{ col: number; bounds: string | undefined; colors: readonly string[] } | null>(null);
   const openCol = open?.col;
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const bounds = filter && `${filter.top}:${filter.left}:${filter.bottom}:${filter.right}`;
   useEffect(() => {
-    setShown(null);
-    if (openCol === undefined || !filter || !colors) return;
+    const region = filterRef.current;
+    if (openCol === undefined || !region || !colors) return;
     let current = true;
-    colors(filter, openCol).then((found) => { if (current) setShown({ col: openCol, colors: found }); }, () => {});
+    colors(region, openCol).then((found) => { if (current) setShown({ col: openCol, bounds, colors: found }); }, () => {});
     return () => { current = false; };
-  }, [openCol, filter, colors]);
+  }, [openCol, bounds, colors]);
   if (!filter) return null;
   return <>
     {filterButtonPlacements(grid, filter, zoom).map(({ col, left, top, size }) => (
@@ -103,7 +106,7 @@ export const FilterButtons = memo(function FilterButtons({ grid, filter, zoom, o
         entries={[
           { kind: 'item', id: 'sort-asc', label: labels.ascending, onSelect: () => onSort(filter, open.col, 'asc') },
           { kind: 'item', id: 'sort-desc', label: labels.descending, onSelect: () => onSort(filter, open.col, 'desc') },
-          ...(shown?.col === open.col && shown.colors.length ? [
+          ...(shown?.col === open.col && shown.bounds === bounds && shown.colors.length ? [
             { kind: 'separator' as const, id: 'sort-color-separator' },
             { kind: 'submenu' as const, id: 'sort-color', label: labels.byColor, entries: shown.colors.map((color) => ({
               kind: 'item' as const, id: `sort-color-${color}`, label: color.toUpperCase(),
