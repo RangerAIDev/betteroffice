@@ -321,6 +321,20 @@ function editRequest(session: Session): string {
   });
 }
 
+function listRequest(session: Session): string {
+  return JSON.stringify({
+    expectVersion: session.version(),
+    steps: [
+      {
+        op: 'insertParagraphs',
+        target: { story: 'body', paraId: paraId(session, 'Second body') },
+        at: 'end',
+        paragraphs: [{ text: 'Listed', list: { kind: 'bullet' } }],
+      },
+    ],
+  });
+}
+
 function tableFragment(session: Session) {
   const reader = {
     storySegments: (story: string) => JSON.parse(session.story_segments(story)) as YrsStorySegment[],
@@ -1319,6 +1333,40 @@ const rows: Row<Docx>[] = [
   },
   { method: 'EditSession.read_paragraphs_json', call: ({ session: s }) => s.read_paragraphs_json(JSON.stringify({ story: 'body', view: 'accepted' })) },
   { method: 'EditSession.read_stories_json', call: ({ session: s }) => s.read_stories_json(JSON.stringify({ view: 'accepted' })) },
+  {
+    method: 'EditSession.read_text_marks_json',
+    call: ({ session: s }) => s.read_text_marks_json(JSON.stringify({ kind: 'paragraph', story: 'body', paraId: paraId(s, 'First body') })),
+  },
+  {
+    method: 'EditSession.lists_need_numbering',
+    mutates: true,
+    call: ({ session: s }) => {
+      const before = s.lists_need_numbering();
+      s.apply_edits_json(listRequest(s));
+      return [before, s.lists_need_numbering()];
+    },
+  },
+  {
+    method: 'EditSession.numbering_part_path',
+    call: ({ session: s }) => [s.numbering_part_path('word/document.xml', fixtureText('word/_rels/document.xml.rels')), s.numbering_part_path('word/document.xml')],
+  },
+  {
+    method: 'EditSession.patch_numbering_parts',
+    mutates: true,
+    call: ({ session: s }) => {
+      s.apply_edits_json(listRequest(s));
+      const part = s.numbering_part_path('word/document.xml', fixtureText('word/_rels/document.xml.rels'));
+      const patch = s.patch_numbering_parts(
+        'word/document.xml',
+        part,
+        fixtureText(part),
+        fixtureText('[Content_Types].xml')!,
+        fixtureText('word/_rels/document.xml.rels'),
+      );
+      if (patch === undefined) throw new Error('an inserted list item produced no numbering patch');
+      return JSON.parse(patch) as unknown;
+    },
+  },
   { method: 'EditSession.paragraphs', call: ({ session: s }) => s.paragraphs('body') },
   { method: 'EditSession.story_segments', call: ({ session: s }) => s.story_segments('body') },
   { method: 'EditSession.paragraph_segments', call: ({ session: s }) => [s.paragraph_segments('body', paraId(s, 'First body')), s.paragraph_segments('body', 'missing')] },
@@ -3679,6 +3727,11 @@ const rows: Row<Docx>[] = [
     },
   }),
 ];
+
+function fixtureText(name: string): string | undefined {
+  const entry = fixtureEntries[name];
+  return entry && new TextDecoder().decode(entry);
+}
 
 const HEAP = 'heap accounting of the calling thread; the native and wasm allocators differ by design';
 const OBSERVER = 'a JS callback crosses the napi and wasm-bindgen boundaries differently; what the observer delivers is compared through the drain_update_event and has_pending_update rows';
