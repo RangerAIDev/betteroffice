@@ -244,6 +244,8 @@
     "sortByColor": "Sortér efter farve",
     "filterByColor": "Filtrer efter farve",
     "filterByCondition": "Filtrer efter betingelse",
+    "filterClear": "Ryd filter",
+    "filterNoFill": "Ingen udfyldning",
     "filterSelectAll": "Markér alt",
     "filterSearch": "Søg",
     "filterBlanks": "(Tomme)",

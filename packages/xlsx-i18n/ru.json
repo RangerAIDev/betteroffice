@@ -244,6 +244,8 @@
     "sortByColor": "Сортировка по цвету",
     "filterByColor": "Фильтр по цвету",
     "filterByCondition": "Фильтр по условию",
+    "filterClear": "Очистить фильтр",
+    "filterNoFill": "Нет заливки",
     "filterSelectAll": "Выбрать все",
     "filterSearch": "Поиск",
     "filterBlanks": "(Пустые)",

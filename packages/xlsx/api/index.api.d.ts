@@ -1739,7 +1739,7 @@ export type WorkbookFilterCriterion = {
     values: readonly string[];
 } | {
     column: number;
-    kind: 'color';
+    kind: 'color'; /** `none` keeps cells without a fill. */
     color: string;
 } | {
     column: number;
@@ -1747,6 +1747,10 @@ export type WorkbookFilterCriterion = {
     operator: WorkbookFilterOperator;
     value: string;
 };
+/** A fill colour as the engine reports it, or `none` for cells without one. */
+export declare const WORKBOOK_FILL_KEY: RegExp;
+/** Whether a cell's displayed fill is the one a colour key names. */
+export declare function fillMatches(fill: string | null | undefined, key: string): boolean;
 export declare function validWorkbookFilterCriteria(criteria: unknown): criteria is WorkbookFilterCriterion[];
 /** Whether a cell passes `criterion`; text compares without case, numbers as numbers when both sides are. */
 export declare function filterMatches(cell: Pick<XlsxCellRead, 'displayText' | 'value'>, fill: string | null, criterion: WorkbookFilterCriterion): boolean;

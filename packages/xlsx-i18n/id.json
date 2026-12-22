@@ -244,6 +244,8 @@
     "sortByColor": "Urutkan menurut warna",
     "filterByColor": "Filter menurut warna",
     "filterByCondition": "Filter menurut kondisi",
+    "filterClear": "Hapus filter",
+    "filterNoFill": "Tanpa isian",
     "filterSelectAll": "Pilih semua",
     "filterSearch": "Cari",
     "filterBlanks": "(Kosong)",

@@ -1,10 +1,10 @@
 import type { XlsxCellValue } from '../edits';
 import { translateFormulasOn, type CellPoint, type WorkbookHandle } from '../wasm/loader';
-import { hiddenBodyRows } from './commandFilter';
+import { fillMatches, hiddenBodyRows } from './commandFilter';
 import { WorkbookCommandRefusal } from './commandProtocol';
 
 export type WorkbookSortOrder = 'asc' | 'desc';
-/** A value order, or the fill colour whose rows go first. */
+/** A value order, or the fill colour (`none` for no fill) whose rows go first. */
 export type WorkbookSortKey = WorkbookSortOrder | { color: string };
 
 const KIND_RANK = { number: 0, text: 1, bool: 2, error: 3 };
@@ -30,8 +30,7 @@ export function sortedRowOrder(values: readonly XlsxCellValue[], order: Workbook
 
 /** Source row of each destination row when rows showing `color` go first; other rows keep their order. */
 export function colorRowOrder(fills: readonly (string | null)[], color: string): number[] {
-  const wanted = color.toLowerCase();
-  const first = (index: number) => fills[index]?.toLowerCase() === wanted ? 0 : 1;
+  const first = (index: number) => fillMatches(fills[index], color) ? 0 : 1;
   return fills.map((_, index) => index).sort((a, b) => first(a) - first(b) || a - b);
 }
 

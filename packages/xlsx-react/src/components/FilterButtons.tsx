@@ -44,6 +44,8 @@ export function filterButtonPlacements(
 export interface FilterColumnData {
   values: readonly { text: string; shown: boolean }[];
   colors: readonly string[];
+  /** Whether some row shows no fill. */
+  noFill?: boolean;
 }
 
 export interface FilterLabels {
@@ -53,6 +55,8 @@ export interface FilterLabels {
   byColor: string;
   filterByColor: string;
   filterByCondition: string;
+  clear: string;
+  noFill: string;
   selectAll: string;
   search: string;
   blanks: string;
@@ -91,12 +95,17 @@ const FIELD: CSSProperties = { width: '100%', height: 26, padding: '0 6px', boxS
 
 type Section = 'sortColor' | 'filterColor' | 'condition';
 
-function Swatches({ colors, testId, onPick }: { colors: readonly string[]; testId: string; onPick(color: string): void }) {
+function Swatches({ colors, testId, active, noFill, onPick }: {
+  colors: readonly string[]; testId: string; active?: string; noFill: string; onPick(color: string): void;
+}) {
   return <div style={{ padding: '0 8px 4px 20px' }}>
     {colors.map((color) => (
-      <button key={color} type="button" data-testid={testId} data-color={color} style={ROW} onClick={() => onPick(color)}>
-        <span aria-hidden style={{ flex: 'none', width: 14, height: 14, borderRadius: 2, border: '1px solid #b7b7b7', background: color }} />
-        {color.toUpperCase()}
+      <button key={color} type="button" data-testid={testId} data-color={color} aria-pressed={active === undefined ? undefined : active === color}
+        style={ROW} onClick={() => onPick(color)}>
+        <span aria-hidden style={{ flex: 'none', width: 14, height: 14, borderRadius: 2, border: '1px solid #b7b7b7',
+          background: color === 'none' ? 'linear-gradient(to top right, #ffffff 46%, #d93025 46%, #d93025 54%, #ffffff 54%)' : color }} />
+        <span style={{ flex: 1 }}>{color === 'none' ? noFill : color.toUpperCase()}</span>
+        {active === color && <span aria-hidden>{'\u2713'}</span>}
       </button>
     ))}
   </div>;
@@ -161,7 +170,9 @@ function FilterPanel({ point, keyboard, data, criterion, canFilter, labels, onSo
       <span aria-hidden>{section === id ? '\u25BE' : '\u25B8'}</span>
     </button>
   );
-  const colors = data?.colors ?? [];
+  const colors = data?.colors.length && data.noFill ? [...data.colors, 'none'] : data?.colors ?? [];
+  const activeColor = criterion?.kind === 'color' ? criterion.color.toLowerCase() : '';
+  const filtered = Boolean(criterion) || (data?.values.some((entry) => !entry.shown) ?? false);
   const left = Math.max(4, Math.min(point.x, window.innerWidth - PANEL_WIDTH - 4));
   const top = Math.max(4, Math.min(point.y, window.innerHeight - 380));
 
@@ -179,15 +190,18 @@ function FilterPanel({ point, keyboard, data, criterion, canFilter, labels, onSo
     <button type="button" data-testid="xlsx-filter-sort-desc" style={ROW} onClick={() => { onSort('desc'); onClose(); }}>{labels.descending}</button>
     {colors.length > 0 && <>
       {heading('sortColor', labels.byColor)}
-      {section === 'sortColor' && <Swatches colors={colors} testId="xlsx-filter-sort-color"
+      {section === 'sortColor' && <Swatches colors={colors} testId="xlsx-filter-sort-color" noFill={labels.noFill}
         onPick={(color) => { onSort({ color }); onClose(); }} />}
     </>}
     {canFilter && <>
       <div role="separator" style={{ height: 1, margin: '4px 0', background: '#e0e0e0' }} />
+      <button type="button" data-testid="xlsx-filter-clear" disabled={!filtered}
+        style={{ ...ROW, ...(filtered ? {} : { color: '#9aa0a6', cursor: 'default' }) }}
+        onClick={() => { onFilter(null); onClose(); }}>{labels.clear}</button>
       {colors.length > 0 && <>
         {heading('filterColor', labels.filterByColor)}
-        {section === 'filterColor' && <Swatches colors={colors} testId="xlsx-filter-color"
-          onPick={(color) => { onFilter({ kind: 'color', color }); onClose(); }} />}
+        {section === 'filterColor' && <Swatches colors={colors} testId="xlsx-filter-color" active={activeColor} noFill={labels.noFill}
+          onPick={(color) => { onFilter(color === activeColor ? null : { kind: 'color', color }); onClose(); }} />}
       </>}
       {heading('condition', labels.filterByCondition)}
       {section === 'condition' && <div style={{ display: 'grid', gap: 6, padding: '2px 8px 6px 20px' }}>

@@ -244,6 +244,8 @@
     "sortByColor": "Classificar por cor",
     "filterByColor": "Filtrar por cor",
     "filterByCondition": "Filtrar por condição",
+    "filterClear": "Limpar filtro",
+    "filterNoFill": "Sem preenchimento",
     "filterSelectAll": "Selecionar tudo",
     "filterSearch": "Pesquisar",
     "filterBlanks": "(Vazias)",

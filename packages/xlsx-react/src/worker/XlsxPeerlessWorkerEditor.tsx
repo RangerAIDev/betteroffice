@@ -1616,6 +1616,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     return {
       values: texts.map((text) => ({ text, shown: shown.get(text)! })),
       colors: [...new Set(fills.filter((fill): fill is string => fill !== null).map((fill) => fill.toLowerCase()))],
+      noFill: fills.some((fill) => fill === null),
     };
   }, []);
   const applyFilterRef = useRef((_filter: FilterRegion, _column: number, _criterion: WorkbookFilterCriterion | null) => {});

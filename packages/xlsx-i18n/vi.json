@@ -244,6 +244,8 @@
     "sortByColor": "Sắp xếp theo màu",
     "filterByColor": "Lọc theo màu",
     "filterByCondition": "Lọc theo điều kiện",
+    "filterClear": "Xóa bộ lọc",
+    "filterNoFill": "Không tô",
     "filterSelectAll": "Chọn tất cả",
     "filterSearch": "Tìm kiếm",
     "filterBlanks": "(Trống)",

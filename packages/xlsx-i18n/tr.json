@@ -244,6 +244,8 @@
     "sortByColor": "Renge göre sırala",
     "filterByColor": "Renge göre filtrele",
     "filterByCondition": "Koşula göre filtrele",
+    "filterClear": "Filtreyi temizle",
+    "filterNoFill": "Dolgu yok",
     "filterSelectAll": "Tümünü seç",
     "filterSearch": "Ara",
     "filterBlanks": "(Boş)",

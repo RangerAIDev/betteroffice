@@ -244,6 +244,8 @@
     "sortByColor": "Sorteren op kleur",
     "filterByColor": "Filteren op kleur",
     "filterByCondition": "Filteren op voorwaarde",
+    "filterClear": "Filter wissen",
+    "filterNoFill": "Geen opvulling",
     "filterSelectAll": "Alles selecteren",
     "filterSearch": "Zoeken",
     "filterBlanks": "(Lege cellen)",

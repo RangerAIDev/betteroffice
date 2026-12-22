@@ -244,6 +244,8 @@
     "sortByColor": "색 기준 정렬",
     "filterByColor": "색 기준 필터",
     "filterByCondition": "조건 기준 필터",
+    "filterClear": "필터 지우기",
+    "filterNoFill": "채우기 없음",
     "filterSelectAll": "모두 선택",
     "filterSearch": "검색",
     "filterBlanks": "(빈 셀)",

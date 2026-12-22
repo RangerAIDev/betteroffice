@@ -10,10 +10,16 @@ export type WorkbookFilterOperator = typeof WORKBOOK_FILTER_OPERATORS[number];
 /** What one column of a filter keeps: listed display texts ('' is blank), a fill colour, or a condition. */
 export type WorkbookFilterCriterion =
   | { column: number; kind: 'values'; values: readonly string[] }
-  | { column: number; kind: 'color'; color: string }
+  | { column: number; kind: 'color'; /** `none` keeps cells without a fill. */ color: string }
   | { column: number; kind: 'condition'; operator: WorkbookFilterOperator; value: string };
 
-const COLOR = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
+/** A fill colour as the engine reports it, or `none` for cells without one. */
+export const WORKBOOK_FILL_KEY = /^(none|#[0-9a-f]{6}([0-9a-f]{2})?)$/i;
+
+/** Whether a cell's displayed fill is the one a colour key names. */
+export function fillMatches(fill: string | null | undefined, key: string): boolean {
+  return key.toLowerCase() === 'none' ? !fill : fill?.toLowerCase() === key.toLowerCase();
+}
 
 export function validWorkbookFilterCriteria(criteria: unknown): criteria is WorkbookFilterCriterion[] {
   if (!Array.isArray(criteria)) return false;
@@ -24,7 +30,7 @@ export function validWorkbookFilterCriteria(criteria: unknown): criteria is Work
     if (!Number.isInteger(column) || (column as number) < 0 || columns.has(column as number)) return false;
     columns.add(column as number);
     if (kind === 'values') return Array.isArray(values) && values.every((text) => typeof text === 'string');
-    if (kind === 'color') return typeof color === 'string' && COLOR.test(color);
+    if (kind === 'color') return typeof color === 'string' && WORKBOOK_FILL_KEY.test(color);
     return kind === 'condition' && typeof value === 'string' &&
       (WORKBOOK_FILTER_OPERATORS as readonly unknown[]).includes(operator);
   });
@@ -37,7 +43,7 @@ export function filterMatches(
   cell: Pick<XlsxCellRead, 'displayText' | 'value'>, fill: string | null, criterion: WorkbookFilterCriterion
 ): boolean {
   if (criterion.kind === 'values') return criterion.values.includes(cell.displayText);
-  if (criterion.kind === 'color') return fill?.toLowerCase() === criterion.color.toLowerCase();
+  if (criterion.kind === 'color') return fillMatches(fill, criterion.color);
   const text = cell.displayText.toLowerCase();
   const wanted = criterion.value.toLowerCase();
   const wantedNumber = numeric(criterion.value);

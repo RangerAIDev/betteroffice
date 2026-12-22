@@ -14,13 +14,13 @@ const GRID: GridMeta = { startRow: 0, startCol: 0, rowOffsets: [0, 20, 40], colO
 const FILTER: FilterRegion = { top: 0, left: 0, bottom: 9, right: 3 };
 
 const LABELS = { menu: 'Sort and filter', ascending: 'Sort A to Z', descending: 'Sort Z to A', byColor: 'Sort by color',
-  filterByColor: 'Filter by color', filterByCondition: 'Filter by condition', selectAll: 'Select all', search: 'Search',
+  filterByColor: 'Filter by color', filterByCondition: 'Filter by condition', clear: 'Clear filter', noFill: 'No fill', selectAll: 'Select all', search: 'Search',
   blanks: '(Blanks)', value: 'Value', ok: 'OK', cancel: 'Cancel',
   operators: { equals: 'Equals', notEquals: 'Does not equal', contains: 'Contains', notContains: 'Does not contain',
     beginsWith: 'Begins with', endsWith: 'Ends with', greaterThan: 'Greater than', lessThan: 'Less than' } };
 const DATA: FilterColumnData = {
   values: [{ text: 'Live', shown: true }, { text: 'Next up', shown: true }, { text: '', shown: true }],
-  colors: ['#fff3cd', '#d7f2e3'],
+  colors: ['#fff3cd', '#d7f2e3'], noFill: true,
 };
 
 function mount(data: FilterColumnData | null = DATA, criteria: WorkbookFilterCriterion[] = []) {
@@ -137,6 +137,24 @@ describe('FilterButtons', () => {
       [FILTER, 1, { column: 1, kind: 'color', color: '#fff3cd' }],
       [FILTER, 1, { column: 1, kind: 'condition', operator: 'contains', value: 'live' }],
     ]);
+  });
+
+  it('clears a column\'s filter from the panel or by picking its colour again', async () => {
+    const { view, onFilter, open } = mount(DATA, [{ column: 1, kind: 'color', color: '#FFF3CD' }]);
+    await open(0);
+    expect((view.getByTestId('xlsx-filter-clear') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(view.getByTestId('xlsx-filter-cancel'));
+    await open(1);
+    fireEvent.click(view.getByTestId('xlsx-filter-clear'));
+    await open(1);
+    fireEvent.click(view.getByText('Filter by color'));
+    const active = view.getAllByTestId('xlsx-filter-color')[0];
+    expect(active.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(active);
+    await open(1);
+    fireEvent.click(view.getByText('Filter by color'));
+    fireEvent.click(view.getByText('No fill'));
+    expect(onFilter.mock.calls).toEqual([[FILTER, 1, null], [FILTER, 1, null], [FILTER, 1, { column: 1, kind: 'color', color: 'none' }]]);
   });
 
   it('closes on Escape and keeps presses on its buttons and panel away from the grid', async () => {

@@ -244,6 +244,8 @@
     "sortByColor": "מיון לפי צבע",
     "filterByColor": "סינון לפי צבע",
     "filterByCondition": "סינון לפי תנאי",
+    "filterClear": "נקה סינון",
+    "filterNoFill": "ללא מילוי",
     "filterSelectAll": "בחר הכול",
     "filterSearch": "חיפוש",
     "filterBlanks": "(ריקים)",

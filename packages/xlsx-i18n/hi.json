@@ -244,6 +244,8 @@
     "sortByColor": "रंग के अनुसार क्रमित करें",
     "filterByColor": "रंग के अनुसार फ़िल्टर करें",
     "filterByCondition": "शर्त के अनुसार फ़िल्टर करें",
+    "filterClear": "फ़िल्टर साफ़ करें",
+    "filterNoFill": "कोई भरण नहीं",
     "filterSelectAll": "सभी चुनें",
     "filterSearch": "खोजें",
     "filterBlanks": "(रिक्त)",
