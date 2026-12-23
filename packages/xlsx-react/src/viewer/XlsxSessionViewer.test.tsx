@@ -72,6 +72,7 @@ function session() {
       scrollPosition: { x: col * 96, y: row * 24 },
     })),
     selectionData: mock<WorkbookSession['call']['selectionData']>(async () => ({ edge: null, region: null })),
+    displayedFills: mock(async (sheet: number) => ({ sheet, version: 'v1', fills: [] })),
     cellInputs: mock(async (sheet: number, range: string) => ({
       sheet, version: 'v1', cells: [[{ a1: range, input: '=SUM(B1:C1)', isFormula: true }]],
     })),

@@ -930,6 +930,14 @@ impl XlsxDocument {
     }
 
     #[napi(catch_unwind)]
+    pub fn displayed_fills_json(&self, env: Env, args: String) -> Result<String> {
+        let _call = EngineCall::new(env);
+        self.document(env)?
+            .displayed_fills_json(&args)
+            .map_err(|error| map_error(env, error))
+    }
+
+    #[napi(catch_unwind)]
     pub fn apply_format_json(&self, env: Env, args: String) -> Result<String> {
         let _call = EngineCall::new(env);
         self.document_mut(env)?

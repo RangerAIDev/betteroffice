@@ -1212,6 +1212,7 @@ mod tests {
     fn renders_png_with_magic_bytes() {
         let dl = DisplayList {
             truncated: false,
+            auto_filter: None,
             width: 40.0,
             height: 20.0,
             commands: vec![
@@ -1319,6 +1320,7 @@ mod tests {
             }],
             grid: xlsx_render::GridMeta::default(),
             hyperlinks: Vec::new(),
+            auto_filter: None,
             charts: Vec::new(),
         };
         let pixels = Pixmap::decode_png(&render_png(&dl).unwrap()).unwrap();
@@ -1383,6 +1385,7 @@ mod tests {
             }],
             grid: xlsx_render::GridMeta::default(),
             hyperlinks: Vec::new(),
+            auto_filter: None,
             charts: Vec::new(),
         }
     }
@@ -1803,6 +1806,7 @@ mod tests {
             }],
             grid: xlsx_render::GridMeta::default(),
             hyperlinks: Vec::new(),
+            auto_filter: None,
             charts: Vec::new(),
         };
         assert!(render_png(&dl).is_err());
@@ -1851,6 +1855,7 @@ mod tests {
             commands,
             grid: xlsx_render::GridMeta::default(),
             hyperlinks: Vec::new(),
+            auto_filter: None,
             charts: Vec::new(),
         }
     }

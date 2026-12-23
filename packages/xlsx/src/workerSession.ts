@@ -17,6 +17,7 @@ export type { WorkbookEditSession } from './session/editSession';
 export type {
   WorkbookCellGeometry,
   WorkbookCellInputs,
+  WorkbookDisplayedFills,
   WorkbookFrame,
   WorkbookFrameOptions,
   WorkbookInitialPaint,

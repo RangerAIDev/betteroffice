@@ -11,6 +11,8 @@ export { WorkbookPeerHydrationError } from './session/peerHydrationError';
 /** @experimental */
 export { WorkbookEditPeerFailedError } from './session/editPeer';
 
+export { filterMatches, WORKBOOK_FILTER_OPERATORS } from './session/commandFilter';
+export type { WorkbookFilterCriterion, WorkbookFilterOperator } from './session/commandFilter';
 export type {
   Rect,
   TextAlign,
@@ -30,6 +32,7 @@ export type {
   DisplayList,
   GridMeta,
   HyperlinkRegion,
+  FilterRegion,
   ChartRegion,
   ChartA11yAttrs,
 } from './display-list/types';

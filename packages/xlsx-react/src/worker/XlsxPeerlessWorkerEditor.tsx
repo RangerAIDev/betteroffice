@@ -6,13 +6,14 @@ import {
   clearedCells, copiedSelection, createSelectionDataNavigation, MAX_CLEAR_CELLS, mergeAnchorCell, reachesSheetEdge,
   sameSelection, selectionDataRequest, selectionFrameContains, selectionHidden, selectionMerges,
 } from '../selectionData';
+import { filterMatches, type WorkbookFilterCriterion } from '@betteroffice/xlsx';
 import {
   cellAtPoint, cellRect, chartRegionAtPoint, extendTo, hyperlinkAtCell, isProposalsAvailable,
   normalizeRange, paintDisplayList, parseHyperlinkLocation, safeExternalHyperlink, selectionAt,
   selectionKeyReducer, toTsv,
 } from '@betteroffice/xlsx';
 import type {
-  CellAddr, CellInputEdit, CellRange, ChartResizeEdges, Proposal, Selection, WorkbookSheetView,
+  CellAddr, CellInputEdit, CellRange, ChartResizeEdges, FilterRegion, Proposal, Selection, WorkbookSheetView,
   WorkbookSheetSummary, XlsxCellAddress, XlsxEditResult, XlsxRangeTarget, XlsxValidationResult,
 } from '@betteroffice/xlsx';
 import type { WorkbookCommandSelection } from '@betteroffice/xlsx/worker';
@@ -44,6 +45,7 @@ import { XlsxCommandContext } from '../commands/XlsxCommandProvider';
 import { EditorToolbar } from '../components/EditorToolbar';
 import { EditorChromeContext, PeerlessChromeContext } from '../components/EditorToolbarContext';
 import type { BorderStyle } from '../components/Toolbar';
+import type { FilterColumnData, FilterSortKey } from '../components/FilterButtons';
 
 import { ToolbarCommandButton } from '../components/toolbar/ToolbarCommand';
 import { useTranslation } from '../i18n';
@@ -264,6 +266,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   const [active, setActive, activeRef] = useSyncedState(0);
   const activeSheetId = useRef<string | undefined>(undefined);
   const viewSheetId = useRef<string | undefined>(undefined);
+  const paintedSheetId = useRef<string | undefined>(undefined);
   const [presentation] = useState(() => new WorkerPresentationStore());
   const { setSelection, selectionRef, setView, viewRef, setPainted } = presentation;
   const [catalog, setCatalog, catalogRef] = useSyncedState<WorkbookSheetSummary[]>([]);
@@ -292,6 +295,12 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   const borderColor = useRef<string | undefined>(undefined);
   const [proposals, setProposals, proposalsRef] = useSyncedState<Proposal[]>([]);
   const [proposalsPanelOpen, setProposalsPanelOpen, panelRef] = useSyncedState(false);
+  const [filterCriteria, setFilterCriteria] = useState<Record<string, WorkbookFilterCriterion[]>>({});
+  const filterCriteriaRef = useRef(filterCriteria);
+  filterCriteriaRef.current = filterCriteria;
+  const dropFilterCriteria = useCallback(() => {
+    if (Object.keys(filterCriteriaRef.current).length) setFilterCriteria({});
+  }, []);
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [replaceTarget, setReplaceTarget] = useState<ReplaceDialogTarget | null>(null);
   const replaceReveal = useRef<(cell: XlsxCellAddress) => void>(() => {});
@@ -1350,7 +1359,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     };
     pluginHost.beginLoad();
     cancelGestures();
-    setRefusal(null); presentation.reset();
+    setRefusal(null); presentation.reset(); dropFilterCriteria();
     activeSheetId.current = undefined;
     viewSheetId.current = undefined;
     pendingSheetReveal.current = null;
@@ -1410,6 +1419,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
         for (const seq of requests.keys()) if (seq <= source.coversThroughSeq) requests.delete(seq);
         setPainted(frame);
         const sheetId = (run.session.editState.sheets ?? run.session.state.sheets).find((sheet) => sheet.index === frame.request.sheet)?.id;
+        paintedSheetId.current = sheetId;
         pluginHost.presentGrid(sheetId ? { frame: frame.displayList, version: frame.version,
           sheetId, sheet: frame.request.sheet, zoom: frame.request.zoom, viewport: frame.request.viewport } : null);
         if (frame.coversThroughSeq !== undefined) run.session.markPresented({
@@ -1540,6 +1550,7 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
   }, [run, run?.failure, coordinator, draftController, cancelChartResize]);
 
   const command = (input: PeerlessWorkerCommandInput) => {
+    if (input.kind === 'undo' || input.kind === 'redo') dropFilterCriteria();
     const frame = sourceRef.current?.captureCommandFrame() ?? undefined;
     const selectionRevision = navigation.current;
     if (input.kind === 'select' && !draftController.ownsFocus) {
@@ -1569,6 +1580,72 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     if (!edits) throw new WorkerInputRefusal(t('editor.clearExceedsLimit'));
     return edits;
   };
+  const sortRef = useRef((_filter: FilterRegion, _column: number, _key: FilterSortKey) => {});
+  sortRef.current = (filter, column, key) => {
+    if (!editable()) return;
+    const sheetId = paintedSheetId.current;
+    if (!sheetId || sheetId !== activeSheetId.current) return;
+    const target = { sheetId, range: { kind: 'rowCol' as const, start: { row: filter.top, col: filter.left },
+      end: { row: filter.bottom, col: filter.right } } };
+    command({ kind: 'applyOps', payload: { toolbar: { id: 'sort', args: typeof key === 'string' ? { column, order: key } : { column, color: key.color }, target } } });
+  };
+  const sortFilter = useCallback((filter: FilterRegion, column: number, key: FilterSortKey) =>
+    sortRef.current(filter, column, key), []);
+  const filterColumn = useCallback(async (filter: FilterRegion, column: number): Promise<FilterColumnData> => {
+    const owner = ownerRef.current;
+    const sheet = activeRef.current;
+    const sheetId = activeSheetId.current;
+    if (!owner || !sheetId || filter.bottom <= filter.top || paintedSheetId.current !== sheetId) return { values: [], colors: [] };
+    const a1 = rangeA1({ top: filter.top + 1, left: column, bottom: filter.bottom, right: column });
+    const [read, { fills }, layout] = await Promise.all([
+      owner.session.call.readCells({ ranges: [{ sheetId, range: { kind: 'a1', a1 } }] }),
+      owner.session.call.displayedFills(sheet, a1),
+      owner.session.call.readSheetLayout({ sheetId, rows: `${filter.top + 2}:${filter.bottom + 1}` }),
+    ]);
+    if (!read.ok) return { values: [], colors: [] };
+    const hidden = new Set(layout.rows.filter((row) => row.hidden).map((row) => row.index));
+    const criteria = filterCriteriaRef.current[sheetId] ?? [];
+    const own = criteria.find((criterion) => criterion.column === column);
+    const shown = new Map<string, boolean>();
+    read.ranges[0].cells.forEach(([cell], index) => {
+      const fill = fills[index] ?? null;
+      if (!hidden.has(filter.top + 1 + index)) shown.set(cell.displayText, true);
+      else if (!shown.has(cell.displayText) && (criteria.length === 0 || (own && !filterMatches(cell, fill, own)))) {
+        shown.set(cell.displayText, false);
+      }
+    });
+    const unlisted = [...new Set(read.ranges[0].cells.map(([cell]) => cell.displayText))].filter((text) => !shown.has(text));
+    const texts = [...shown.keys()].sort((a, b) => a === '' || b === '' ? (a === '' ? 1 : 0) - (b === '' ? 1 : 0)
+      : a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    return {
+      values: texts.map((text) => ({ text, shown: shown.get(text)! })),
+      colors: [...new Set(fills.filter((fill): fill is string => fill !== null).map((fill) => fill.toLowerCase()))],
+      noFill: fills.some((fill) => fill === null),
+      unlisted,
+    };
+  }, []);
+  const applyFilterRef = useRef((_filter: FilterRegion, _column: number, _criterion: WorkbookFilterCriterion | null) => {});
+  applyFilterRef.current = (filter, column, criterion) => {
+    if (!editable()) return;
+    const sheetId = paintedSheetId.current;
+    if (!sheetId || sheetId !== activeSheetId.current) return;
+    const criteria = [...(filterCriteriaRef.current[sheetId] ?? []).filter((entry) => entry.column !== column),
+      ...(criterion ? [criterion] : [])];
+    const previous = filterCriteriaRef.current;
+    const next = { ...previous, [sheetId]: criteria };
+    filterCriteriaRef.current = next; setFilterCriteria(next);
+    const target = { sheetId, range: { kind: 'rowCol' as const, start: { row: filter.top, col: filter.left },
+      end: { row: filter.bottom, col: filter.right } } };
+    const options = { frame: sourceRef.current?.captureCommandFrame() ?? undefined, selectionRevision: navigation.current };
+    void coordinator.runAfterPendingInput(() => coordinator.command(
+      { kind: 'applyOps', payload: { toolbar: { id: 'filter', args: { criteria }, target } } }, options).result
+    ).catch((error) => {
+      if (filterCriteriaRef.current === next) setFilterCriteria(previous);
+      report(error);
+    });
+  };
+  const applyFilter = useCallback((filter: FilterRegion, column: number, criterion: WorkbookFilterCriterion | null) =>
+    applyFilterRef.current(filter, column, criterion), []);
   const clear = () => {
     const target = selectedTarget();
     const owner = ownerRef.current;
@@ -1860,9 +1937,15 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
     document: () => ownerRef.current?.current ? ownerRef.current : null,
     onSaveRequest: props.onSaveRequest, fail: report,
   });
+  const toolbarCoordinator = useMemo(() => Object.assign(Object.create(coordinator) as typeof coordinator, {
+    command: (...args: Parameters<typeof coordinator.command>) => {
+      if (args[0].kind === 'undo' || args[0].kind === 'redo') dropFilterCriteria();
+      return coordinator.command(...args);
+    },
+  }), [coordinator, dropFilterCriteria]);
   usePeerlessWorkerXlsxCommands(commands, {
     requestSave,
-    session: () => run?.session ?? null, coordinator,
+    session: () => run?.session ?? null, coordinator: toolbarCoordinator,
     status: () => run?.ready ? 'ready' : run && !run.failure || loading ? 'loading' : 'empty',
     readOnly: () => propsRef.current.readOnly ?? false,
     allowHostProposals: () => propsRef.current.allowHostProposals ?? false, collaborative: () => propsRef.current.collaboration !== undefined,
@@ -2408,7 +2491,8 @@ export function XlsxPeerlessWorkerEditor(props: PeerlessSessionWorkbookProps) {
                 onResizeNudge={nudgeChartResize}
                 controller={draftController} run={run} disabled={Boolean(error) || Boolean(props.readOnly)}
                 showSheetHeaders={Boolean(props.showSheetHeaders)}
-                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} />
+                onFill={fillSelection} cellAt={fillCellAt} fillHandle={props.fillHandle} onSort={sortFilter} onFilter={applyFilter} loadFilterColumn={filterColumn}
+                filterCriteria={filterCriteria[catalog.find((entry) => entry.index === active)?.id ?? '']} />
               <PeerlessWorkerPresence store={presentation} run={run} provider={props.collaboration?.provider}
                 active={active} sheets={sheets} />
               {pluginHost.managed && <PluginOverlays host={pluginHost.host} activations={pluginHost.activations}

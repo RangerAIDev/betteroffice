@@ -46,8 +46,9 @@ pub use chart::{
     resolve_chart_anchor,
 };
 pub use display_list::{
-    Align, ChartA11yAttrs, ChartRegion, DisplayList, DrawCmd, GridMeta, HyperlinkRegion, ImageCrop,
-    PathStroke, Rect, TextRun, TextRunBaseline, TextValign, TextWrap, border_dash, scaled,
+    Align, ChartA11yAttrs, ChartRegion, DisplayList, DrawCmd, FilterRegion, GridMeta,
+    HyperlinkRegion, ImageCrop, PathStroke, Rect, TextRun, TextRunBaseline, TextValign, TextWrap,
+    border_dash, scaled,
 };
 pub use geometry::{
     GridGeometry, PrintMetrics, autofit_relevant, declared_row_height, default_col_width,
@@ -1004,6 +1005,7 @@ where
             grid: GridMeta::default(),
             hyperlinks: Vec::new(),
             charts: Vec::new(),
+            auto_filter: None,
             truncated: false,
         });
     };
@@ -1653,6 +1655,16 @@ where
         grid,
         hyperlinks,
         charts,
+        auto_filter: sheet_ref
+            .auto_filter
+            .as_ref()
+            .filter(|_| print.is_none())
+            .map(|filter| FilterRegion {
+                top: filter.range.start.row,
+                left: filter.range.start.col,
+                bottom: filter.range.end.row,
+                right: filter.range.end.col,
+            }),
         truncated: rows.truncated,
     })
 }
@@ -3828,6 +3840,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!((clip.x, clip.w), (dc, dc));
+    }
+
+    #[test]
+    fn publishes_the_auto_filter_range() {
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 120.0,
+        };
+        let mut wb = Workbook::default();
+        wb.sheets.push(Sheet::new("Sheet1"));
+        let plain = build_display_list(&wb, SheetId(0), &viewport).unwrap();
+        assert_eq!(plain.auto_filter, None);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("autoFilter")
+        );
+
+        wb.sheets[0].auto_filter = Some(xlsx_model::AutoFilter {
+            range: CellRange::parse_a1("B2:D9").unwrap(),
+            raw_xml: None,
+            source_count: 1,
+            filter_columns: Vec::new(),
+            has_sort_state: false,
+        });
+        let dl = build_display_list(&wb, SheetId(0), &viewport).unwrap();
+        assert_eq!(
+            dl.auto_filter,
+            Some(FilterRegion {
+                top: 1,
+                left: 1,
+                bottom: 8,
+                right: 3,
+            })
+        );
+        assert!(
+            serde_json::to_string(&dl)
+                .unwrap()
+                .contains(r#""autoFilter":{"top":1,"left":1,"bottom":8,"right":3}"#)
+        );
     }
 
     #[test]

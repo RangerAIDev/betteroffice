@@ -508,6 +508,13 @@ export interface ChartRegion {
     /** whether the anchor can be resized. A two-cell anchor writes both corners back, so it can. */
     resizable: boolean;
 }
+/** A sheet's auto filter range in zero-based rows and columns. */
+export interface FilterRegion {
+    top: number;
+    left: number;
+    bottom: number;
+    right: number;
+}
 /** Former name of {@link ChartRegion}, when it carried the label alone. */
 export type ChartA11yAttrs = ChartRegion;
 /**
@@ -522,6 +529,8 @@ export interface DisplayList {
     grid?: GridMeta;
     hyperlinks?: HyperlinkRegion[];
     charts?: ChartRegion[];
+    /** The sheet's auto filter range; its top row holds the filter buttons. */
+    autoFilter?: FilterRegion;
     /** The cell budget omitted the bottom of this viewport. */
     truncated?: boolean;
     /** Visible cells whose conditional formats this frame left undecided; until a later frame of the same view decides them, each paints its result from before the last direct edit of one cell or recalculation, or no conditional format. */
@@ -1483,7 +1492,7 @@ type ReplayPayload<K extends WorkbookReplayMethod> = Extract<WorkbookReplayOp, {
 } : {}) : never : never;
 export type WorkbookCommandKind = WorkbookReplayMethod | 'recalculate' | 'select' | 'setReadOnly' | 'applyUpdate' | 'collabPipe';
 export type WorkbookToolbarPayload = {
-    id: 'bold' | 'italic' | 'strikethrough' | 'paintFormat' | 'clear' | 'fontFamily' | 'fontSize' | 'fontSizeStep' | 'decimalPlaces' | 'textColor' | 'fillColor' | 'borderColor' | 'numberFormat' | 'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping';
+    id: 'bold' | 'italic' | 'strikethrough' | 'paintFormat' | 'clear' | 'fontFamily' | 'fontSize' | 'fontSizeStep' | 'decimalPlaces' | 'textColor' | 'fillColor' | 'borderColor' | 'numberFormat' | 'borderPreset' | 'borderStyle' | 'merge' | 'horizontalAlignment' | 'verticalAlignment' | 'textWrapping' | 'sort' | 'filter';
     args: unknown;
     target: XlsxRangeTarget;
 } | {
@@ -1728,6 +1737,12 @@ export interface WorkbookCellInputs {
     version: string;
     cells: CellEdit[][];
 }
+/** @experimental Row-major fill colour each cell shows, conditional formats included; null for none. */
+export interface WorkbookDisplayedFills {
+    sheet: number;
+    version: string;
+    fills: (string | null)[];
+}
 /** @experimental */
 export interface WorkbookFrameOptions {
     sheet?: number;
@@ -1876,6 +1891,7 @@ export type WorkbookSessionMethods = FontDecoderMethods & {
     sheetView(sheet: number): WorkbookSheetView;
     cellGeometry(sheet: number, row: number, col: number): WorkbookCellGeometry;
     cellInputs(sheet: number, range: string): WorkbookCellInputs;
+    displayedFills(sheet: number, range: string): WorkbookDisplayedFills;
     /** @internal Formulas, without their `=`, moved between cells as a paste moves them. */
     translateFormulas(items: readonly {
         formula: string;
@@ -1932,6 +1948,7 @@ export declare const WORKBOOK_SESSION_METHODS: {
     sheetView: true;
     cellGeometry: true;
     cellInputs: true;
+    displayedFills: true;
     translateFormulas: true;
     selectionData: true;
     captureFormat: true;
@@ -3400,6 +3417,7 @@ export class XlsxDocument {
      */
     displayListJson(viewport_json: string): string;
     displayListProfiledJson(viewport_json: string): string;
+    displayedFillsJson(args: string): string;
     /**
      * The session-scoped version of the committed workbook state.
      */
@@ -3626,6 +3644,7 @@ export interface InitOutput {
     readonly xlsxdocument_displayListForJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly xlsxdocument_displayListJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_displayListProfiledJson: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly xlsxdocument_displayedFillsJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_documentVersion: (a: number) => [number, number];
     readonly xlsxdocument_drainUpdateEvent: (a: number) => [number, number, number, number];
     readonly xlsxdocument_editCellJson: (a: number, b: number, c: number) => [number, number, number, number];
@@ -4262,6 +4281,8 @@ export interface WorkbookHandle extends CollaborationReplica {
     setNumberFormat(sheet: number, range: string, format: NumberFormatMutation, options?: XlsxWriteOptions): EditResult;
     selectionFormatting(sheet: number, range: string): SelectionFormatting;
     captureFormat(sheet: number, range: string): CapturedFormat;
+    /** The fill colour each cell of `range` shows, row-major; conditional formats included, null for none. */
+    displayedFills(sheet: number, range: string): (string | null)[];
     applyFormat(sheet: number, range: string, format: CapturedFormat, options?: XlsxWriteOptions): EditResult;
     mergedRanges(sheet: number, range: string): MergedRange[];
     visibleMergedRanges(sheet: number, viewport: Viewport): MergedRange[];
@@ -4543,4 +4564,4 @@ export type { SaveResult, SaveWarning, SaveWarningCode } from './saveWarnings';
 export type { XlsxFontFace, XlsxPngFont, XlsxPngOptions, XlsxPngTarget, XlsxRangeAddress, XlsxSheetRef } from './wasm/pngTarget';
 export type { WorkbookEditSession } from './session/editSession';
 /** @experimental */
-export type { WorkbookCellGeometry, WorkbookCellInputs, WorkbookFrame, WorkbookFrameOptions, WorkbookInitialPaint, WorkbookInitialPaintRequest, WorkbookSessionOpenReply, WorkbookSessionEvents, WorkbookSessionMethods, WorkbookSessionOpenOptions, WorkbookSessionState, WorkbookSheetSummary, WorkbookSheetView, WorkbookPngOptions, } from './session/methods';
+export type { WorkbookCellGeometry, WorkbookCellInputs, WorkbookDisplayedFills, WorkbookFrame, WorkbookFrameOptions, WorkbookInitialPaint, WorkbookInitialPaintRequest, WorkbookSessionOpenReply, WorkbookSessionEvents, WorkbookSessionMethods, WorkbookSessionOpenOptions, WorkbookSessionState, WorkbookSheetSummary, WorkbookSheetView, WorkbookPngOptions, } from './session/methods';

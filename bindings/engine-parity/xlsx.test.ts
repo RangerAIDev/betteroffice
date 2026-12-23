@@ -853,6 +853,7 @@ const rows: Row<Xlsx>[] = [
     call: ({ doc }) => doc.printDisplayListJson(json({ sheet: 0, range: 'A1:C5', metrics: METRICS, gridlines: true })),
   },
   { method: 'XlsxDocument.visibleMergedRangesJson', call: ({ doc }) => doc.visibleMergedRangesJson(0, VIEWPORT) },
+  { method: 'XlsxDocument.displayedFillsJson', call: ({ doc }) => doc.displayedFillsJson(json({ sheet: 0, range: 'A1:D10' })) },
   { method: 'XlsxDocument.mergedRangesJson', call: ({ doc }) => doc.mergedRangesJson(json({ sheet: 0, range: 'A1:D10' })) },
   {
     method: 'XlsxDocument.chartAtPointJson',

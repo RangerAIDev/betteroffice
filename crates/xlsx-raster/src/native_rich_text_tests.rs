@@ -84,6 +84,7 @@ fn fill(x: f32, color: &str) -> DrawCmd {
 
 fn png(fonts: &RasterFonts, commands: Vec<DrawCmd>) -> Vec<u8> {
     let list = DisplayList {
+        auto_filter: None,
         width: WIDTH,
         height: HEIGHT,
         commands,

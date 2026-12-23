@@ -39,6 +39,7 @@ export const xlsxdocument_conditionalFormatsJson: (a: number, b: number) => [num
 export const xlsxdocument_displayListForJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const xlsxdocument_displayListJson: (a: number, b: number, c: number) => [number, number, number, number];
 export const xlsxdocument_displayListProfiledJson: (a: number, b: number, c: number) => [number, number, number, number];
+export const xlsxdocument_displayedFillsJson: (a: number, b: number, c: number) => [number, number, number, number];
 export const xlsxdocument_documentVersion: (a: number) => [number, number];
 export const xlsxdocument_drainUpdateEvent: (a: number) => [number, number, number, number];
 export const xlsxdocument_editCellJson: (a: number, b: number, c: number) => [number, number, number, number];

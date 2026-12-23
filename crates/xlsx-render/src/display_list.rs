@@ -312,6 +312,15 @@ pub struct HyperlinkRegion {
     pub tooltip: Option<String>,
 }
 
+/// the sheet's auto filter range; its top row holds the filter buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterRegion {
+    pub top: u32,
+    pub left: u32,
+    pub bottom: u32,
+    pub right: u32,
+}
+
 /// a chart's placement in the frame: the id that addresses it across the wasm
 /// boundary, what a screen reader reads, whether the renderer managed to draw
 /// it, its full viewport-local rect and the visible part after pane clipping.
@@ -352,6 +361,12 @@ pub struct DisplayList {
     pub hyperlinks: Vec<HyperlinkRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charts: Vec<ChartRegion>,
+    #[serde(
+        default,
+        rename = "autoFilter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_filter: Option<FilterRegion>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }
@@ -557,6 +572,7 @@ pub fn scaled(dl: DisplayList, factor: f32) -> DisplayList {
             col_sizes: dl.grid.col_sizes.into_iter().map(|v| v * factor).collect(),
         },
         hyperlinks: dl.hyperlinks,
+        auto_filter: dl.auto_filter,
         charts: dl
             .charts
             .into_iter()
@@ -638,6 +654,7 @@ mod tests {
     fn sample() -> DisplayList {
         DisplayList {
             truncated: false,
+            auto_filter: None,
             width: 100.0,
             height: 50.0,
             commands: vec![

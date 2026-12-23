@@ -55,6 +55,7 @@ export class XlsxDocument {
      */
     displayListJson(viewport_json: string): string;
     displayListProfiledJson(viewport_json: string): string;
+    displayedFillsJson(args: string): string;
     /**
      * The session-scoped version of the committed workbook state.
      */
@@ -281,6 +282,7 @@ export interface InitOutput {
     readonly xlsxdocument_displayListForJson: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly xlsxdocument_displayListJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_displayListProfiledJson: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly xlsxdocument_displayedFillsJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly xlsxdocument_documentVersion: (a: number) => [number, number];
     readonly xlsxdocument_drainUpdateEvent: (a: number) => [number, number, number, number];
     readonly xlsxdocument_editCellJson: (a: number, b: number, c: number) => [number, number, number, number];

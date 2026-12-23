@@ -680,6 +680,8 @@ export interface WorkbookHandle extends CollaborationReplica {
   setNumberFormat(sheet: number, range: string, format: NumberFormatMutation, options?: XlsxWriteOptions): EditResult;
   selectionFormatting(sheet: number, range: string): SelectionFormatting;
   captureFormat(sheet: number, range: string): CapturedFormat;
+  /** The fill colour each cell of `range` shows, row-major; conditional formats included, null for none. */
+  displayedFills(sheet: number, range: string): (string | null)[];
   applyFormat(sheet: number, range: string, format: CapturedFormat, options?: XlsxWriteOptions): EditResult;
   mergedRanges(sheet: number, range: string): MergedRange[];
   visibleMergedRanges(sheet: number, viewport: Viewport): MergedRange[];
@@ -1401,6 +1403,9 @@ function wrapWorkbookDocument(
     },
     selectionFormatting(sheet: number, range: string): SelectionFormatting {
       return parseJson(() => doc.selectionFormattingJson(JSON.stringify({ sheet, range })));
+    },
+    displayedFills(sheet: number, range: string): (string | null)[] {
+      return parseJson<{ fills: (string | null)[] }>(() => doc.displayedFillsJson(JSON.stringify({ sheet, range }))).fills;
     },
     captureFormat(sheet: number, range: string): CapturedFormat {
       return parseJson(() => doc.captureFormatJson(JSON.stringify({ sheet, range })));

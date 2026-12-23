@@ -11,6 +11,8 @@ import {
   type WorkbookCommandSelection, type WorkbookEditState, type WorkbookFormatTokenResult, type WorkbookWireAck,
 } from './commandProtocol';
 import { resolveWorkbookToolbar } from './commandToolbar';
+import { filterRangeOps, type WorkbookFilterCriterion } from './commandFilter';
+import { sortRangeOps, type WorkbookSortOrder } from './commandSort';
 import { applyWorkbookReplayOp, findStructureEdit, hasLayoutEdit, workbookReplayRefused, type WorkbookReplayMethod, type WorkbookReplayOp } from './replay';
 import { isEngineTrap } from '../../../../shared/office-session/trap';
 
@@ -344,6 +346,20 @@ function resolveReplayOp(handle: WorkbookHandle, state: WorkbookCommandState, co
       throw new WorkbookCommandRefusal('limit-exceeded');
     }
     if (toolbar.id !== 'clear') admitFormatting(handle, target.sheet, target.range);
+    if (toolbar.id === 'sort' || toolbar.id === 'filter') {
+      const filter = handle.sheetInfoFor(target.sheet).autoFilter;
+      const bounds = filter ? corners({ kind: 'a1', a1: filter }) : null;
+      if (!bounds || bounds.start.row !== target.start.row || bounds.start.col !== target.start.col ||
+        bounds.end.row !== target.end.row || bounds.end.col !== target.end.col) {
+        throw new WorkbookCommandRefusal('stale-target');
+      }
+      if (toolbar.id === 'filter') {
+        const { criteria } = toolbar.args as { criteria: WorkbookFilterCriterion[] };
+        return { method: 'applyOps', args: [filterRangeOps(handle, target, criteria)] };
+      }
+      const { column, order, color } = toolbar.args as { column: number; order?: WorkbookSortOrder; color?: string };
+      return { method: 'applyOps', args: [sortRangeOps(handle, target, column, color === undefined ? order! : { color })] };
+    }
     const formatting = toolbar.id === 'clear' ? {} : handle.selectionFormatting(target.sheet, target.range);
     const merged = toolbar.id === 'merge' ? handle.mergedRanges(target.sheet, target.range) : [];
     const op = resolveWorkbookToolbar(toolbar, target, formatting, merged);
