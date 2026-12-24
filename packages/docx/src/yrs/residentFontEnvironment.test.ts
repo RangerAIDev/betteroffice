@@ -139,6 +139,11 @@ test('commands that may need new fonts: fallback script text, reformatting and r
   expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'insertText', text: 'abc' }] } })).toBe(false);
   expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'setParagraphStyle', target: { paraId: 'a' }, styleId: 'Heading1' }] } })).toBe(true);
   expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'insertParagraphs', paragraphs: [{ text: 'a', styleId: 'Title' }] }] } })).toBe(true);
+  for (const change of [{ set: { italic: true } }, { set: { bold: false } }, { clear: ['bold'] }]) {
+    expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'formatText', target: { paraId: 'a' }, ...change }] } })).toBe(true);
+  }
+  expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'replaceText', runs: [{ text: 'a', marks: { italic: true } }] }] } })).toBe(true);
+  expect(commandMayNeedNewFonts('applyEdits', { request: { steps: [{ op: 'replaceText', runs: [{ text: 'a' }] }] } })).toBe(false);
   for (const kind of ['pasteFragment', 'undo', 'redo', 'toggleMark', 'formatRange', 'acceptRevision', 'rejectRevision', 'setProposalStates',
     'applyRemoteUpdate', 'applyRemoteUpdateChunks', 'collabPipe']) {
     expect(commandMayNeedNewFonts(kind, {})).toBe(true);
