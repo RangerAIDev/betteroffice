@@ -101,23 +101,26 @@ const FONT_RESHAPING_COMMANDS = new Set(['pasteFragment', 'replacePasteFragment'
   'clearFormatting', 'applyParagraphStyle', 'acceptRevision', 'rejectRevision', 'setProposalStates', 'applyRemoteUpdate',
   'applyRemoteUpdateChunks', 'collabPipe']);
 
-/** Fallback-script text in a string field, or a paragraph style set by a step such as `setParagraphStyle`. */
-function carriesFallbackScript(value: unknown, depth = 0): boolean {
+/** Fallback-script text, a paragraph style, text marks, set or cleared, or a bold table header row, anywhere in a payload. */
+function carriesFontChange(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return FALLBACK_SCRIPT_TEXT.test(value);
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return false;
   if (!value || typeof value !== 'object' || depth > 8) return false;
-  if (!Array.isArray(value) && typeof (value as { styleId?: unknown }).styleId === 'string') return true;
-  return (Array.isArray(value) ? value : Object.values(value)).some(item => carriesFallbackScript(item, depth + 1));
+  if (!Array.isArray(value)) {
+    const { styleId, op, marks, header } = value as { styleId?: unknown; op?: unknown; marks?: unknown; header?: unknown };
+    if (typeof styleId === 'string' || op === 'formatText' || marks || (op === 'insertTable' && header === true)) return true;
+  }
+  return (Array.isArray(value) ? value : Object.values(value)).some(item => carriesFontChange(item, depth + 1));
 }
 
 /**
  * Whether an applied command may need fonts the open-time requirements lacked: text in a script
- * with its own fallback face, a paragraph style it sets, or a change the payload does not spell out.
+ * with its own fallback face, a paragraph style or text marks it sets, or a change the payload does not spell out.
  * Showing or hiding hidden text is judged by the worker, which knows the setting before and after.
  */
 export function commandMayNeedNewFonts(kind: string, payload: unknown): boolean {
   if (kind === 'setFontEnvironment' || kind === 'setRenderEnvironment') return false;
-  return FONT_RESHAPING_COMMANDS.has(kind) || carriesFallbackScript(payload);
+  return FONT_RESHAPING_COMMANDS.has(kind) || carriesFontChange(payload);
 }
 
 export class ResidentSessionFonts {
