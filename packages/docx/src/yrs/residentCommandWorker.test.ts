@@ -5456,6 +5456,30 @@ test('an applyEdits step that turns text italic hints the host, and the requirem
   }
 }, TIMEOUT);
 
+test('an applyEdits table with a header row hints the host, and the requirements then name the bold face', async () => {
+  const { worker, client, engine, initial } = await openWorker();
+  const hints: unknown[] = [];
+  const receive = worker.onmessage!;
+  worker.onmessage = (event) => {
+    if (event.data.ok && event.data.fontRequirementsHint) hints.push(event.data.fontRequirementsHint);
+    receive(event);
+  };
+  const bold = async () => (JSON.parse(await client.fontRequirements(LAYOUT)) as { bold: boolean }[]).some((face) => face.bold);
+  try {
+    expect(await bold()).toBe(false);
+    const { paraId } = engine.paragraphs('body')[0]!;
+    const { version } = (await client.documentRead({ kind: 'readParagraphs', request: { view: 'accepted' } })).value as { version: string };
+    const ack = await client.edit(intent(1, initial.version, 'applyEdits', { request: { expectVersion: version, source: 'agent', steps: [{
+      op: 'insertTable', target: { story: 'body', paraId }, at: 'end', header: true, rows: [[{ text: 'Name' }], [{ text: 'Value' }]],
+    }] } }));
+    expect(ack.outcomes[0]).toMatchObject({ status: 'applied' });
+    expect(hints).toHaveLength(1);
+    expect(await bold()).toBe(true);
+  } finally {
+    client.destroy();
+  }
+}, TIMEOUT);
+
 test('showing hidden text in a script without a fallback face hints, and requirements follow the shown text', async () => {
   const { worker, client } = await openWorker({ bodyXml:
     '<w:p w14:paraId="00000001"><w:r><w:t>Seed</w:t></w:r>' +

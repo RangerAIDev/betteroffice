@@ -101,14 +101,14 @@ const FONT_RESHAPING_COMMANDS = new Set(['pasteFragment', 'replacePasteFragment'
   'clearFormatting', 'applyParagraphStyle', 'acceptRevision', 'rejectRevision', 'setProposalStates', 'applyRemoteUpdate',
   'applyRemoteUpdateChunks', 'collabPipe']);
 
-/** Fallback-script text, a paragraph style, or text marks, set or cleared, anywhere in a payload. */
+/** Fallback-script text, a paragraph style, text marks, set or cleared, or a bold table header row, anywhere in a payload. */
 function carriesFontChange(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return FALLBACK_SCRIPT_TEXT.test(value);
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return false;
   if (!value || typeof value !== 'object' || depth > 8) return false;
   if (!Array.isArray(value)) {
-    const { styleId, op, marks } = value as { styleId?: unknown; op?: unknown; marks?: unknown };
-    if (typeof styleId === 'string' || op === 'formatText' || marks) return true;
+    const { styleId, op, marks, header } = value as { styleId?: unknown; op?: unknown; marks?: unknown; header?: unknown };
+    if (typeof styleId === 'string' || op === 'formatText' || marks || (op === 'insertTable' && header === true)) return true;
   }
   return (Array.isArray(value) ? value : Object.values(value)).some(item => carriesFontChange(item, depth + 1));
 }
